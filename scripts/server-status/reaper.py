@@ -372,19 +372,43 @@ def protection(pid, fields, proc, ancestors, owner, unit_main, run):
     return None
 
 
-def same_target(target, proc, owners):
+def target_state(target, proc, owners):
+    """'same' (still the process we chose), 'gone' (provably exited) or 'unknown'.
+
+    Only a missing /proc entry, a different start time on that pid (it was reused, so ours
+    exited) or a different boot proves the process is gone.  An unreadable identity, or the
+    same pid and start time now owned by someone else or running another executable, is
+    'unknown':  it is neither signalled nor counted as a successful stop.
+    """
+    if not (proc / str(target['pid'])).exists():
+        return 'gone'
     fields = stat_fields(target['pid'], proc)
-    return (fields is not None and fields['start_time'] == target['start_time']
-            and control.boot_identity(proc) == target['boot_id']
-            and control.owner_of(target['pid'], proc) in owners
-            and (exe_name(target['pid'], proc) or fields['comm']) == target['name'])
+    if fields is None:
+        return 'gone' if not (proc / str(target['pid'])).exists() else 'unknown'
+    if fields['start_time'] != target['start_time']:
+        return 'gone'
+    boot = control.boot_identity(proc)
+    if boot is None:
+        return 'unknown'
+    if boot != target['boot_id']:
+        return 'gone'
+    if control.owner_of(target['pid'], proc) not in owners:
+        return 'unknown'
+    if (exe_name(target['pid'], proc) or fields['comm']) != target['name']:
+        return 'unknown'
+    return 'same'
+
+
+def same_target(target, proc, owners):
+    return target_state(target, proc, owners) == 'same'
 
 
 def _send(target, sig, proc, owners, pidfd_open, send, close):
     """Signal one target by pidfd.  'gone' when it exited before the signal landed."""
     validate = lambda: same_target(target, proc, owners)
-    if not validate():
-        return 'gone'
+    state = target_state(target, proc, owners)
+    if state != 'same':
+        return 'gone' if state == 'gone' else 'unverifiable: identity could not be read'
     try:
         result = control._signal_identity(target, sig, proc, validate, pidfd_open, send, close)
     except ProcessLookupError:
@@ -393,9 +417,11 @@ def _send(target, sig, proc, owners, pidfd_open, send, close):
         return 'error:' + type(error).__name__
     if result.get('ok'):
         return 'sent'
-    # _signal_identity re-validates after opening the pidfd; a changed identity
-    # there means the process exited (or its pid moved on) in between.
-    return 'gone' if not validate() else 'refused:' + str(result.get('reason', ''))[:120]
+    # _signal_identity re-validates after opening the pidfd; only a provable exit
+    # in between counts as done.
+    if target_state(target, proc, owners) == 'gone':
+        return 'gone'
+    return 'refused:' + str(result.get('reason', ''))[:120]
 
 
 def stop_batch(targets, proc=Path('/proc'), owners=REAP_OWNERS, pidfd_open=None, send=None,
@@ -419,7 +445,9 @@ def stop_batch(targets, proc=Path('/proc'), owners=REAP_OWNERS, pidfd_open=None,
     while waiting and waited < grace:
         sleep(0.5)
         waited += 0.5
-        waiting = [i for i in waiting if same_target(targets[i], proc, owners)]
+        # An unreadable identity is not an exit:  keep it in the KILL pass, which
+        # then reports it as unverifiable instead of a success.
+        waiting = [i for i in waiting if target_state(targets[i], proc, owners) != 'gone']
     for i in waiting:
         state = _send(targets[i], signal.SIGKILL, proc, owners, pidfd_open, send, close)
         if state == 'sent':

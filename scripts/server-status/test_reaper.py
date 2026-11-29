@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import signal
 import subprocess
 import contextlib
@@ -248,7 +249,7 @@ class ReaperTests(unittest.TestCase):
         target, sent = self.target(), []
         def send(fd, sig, *_):
             sent.append(sig)
-            (self.host.proc / '101' / 'stat').unlink()
+            shutil.rmtree(self.host.proc / '101')
         result = reaper.stop(target, proc=self.host.proc, owners=(ME,), pidfd_open=lambda *_: 9,
                              send=send, close=lambda fd: None, sleep=lambda s: None)
         self.assertEqual((result, sent), ({'ok': True, 'signal': 'TERM'}, [signal.SIGTERM]))
@@ -278,7 +279,7 @@ class ReaperTests(unittest.TestCase):
             return 9
         def send(fd, sig, *_):
             sent.append(sig)
-            (self.host.proc / '102' / 'stat').unlink()
+            shutil.rmtree(self.host.proc / '102')
         outcomes = reaper.stop_batch([first, second], proc=self.host.proc, owners=(ME,), pidfd_open=opener,
                                      send=send, close=lambda fd: None, sleep=lambda s: None)
         self.assertEqual(outcomes[0]['ok'], True)
@@ -299,6 +300,26 @@ class ReaperTests(unittest.TestCase):
         self.assertEqual(sent.count(signal.SIGTERM), 40)
         self.assertEqual(sent.count(signal.SIGKILL), 40)
         self.assertTrue(all(o == {'ok': True, 'signal': 'KILL'} for o in outcomes))
+
+    def test_an_unreadable_identity_is_neither_signalled_nor_a_success(self):
+        target, sent = self.target(), []
+        (self.host.proc / 'sys/kernel/random/boot_id').write_text('garbage')
+        result = reaper.stop(target, proc=self.host.proc, owners=(ME,), pidfd_open=lambda *_: 9,
+                             send=lambda fd, sig, *_: sent.append(sig), close=lambda fd: None, sleep=lambda s: None)
+        self.assertEqual(sent, [])
+        self.assertFalse(result['ok'])
+        self.assertIn('unverifiable', result['reason'])
+
+    def test_an_identity_that_turns_unreadable_after_term_is_not_counted_as_stopped(self):
+        target, sent = self.target(), []
+        def send(fd, sig, *_):
+            sent.append(sig)
+            (self.host.proc / '101' / 'stat').write_text('unparseable')
+        result = reaper.stop(target, proc=self.host.proc, owners=(ME,), pidfd_open=lambda *_: 9,
+                             send=send, close=lambda fd: None, sleep=lambda s: None)
+        self.assertEqual(sent, [signal.SIGTERM])
+        self.assertFalse(result['ok'])
+        self.assertIn('unverifiable', result['reason'])
 
     def test_an_unexpected_signal_error_is_recorded_not_raised(self):
         target = self.target()
