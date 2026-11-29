@@ -373,8 +373,18 @@ struct ServerWidgetView: View {
                               text: server.memory?.percentText ?? server.headline?.memoryText,
                               severity: server.memory?.severity ?? server.headline?.memorySeverity)
                     }
+                } else if let server = snap.server, server.resolvedState() != .notConfigured {
+                    // The block prints a note for the noReading, stale and
+                    // error states and the readings for .ok;  small and
+                    // medium take the compact one-line form so the header
+                    // above stays the only Server label on the card.
+                    WidgetServerBlock(server: server, compact: !large)
                 } else {
-                    WidgetServerBlock(server: snap.server)
+                    // The widget copy carries no server block (server
+                    // opt-in off, an older Mac, or no server access on
+                    // this link):  say so instead of drawing a blank
+                    // body under the header.
+                    EmptyWidgetView(title: "Hog Hunter", message: "Open Hog Hunter to see your server.")
                 }
 
                 Spacer(minLength: 0)
@@ -726,10 +736,10 @@ struct HogHunterLargeWidgetView: View {
                                 .font(.caption.weight(.medium))
                                 .lineLimit(1)
                             Spacer()
-                            Text(row.cpuText)
+                            Text(entry.busyRank == .memory ? row.memoryText : row.cpuText)
                                 .font(.caption.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.primary)
-                            Text(row.memoryText)
+                            Text(entry.busyRank == .memory ? row.cpuText : row.memoryText)
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
