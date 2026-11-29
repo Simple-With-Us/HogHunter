@@ -8,5 +8,7 @@ Type=oneshot
 ExecStart=/usr/bin/python3 -I /usr/local/libexec/hoghunter-reaper/reaper.py run --confirm
 Nice=19
 IOSchedulingClass=idle
+# A run TERMs its whole batch, waits one shared 10-second grace period and KILLs what
+# remains, so even 200 stops finish in well under a minute; the margin covers a slow /proc.
 TimeoutStartSec=5min
 SyslogIdentifier=hoghunter-reaper

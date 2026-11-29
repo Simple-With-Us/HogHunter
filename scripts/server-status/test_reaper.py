@@ -259,13 +259,54 @@ class ReaperTests(unittest.TestCase):
                              send=lambda fd, sig, *_: sent.append(sig), close=lambda fd: None, sleep=lambda s: None)
         self.assertEqual((result, sent), ({'ok': True, 'signal': 'KILL'}, [signal.SIGTERM, signal.SIGKILL]))
 
-    def test_stop_refuses_a_changed_identity(self):
+    def test_a_changed_identity_is_never_signalled(self):
         target, sent = self.target(), []
         target['start_time'] += 1
         result = reaper.stop(target, proc=self.host.proc, owners=(ME,), pidfd_open=lambda *_: 9,
                              send=lambda fd, sig, *_: sent.append(sig), close=lambda fd: None, sleep=lambda s: None)
-        self.assertFalse(result['ok'])
         self.assertEqual(sent, [])
+        self.assertIsNone(result['signal'])
+
+    def test_a_target_that_exits_before_its_signal_does_not_end_the_batch(self):
+        first = self.target()
+        start = self.host.add(102, cwd=str(self.host.root / 'gone2') + ' (deleted)', age_hours=5)
+        second = {'pid': 102, 'start_time': start, 'boot_id': BOOT, 'name': 'node'}
+        sent = []
+        def opener(pid, flags):
+            if pid == 101:
+                raise ProcessLookupError(3, 'No such process')
+            return 9
+        def send(fd, sig, *_):
+            sent.append(sig)
+            (self.host.proc / '102' / 'stat').unlink()
+        outcomes = reaper.stop_batch([first, second], proc=self.host.proc, owners=(ME,), pidfd_open=opener,
+                                     send=send, close=lambda fd: None, sleep=lambda s: None)
+        self.assertEqual(outcomes[0]['ok'], True)
+        self.assertIsNone(outcomes[0]['signal'])
+        self.assertEqual(outcomes[1], {'ok': True, 'signal': 'TERM'})
+        self.assertEqual(sent, [signal.SIGTERM])
+
+    def test_a_batch_shares_one_grace_period(self):
+        targets = []
+        for pid in range(110, 150):
+            start = self.host.add(pid, cwd=str(self.host.root / f'g{pid}') + ' (deleted)', age_hours=5)
+            targets.append({'pid': pid, 'start_time': start, 'boot_id': BOOT, 'name': 'node'})
+        sleeps, sent = [], []
+        outcomes = reaper.stop_batch(targets, proc=self.host.proc, owners=(ME,), pidfd_open=lambda *_: 9,
+                                     send=lambda fd, sig, *_: sent.append(sig), close=lambda fd: None,
+                                     sleep=sleeps.append, grace=10.0)
+        self.assertEqual(sum(sleeps), 10.0, '40 stubborn targets wait one grace period, not forty')
+        self.assertEqual(sent.count(signal.SIGTERM), 40)
+        self.assertEqual(sent.count(signal.SIGKILL), 40)
+        self.assertTrue(all(o == {'ok': True, 'signal': 'KILL'} for o in outcomes))
+
+    def test_an_unexpected_signal_error_is_recorded_not_raised(self):
+        target = self.target()
+        def opener(pid, flags):
+            raise PermissionError(1, 'Operation not permitted')
+        result = reaper.stop(target, proc=self.host.proc, owners=(ME,), pidfd_open=opener,
+                             send=lambda *_: None, close=lambda fd: None, sleep=lambda s: None)
+        self.assertEqual(result, {'ok': False, 'reason': 'error:PermissionError'})
 
     # --- main ---
     def run_main(self, argv, candidates=(), stop_result=None):
@@ -273,9 +314,11 @@ class ReaperTests(unittest.TestCase):
         audits, stops = [], []
         def survey_fn(proc, previous):
             return list(candidates), {'k': {'at': NOW, 'ticks': 1}}, {'orphans': len(candidates)}
-        def stop_fn(target, proc):
-            stops.append(target['pid'])
-            return stop_result or {'ok': True, 'signal': 'TERM'}
+        def stop_fn(targets, proc):
+            if isinstance(stop_result, Exception):
+                raise stop_result
+            stops.extend(t['pid'] for t in targets)
+            return [stop_result or {'ok': True, 'signal': 'TERM'} for _ in targets]
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = reaper.main(argv, proc=self.host.proc, state_dir=state, audit_fn=audits.append,
@@ -304,6 +347,13 @@ class ReaperTests(unittest.TestCase):
         self.assertEqual(result['freed_memory_bytes'], 1024)
         self.assertEqual(json.loads((state / 'observations.json').read_text()), {'k': {'at': NOW, 'ticks': 1}})
         self.assertEqual(oct((state / 'observations.json').stat().st_mode & 0o777), '0o600')
+
+    def test_a_failing_stop_still_pairs_every_audit_record(self):
+        cand = [{'pid': p, 'start_time': 1, 'boot_id': BOOT, 'name': 'node', 'class': 'idle-lane'} for p in (5, 6)]
+        code, result, audits, _, _ = self.run_main(['run', '--confirm'], cand, stop_result=OSError('boom'))
+        self.assertEqual(code, 0)
+        self.assertEqual([a['event'] for a in audits], ['stop-started'] * 2 + ['stop-finished'] * 2)
+        self.assertTrue(all(not s['ok'] for s in result['stopped']))
 
     def test_non_root_is_refused(self):
         out = io.StringIO()

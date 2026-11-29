@@ -380,23 +380,57 @@ def same_target(target, proc, owners):
             and (exe_name(target['pid'], proc) or fields['comm']) == target['name'])
 
 
-def stop(target, proc=Path('/proc'), owners=REAP_OWNERS, pidfd_open=None, send=None,
-         close=os.close, sleep=time.sleep, grace=TERM_GRACE):
+def _send(target, sig, proc, owners, pidfd_open, send, close):
+    """Signal one target by pidfd.  'gone' when it exited before the signal landed."""
     validate = lambda: same_target(target, proc, owners)
-    first = control._signal_identity(target, signal.SIGTERM, proc, validate, pidfd_open, send, close)
-    if not first.get('ok'):
-        return {'ok': False, 'reason': first.get('reason', 'signal refused')}
+    if not validate():
+        return 'gone'
+    try:
+        result = control._signal_identity(target, sig, proc, validate, pidfd_open, send, close)
+    except ProcessLookupError:
+        return 'gone'
+    except OSError as error:
+        return 'error:' + type(error).__name__
+    if result.get('ok'):
+        return 'sent'
+    # _signal_identity re-validates after opening the pidfd; a changed identity
+    # there means the process exited (or its pid moved on) in between.
+    return 'gone' if not validate() else 'refused:' + str(result.get('reason', ''))[:120]
+
+
+def stop_batch(targets, proc=Path('/proc'), owners=REAP_OWNERS, pidfd_open=None, send=None,
+               close=os.close, sleep=time.sleep, grace=TERM_GRACE):
+    """SIGTERM every target, one shared grace period, then SIGKILL the same processes that remain.
+
+    One grace period for the whole batch keeps a large run inside the unit's timeout, and a
+    target that exits on its own at any point is a success, never an error that ends the run.
+    """
+    outcomes = []
+    for target in targets:
+        state = _send(target, signal.SIGTERM, proc, owners, pidfd_open, send, close)
+        if state == 'sent':
+            outcomes.append({'ok': True, 'signal': 'TERM'})
+        elif state == 'gone':
+            outcomes.append({'ok': True, 'signal': None, 'note': 'exited before the stop'})
+        else:
+            outcomes.append({'ok': False, 'reason': state})
+    waiting = [i for i, o in enumerate(outcomes) if o.get('signal') == 'TERM']
     waited = 0.0
-    while waited < grace:
+    while waiting and waited < grace:
         sleep(0.5)
         waited += 0.5
-        if not validate():
-            return {'ok': True, 'signal': 'TERM'}
-    second = control._signal_identity(target, signal.SIGKILL, proc, validate, pidfd_open, send, close)
-    if not second.get('ok'):
-        # Identity changed between the checks: it exited after TERM.
-        return {'ok': True, 'signal': 'TERM'}
-    return {'ok': True, 'signal': 'KILL'}
+        waiting = [i for i in waiting if same_target(targets[i], proc, owners)]
+    for i in waiting:
+        state = _send(targets[i], signal.SIGKILL, proc, owners, pidfd_open, send, close)
+        if state == 'sent':
+            outcomes[i] = {'ok': True, 'signal': 'KILL'}
+        elif state != 'gone':
+            outcomes[i] = {'ok': False, 'signal': 'TERM', 'reason': 'still running after TERM; ' + state}
+    return outcomes
+
+
+def stop(target, **kwargs):
+    return stop_batch([target], **kwargs)[0]
 
 
 def audit(record, path=AUDIT_LOG):
@@ -431,7 +465,7 @@ def run_lock(path=LOCK_PATH):
 
 
 def main(argv=None, proc=Path('/proc'), state_dir=STATE_DIR, audit_fn=audit, lock_path=LOCK_PATH,
-         require_root=lambda: os.geteuid() == 0, stop_fn=stop, survey_fn=survey):
+         require_root=lambda: os.geteuid() == 0, stop_fn=stop_batch, survey_fn=survey):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest='command')
     sub.add_parser('scan', help='read only: what a run would stop now')
@@ -456,9 +490,14 @@ def main(argv=None, proc=Path('/proc'), state_dir=STATE_DIR, audit_fn=audit, loc
             stopped = []
             if command == 'run' and args.confirm:
                 save_state(state_dir, observations)
-                for target in candidates[:MAX_STOPS_PER_RUN]:
+                batch = candidates[:MAX_STOPS_PER_RUN]
+                for target in batch:
                     audit_fn({'event': 'stop-started', **target})
-                    outcome = stop_fn(target, proc=proc)
+                try:
+                    outcomes = stop_fn(batch, proc=proc)
+                except OSError as error:
+                    outcomes = [{'ok': False, 'reason': 'stop failed: ' + type(error).__name__}] * len(batch)
+                for target, outcome in zip(batch, outcomes):
                     audit_fn({'event': 'stop-finished', 'pid': target['pid'], 'start_time': target['start_time'], **outcome})
                     stopped.append({**target, **outcome})
                 result['stopped'] = stopped
