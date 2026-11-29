@@ -1,0 +1,55 @@
+name: hh-agent Build
+
+# Builds the hh-agent Linux companion from linux-companion/ whenever its
+# source changes.  Pull requests get a vet, test and build check.  A push to
+# main publishes the static linux/amd64 binary as the hh-agent-linux-amd64
+# workflow artifact, so the host install always comes from main.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "linux-companion/**"
+      - ".github/workflows/hh-agent-build.yml"
+  pull_request:
+    paths:
+      - "linux-companion/**"
+      - ".github/workflows/hh-agent-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build hh-agent (linux/amd64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: linux-companion
+    steps:
+      - name: Check Out
+        uses: actions/checkout@v4
+      - name: Set Up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: linux-companion/go.mod
+          cache: false
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+      - name: Build
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/dist/hh-agent" ./cmd/hh-agent
+          cd "$GITHUB_WORKSPACE/dist" && sha256sum hh-agent > hh-agent.sha256
+      - name: Upload Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hh-agent-linux-amd64
+          path: |
+            dist/hh-agent
+            dist/hh-agent.sha256
+          if-no-files-found: error
+          retention-days: 90
