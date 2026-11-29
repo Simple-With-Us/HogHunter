@@ -85,3 +85,35 @@ The existing single writer now adds optional `storage_diagnostics`: selected Doc
 Collection overlaps existing live tasks under a ten-second diagnostics deadline: selected local-socket Docker info gets at most two seconds, aggregate system-df at most eight seconds within the remaining deadline, and a flat-blob child gets at most two seconds within that deadline.  The child runs at nice 19 and idle I/O priority, walks no snapshot contents, follows no symlinks, stays on the root device, reads metadata only, and caps its own flat pass at 1.5 seconds and 20,000 entries.  The existing bounded runner also caps output and owns/reaps the child.  Failed, missing, malformed or over-budget sources remain explicitly unavailable or incomplete; partial totals never establish a baseline.
 
 Blob allocation uses st_blocks rather than apparent length.  Hour/day timestamp cohorts describe allocation currently held by modified files, never net growth or reclaim candidates.  A complete observation may compare with the last complete observation of the same host/device/directory inode, stored only by the existing writer in `hoghunter-storage-baseline.json`.  A first observation, identity change, invalid baseline or failed sample never invents a zero delta.  No direct containerd deletion, snapshot traversal, new scheduler, second writer or retention change is added.  The optional native models and Container Storage rows retain source freshness, explicit missing readings and overlap limitations.
+
+## Orphan Reaper
+
+`reaper.py` stops orphaned agent and test processes that hold memory and swap after their parent session is gone.  It runs hourly as root from `hoghunter-reaper.timer` (installed copy `/usr/local/libexec/hoghunter-reaper/reaper.py`, beside a copy of `control.py`, whose identity helpers, protected names, protected units and pidfd signalling it reuses).  It is the only automatic stop path on the server; `control.py` stays the only manual one.
+
+A process qualifies only by positive identification, never by a refuse-list.  It must be an orphan (its parent is init or its owner's `systemd --user` manager), owned by `jay`, without a terminal, outside `/system.slice/`, containers and `PROTECTED_UNITS`, not the MainPID of its own unit (an unknown MainPID fails closed), not a protected or session-keeping executable, and free of a `.janitor-keep` marker in its working folder or any parent.  It must then match one class on two observations at least 45 minutes apart, so the first run after a deploy, or after a process first matches, only observes:
+
+| Class | Rule |
+| --- | --- |
+| `deleted-cwd` | Its working folder was deleted; at least 1 hour old. |
+| `idle-lane` | Working folder inside `lanes/<Repo>/<lane>`; at most 1 second of CPU between observations; no ESTABLISHED TCP socket (listening alone does not protect); no parented process of the owner still working in that lane; at least 12 hours old. |
+| `runaway` | An interpreter (`python*`, `node`, `deno`, `bun`, `ruby`, `perl`) at least 24 hours old, averaging 0.8 of a core over its life and between observations, with no ESTABLISHED TCP socket, working under the owner's home, a lane or a temp root. |
+
+A stop sends SIGTERM through a pidfd after re-checking boot id, start ticks, owner and executable, and SIGKILL only if the same process is still there 10 seconds later.  Each stop writes `stop-started` and `stop-finished` records to the root-only `/var/log/hoghunter-reaper.jsonl` (pid, start ticks, executable name, class, lane folder name, age, resident and swap bytes; never argv, environment or a full path).  Observations live in `/var/lib/hoghunter/reaper/observations.json` (mode 0600, keyed by boot id, pid and start ticks, so a reused pid is a new process).  `scan` and `run --dry-run` read only and write nothing.  At most 200 stops per run.  Like `control.py` it never reads argv or environments, and a test enforces that.
+
+The rules come from the November 29 cleanup (HH-239):  42 idle tsx `chat-bridge.ts` test servers orphaned by a Clutch lane's test runs for up to 59 hours (about 4.5 GB of memory and swap), an inline `python3 -c` diff that spun one core for 95 hours, and test hosts whose temp folder had been deleted.  A Z Code session holding 82 still-connected MCP servers is not an orphan and is outside this tool.
+
+```sh
+sudo python3 scripts/server-status/reaper.py scan
+sudo python3 scripts/server-status/reaper.py run --dry-run
+python3 scripts/server-status/test_reaper.py
+```
+
+Deploy from a reviewed checkout:
+
+```sh
+sudo install -d -o root -g root -m 0755 /usr/local/libexec/hoghunter-reaper
+sudo install -o root -g root -m 0644 scripts/server-status/reaper.py scripts/server-status/control.py /usr/local/libexec/hoghunter-reaper/
+sudo install -o root -g root -m 0644 scripts/server-status/hoghunter-reaper.service scripts/server-status/hoghunter-reaper.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now hoghunter-reaper.timer
+```
