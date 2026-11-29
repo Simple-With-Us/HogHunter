@@ -1,0 +1,13 @@
+[Unit]
+Description=Run the Hog Hunter orphan reaper hourly
+
+# A process is stopped only after two observations at least 45 minutes apart,
+# so an hourly timer acts on the second run after a process first matches.
+[Timer]
+OnBootSec=30min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

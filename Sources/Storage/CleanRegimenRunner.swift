@@ -94,6 +94,15 @@ final class CleanRegimenRunner: ObservableObject {
     /// does not start the interval's clock.  Kept apart from the gate
     /// failure too, because a partial run did clean what it found.
     private let partialRunKey = "hoghunter.cleaner.regimen.lastPartialRunAt"
+    /// How many partial runs came back to back, and the backoff the latest
+    /// one chose.  A scan that is partial every time (a category whose walk
+    /// always overruns its bound) used to re-walk the whole disk every hour
+    /// forever, whatever interval the owner set:  on the owner's Mac that
+    /// was every hour from November 3 to 29 (HH-239).  The backoff now
+    /// doubles with each partial run in a row, from one hour up to the
+    /// regimen's own interval, and a completed run resets both.
+    private let partialStreakKey = "hoghunter.cleaner.regimen.consecutivePartialRuns"
+    private let partialBackoffKey = "hoghunter.cleaner.regimen.partialBackoffSeconds"
     /// The persisted run trail: a JSON array of the newest finished runs.
     /// Additive beside the clock keys above, in the app-group suite, so an
     /// older build that never heard of it keeps working untouched.
@@ -122,6 +131,19 @@ final class CleanRegimenRunner: ObservableObject {
     /// Same shape and length as the safety gate's backoff, which exists
     /// for the same reason.
     static let partialRetryBackoff: TimeInterval = gateBackoff
+
+    /// The backoff after the `streak`-th partial run in a row:  one hour,
+    /// then two, four, and so on, never longer than the regimen's interval
+    /// (and never shorter than an hour, for a regimen set below that).  The
+    /// interval is the cap because a partial run did clean what it found:
+    /// past that point retrying sooner buys nothing a scheduled run would
+    /// not, and a regimen the owner set to once a day should cost about one
+    /// disk walk a day even when every walk comes back partial.
+    nonisolated static func partialBackoff(streak: Int, intervalHours: Double) -> TimeInterval {
+        let doublings = Double(min(max(streak, 1) - 1, 20))
+        let grown = partialRetryBackoff * pow(2, doublings)
+        return min(grown, max(partialRetryBackoff, intervalHours * 3600))
+    }
 
     /// What the run record says while a partial-discovery run is still in
     /// flight:  only what scan time already knows, nothing about a clean
@@ -306,7 +328,7 @@ final class CleanRegimenRunner: ObservableObject {
         // A partial run backs off like a failed gate: it cleaned what it
         // found, but it did not see the whole disk, so it stays due --
         // just not again at the very next check.
-        if let partial = partialRunAt, now().timeIntervalSince(partial) < Self.partialRetryBackoff {
+        if let partial = partialRunAt, now().timeIntervalSince(partial) < currentPartialBackoff {
             return false
         }
         guard let lastRunAt else { return true }
@@ -330,7 +352,25 @@ final class CleanRegimenRunner: ObservableObject {
 
     /// When the runner may pay for the full scan again after a partial one.
     var partialRetryDate: Date? {
-        partialRunAt.map { $0.addingTimeInterval(Self.partialRetryBackoff) }
+        partialRunAt.map { $0.addingTimeInterval(currentPartialBackoff) }
+    }
+
+    /// The backoff the latest partial run chose (one hour when none was
+    /// recorded, which is what a partial run before HH-239 waited).
+    private var currentPartialBackoff: TimeInterval {
+        let stored = lastRunDefaults.double(forKey: partialBackoffKey)
+        return stored > 0 ? stored : Self.partialRetryBackoff
+    }
+
+    /// Partial runs in a row so far; read for tests and the run record.
+    var consecutivePartialRuns: Int {
+        lastRunDefaults.integer(forKey: partialStreakKey)
+    }
+
+    private func clearPartialHold() {
+        lastRunDefaults.removeObject(forKey: partialRunKey)
+        lastRunDefaults.removeObject(forKey: partialStreakKey)
+        lastRunDefaults.removeObject(forKey: partialBackoffKey)
     }
 
     /// The one status line the panel shows: running, gate retry time,
@@ -612,7 +652,7 @@ final class CleanRegimenRunner: ObservableObject {
         let started = now()
         lastRunDefaults.set(started, forKey: defaultsKey)
         lastRunDefaults.removeObject(forKey: dueSinceKey)
-        lastRunDefaults.removeObject(forKey: partialRunKey)
+        clearPartialHold()
         updateNextRun(regimen: plan, lastRunAt: started)
     }
 
@@ -701,14 +741,21 @@ final class CleanRegimenRunner: ObservableObject {
                 // A completed run clears every hold it could have been
                 // under:  the gate's backoff and the partial scan's alike.
                 lastRunDefaults.removeObject(forKey: gateFailureKey)
-                lastRunDefaults.removeObject(forKey: partialRunKey)
+                clearPartialHold()
                 updateNextRun(regimen: regimen, lastRunAt: started)
             } else {
                 if gateFailed {
                     lastRunDefaults.set(started, forKey: gateFailureKey)
                 }
+                var partialWait = Self.partialRetryBackoff
                 if discoveryPartial {
+                    // A cancelled partial run is not a new one in the streak.
+                    let streak = consecutivePartialRuns + (Task.isCancelled ? 0 : 1)
+                    partialWait = Self.partialBackoff(streak: streak,
+                                                      intervalHours: regimen.effectiveIntervalHours)
                     lastRunDefaults.set(started, forKey: partialRunKey)
+                    lastRunDefaults.set(streak, forKey: partialStreakKey)
+                    lastRunDefaults.set(partialWait, forKey: partialBackoffKey)
                 }
                 // A failed gate or a partial scan waits out its backoff, so
                 // that is the time to publish.  The check interval would
@@ -716,7 +763,7 @@ final class CleanRegimenRunner: ObservableObject {
                 // to start for an hour, and the waiting reason is already
                 // gone by then.
                 let retryAfter = gateFailed ? Self.gateBackoff
-                    : discoveryPartial ? Self.partialRetryBackoff : checkInterval
+                    : discoveryPartial ? partialWait : checkInterval
                 nextRunDate = regimen.isEnabled
                     ? started.addingTimeInterval(retryAfter)
                     : nil

@@ -1,0 +1,14 @@
+[Unit]
+Description=Hog Hunter orphan reaper (stops orphaned agent and test processes; see reaper.py)
+Documentation=file:///mnt/fleet-extra/Code/HogHunter/scripts/server-status/README.md
+
+[Service]
+Type=oneshot
+# reaper.py loads control.py from its own folder, so both are installed side by side.
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/hoghunter-reaper/reaper.py run --confirm
+Nice=19
+IOSchedulingClass=idle
+# A run TERMs its whole batch, waits one shared 10-second grace period and KILLs what
+# remains, so even 200 stops finish in well under a minute; the margin covers a slow /proc.
+TimeoutStartSec=5min
+SyslogIdentifier=hoghunter-reaper
