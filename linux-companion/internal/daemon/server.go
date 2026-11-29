@@ -357,7 +357,11 @@ func (s *Server) handleProcessAction(w http.ResponseWriter, r *http.Request, act
 	}
 	pidStr := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/v1/processes/"), "/kill")
 	pid, err := strconv.Atoi(pidStr)
-	if err != nil {
+	if err != nil || pidStr != strconv.Itoa(pid) {
+		// Canonical form only: a non-canonical pidStr (a leading sign or
+		// leading zeros) parses fine but makes the /proc reads below fail,
+		// which would hand the safety check empty comm/cmdline values and
+		// bypass the protected-process policy.
 		errJSON(w, 400, "bad pid")
 		return
 	}
