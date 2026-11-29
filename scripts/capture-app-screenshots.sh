@@ -86,6 +86,9 @@ EXTRA_SCREENS = [
     ("vacuum", ["-HogHunterVacuum"]),
     ("cleaner", ["-HogHunterCleaner"]),
     ("cleaner-extreme", ["-HogHunterCleanerExtreme"]),
+    ("widget-server", ["-HogHunterWidgetPreview", "-HogHunterWidgetServer"]),
+    ("widget-mac", ["-HogHunterWidgetPreview", "-HogHunterWidgetMac"]),
+    ("widget-large", ["-HogHunterWidgetPreview", "-HogHunterWidgetLarge"]),
 ]
 
 
