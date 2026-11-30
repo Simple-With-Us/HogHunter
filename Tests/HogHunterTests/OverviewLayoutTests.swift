@@ -172,12 +172,21 @@ final class OverviewLayoutTests: XCTestCase {
         XCTAssertGreaterThan(tall, short + 150, "the scroll did not grow with the window (short \(Int(short))pt, tall \(Int(tall))pt)")
     }
 
+    private func activityFixtureRows(count: Int, memoryStep: UInt64) -> [(String, Double, UInt64)] {
+        (0..<count).map { index in
+            let name = "Worker \(index)"
+            let cpu = Double(100 - index)
+            let memory = UInt64(index + 1) * memoryStep
+            return (name, cpu, memory)
+        }
+    }
+
     func testOverviewShowsACompactActivityPreviewWithinThePageScroll() throws {
         let suiteName = "hh-overview-layout-\(UUID().uuidString)"
         let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { suite.removePersistentDomain(forName: suiteName) }
-        let sixRows = (0..<6).map { ("Worker \($0)", Double(100 - $0), UInt64($0 + 1) * 1_000_000) }
-        let manyRows = (0..<19).map { ("Worker \($0)", Double(100 - $0), UInt64($0 + 1) * 1_000_000) }
+        let sixRows = activityFixtureRows(count: 6, memoryStep: 1_000_000)
+        let manyRows = activityFixtureRows(count: 19, memoryStep: 1_000_000)
         let emptyHeight = try overviewActivityHeight(in: grownSize, preferences: suite, processRows: [])
         let previewHeight = try overviewActivityHeight(in: grownSize, preferences: suite, processRows: sixRows)
         let crowdedHeight = try overviewActivityHeight(in: grownSize, preferences: suite, processRows: manyRows)
@@ -189,7 +198,7 @@ final class OverviewLayoutTests: XCTestCase {
         let suiteName = "hh-overview-sort-\(UUID().uuidString)"
         let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { suite.removePersistentDomain(forName: suiteName) }
-        let rows = (0..<32).map { ("Worker \($0)", Double(100 - $0), UInt64($0 + 1) * 100_000_000) }
+        let rows = activityFixtureRows(count: 32, memoryStep: 100_000_000)
         let store = populatedStore(suite, processRows: rows)
         XCTAssertEqual(store.rows.first?.name, "Worker 0")
         XCTAssertFalse(store.rows.contains { $0.name == "Worker 31" })

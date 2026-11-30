@@ -582,11 +582,21 @@ final class CompanionModel {
 
     func enterDemoMode() {
         resetCleaner()
+        // An in-flight live read must not replace the sample after this switch.
+        refreshGeneration += 1
         isDemoMode = true
-        snapshot = Self.sample
-        // The sample's dates are fixed; the demo shows runs that look recent.
-        snapshot?.maintain = Self.sampleMaintain(now: Date())
+        let now = Date()
+        var sample = Self.sample
+        sample.maintain = Self.sampleMaintain(now: now)
+        sample.server = Self.sampleServer(now: now)
+        snapshot = sample
         phase = .live
+    }
+
+    private func renewDemoServerIfNeeded(now: Date = Date()) {
+        if snapshot?.server?.resolvedState(now: now) != .ok {
+            snapshot?.server = Self.sampleServer(now: now)
+        }
     }
 
     func exitDemoMode() {
@@ -711,6 +721,7 @@ final class CompanionModel {
     /// phone, as on the Mac.  The answer lands in `serverActionOutcome`.
     func runServerAction(_ action: CompanionServerActionRequest, rowName: String) async {
         guard !isRunningServerAction else { return }
+        if isDemoMode { renewDemoServerIfNeeded() }
         if !action.isMaintenance, snapshot?.server?.resolvedState() != .ok {
             serverActionOutcome = ServerActionOutcome(
                 title: rowName,
@@ -753,6 +764,9 @@ final class CompanionModel {
         serverRefreshNote = nil
         if isDemoMode {
             try? await Task.sleep(for: .seconds(1))
+            if isDemoMode, !Task.isCancelled {
+                snapshot?.server = Self.sampleServer(now: Date())
+            }
             return
         }
         guard let saved, let endpoint = activeEndpoint(for: saved), CompanionPeer.isTrustedEndpoint(endpoint) else {
@@ -1452,6 +1466,10 @@ final class CompanionModel {
     }
 
     func refresh() async {
+        if isDemoMode {
+            renewDemoServerIfNeeded()
+            return
+        }
         guard let saved, let endpoint = activeEndpoint(for: saved) else {
             if didBrowse, let saved, saved.remoteHost == nil, discovered.first(where: { $0.id == saved.peerID }) == nil {
                 if phase != .code(saved.peerID) {
@@ -1480,6 +1498,7 @@ final class CompanionModel {
             storeSnapshotForWidgets(fetched)
             Task { await upgradeToDeviceTokenIfNeeded() }
         } catch CompanionClientError.unauthorized {
+            guard generation == refreshGeneration else { return }
             snapshot = nil
             if pairingDismissed {
                 // The user already cancelled this pairing attempt; the next
@@ -1496,12 +1515,14 @@ final class CompanionModel {
                 phase = .code(saved.peerID)
             }
         } catch CompanionClientError.throttled(let seconds) {
+            guard generation == refreshGeneration else { return }
             // Told to wait (429): the poll loop sleeps until then.  Not a
             // disconnect, so the status line keeps what it said.
             if seconds > 0 {
                 snapshotRetryAvailableAt = Date().addingTimeInterval(TimeInterval(seconds))
             }
         } catch {
+            guard generation == refreshGeneration else { return }
             if snapshot == nil {
                 phase = .offline
                 if let host = saved.remoteHost {
