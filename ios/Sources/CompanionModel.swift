@@ -1814,7 +1814,7 @@ final class CompanionModel {
 
     static let sample = CompanionSnapshot(
         version: CompanionService.version,
-        hostName: "Mac",
+        hostName: "This Mac",
         sampledAt: Date(timeIntervalSince1970: 1_758_000_000),
         hasBaseline: true,
         window: "Now",
