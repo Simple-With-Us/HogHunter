@@ -62,7 +62,7 @@ usage() {
   cat >&2 <<'USAGE'
 usage: scripts/mac-release-build.sh [--build-only | --release]
 
-  --build-only   xcodegen + xcodebuild a universal Release bundle into dist/,
+  --build-only   xcodegen + xcodebuild an Apple Silicon Release bundle into dist/,
                  sign it (Developer ID, hardened runtime, secure timestamp),
                  write the Sparkle Info.plist keys, and verify the signature.
                  With HOGHUNTER_ALLOW_ADHOC_VALIDATION=1 the bundle is signed
@@ -219,15 +219,13 @@ build_and_stage() {
   (cd "$ROOT_DIR" && xcodegen generate)
   local derived="$ROOT_DIR/build-release"
   rm -rf "$APP_BUNDLE" "$derived"
-  local arch_args=()
-  if [[ "${HOGHUNTER_UNIVERSAL:-1}" == "1" ]]; then
-    arch_args=(-arch arm64 -arch x86_64)
-  fi
   local sentry_args=()
   [[ -n "${SENTRY_DSN:-}" ]] && sentry_args=(SENTRY_DSN="$SENTRY_DSN")
   /usr/bin/xcodebuild -project "$ROOT_DIR/HogHunter.xcodeproj" \
     -scheme HogHunter -configuration Release \
-    -derivedDataPath "$derived" ${arch_args[@]+"${arch_args[@]}"} \
+    -destination 'generic/platform=macOS' \
+    -derivedDataPath "$derived" \
+    ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
     CODE_SIGN_STYLE=Manual CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
     ${sentry_args[@]+"${sentry_args[@]}"} \
     build
@@ -235,14 +233,10 @@ build_and_stage() {
   [[ -d "$product" ]] || { echo "error: built app not found at $product" >&2; exit 1; }
   mkdir -p "$DIST_DIR"
   /usr/bin/ditto "$product" "$APP_BUNDLE"
-  if [[ "${HOGHUNTER_UNIVERSAL:-1}" == "1" ]]; then
-    local archs
-    archs="$(/usr/bin/lipo -archs "$APP_CONTENTS/MacOS/$EXECUTABLE_NAME" 2>/dev/null || true)"
-    echo "architectures: $archs"
-    for wanted in arm64 x86_64; do
-      [[ " $archs " == *" $wanted "* ]] || { echo "error: universal build is missing $wanted: $archs" >&2; exit 1; }
-    done
-  fi
+  local archs
+  archs="$(/usr/bin/lipo -archs "$APP_CONTENTS/MacOS/$EXECUTABLE_NAME")"
+  echo "architectures: $archs"
+  [[ "$archs" == arm64 ]] || { echo "error: expected arm64-only Mac release, got: $archs" >&2; exit 1; }
   assert_sparkle_embedded
   write_versions
   write_sparkle_plist_entries

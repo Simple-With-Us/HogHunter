@@ -5,7 +5,7 @@ Owner ruling, Tue, Sep 29, 2026: every fleet Mac app updates itself seamlessly, 
 ## What Happens
 
 1. A PR merges to `main` and changes the Mac app (`Sources/`, `Assets.xcassets`, `project.yml`, or the build scripts).
-2. `.github/workflows/mac-release.yml` builds a universal Release bundle with `xcodegen` + `xcodebuild`, signs it with the Developer ID Application certificate (hardened runtime, secure timestamp, nested code signed inside-out), notarizes and staples the app and the DMG, and writes an appcast whose one item is the new ZIP, signed with Hog Hunter's EdDSA key.
+2. `.github/workflows/mac-release.yml` builds an Apple Silicon Release bundle with `xcodegen` + `xcodebuild`, signs it with the Developer ID Application certificate (hardened runtime, secure timestamp, nested code signed inside-out), notarizes and staples the app and the DMG, and writes an appcast whose one item is the new ZIP, signed with Hog Hunter's EdDSA key.
 3. The workflow publishes a GitHub release tagged `v<VERSION>-build.<N>`, marked latest, carrying `HogHunter.zip`, `HogHunter.dmg`, their `.sha256` files, `appcast.xml`, and `release-plan.json`, then confirms the live feed names build N.
 4. Every installed copy checks `https://github.com/Simple-With-Us/HogHunter/releases/latest/download/appcast.xml` once an hour, downloads the new ZIP in the background, verifies its EdDSA signature before unpacking it, and checks that it is signed by the same Developer ID team.
 5. As soon as Hog Hunter is not the frontmost app (for a menu-bar app, nearly always), `AppUpdater` installs the update and relaunches.  If the owner is using Hog Hunter at that moment, the install waits until they switch away.
@@ -29,7 +29,7 @@ Sparkle orders updates using `CFBundleVersion` through `<sparkle:version>`; the 
 | `Sources/App/HogHunterApp.swift` | Starts the updater first thing at launch, adds **Check For Updates…** to the app menu. |
 | `Sources/UI/SettingsView.swift` | Settings ▸ About shows "Automatic updates: On/Off · reason" and the check button. |
 | `Tests/HogHunterTests/AutoUpdateTests.swift` | The availability gate. |
-| `scripts/mac-release-build.sh` | xcodegen + xcodebuild a universal Release, embed and assert `Sparkle.framework`, write the Sparkle Info.plist keys, sign inside-out, run `codesign --verify --deep --strict`, notarize with an App Store Connect API key when `NOTARY_KEY_*` are set, and run `spctl --assess` on the stapled app and DMG. |
+| `scripts/mac-release-build.sh` | xcodegen + xcodebuild an Apple Silicon Release, embed and assert `Sparkle.framework`, write the Sparkle Info.plist keys, sign inside-out, run `codesign --verify --deep --strict`, notarize with an App Store Connect API key when `NOTARY_KEY_*` are set, and run `spctl --assess` on the stapled app and DMG. |
 | `scripts/make_appcast.sh` | Runs Sparkle's `generate_appcast` over one archive and checks the result: one item, EdDSA-signed, pointing at the right URL. |
 | `.github/workflows/mac-release.yml` | The release job.  Also builds and verifies (never publishes) on PRs that touch the bundle. |
 | `.github/actions/infisical-secrets`, `scripts/infisical-fetch.mjs` | Reads the signing certificate from Fleet-OPS "Fleet Secrets" (prod, `/mac-certs`) and the Sparkle private key from the HogHunter Infisical project (prod), with same-named repository secrets as the fallback. |
