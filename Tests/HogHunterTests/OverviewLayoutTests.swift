@@ -172,13 +172,34 @@ final class OverviewLayoutTests: XCTestCase {
         XCTAssertGreaterThan(tall, short + 150, "the scroll did not grow with the window (short \(Int(short))pt, tall \(Int(tall))pt)")
     }
 
-    /// Overview is a summary even when the host has active processes.
-    func testOverviewDoesNotEmbedTheActivityList() throws {
+    func testOverviewShowsACompactActivityPreviewWithinThePageScroll() throws {
         let suiteName = "hh-overview-layout-\(UUID().uuidString)"
         let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { suite.removePersistentDomain(forName: suiteName) }
-        let height = try overviewActivityHeight(in: minimumSize, preferences: suite, processRows: nil)
-        XCTAssertEqual(height, 0, "Overview must route to Activity rather than duplicating its process list")
+        let sixRows = (0..<6).map { ("Worker \($0)", Double(100 - $0), UInt64($0 + 1) * 1_000_000) }
+        let manyRows = (0..<19).map { ("Worker \($0)", Double(100 - $0), UInt64($0 + 1) * 1_000_000) }
+        let emptyHeight = try overviewActivityHeight(in: grownSize, preferences: suite, processRows: [])
+        let previewHeight = try overviewActivityHeight(in: grownSize, preferences: suite, processRows: sixRows)
+        let crowdedHeight = try overviewActivityHeight(in: grownSize, preferences: suite, processRows: manyRows)
+        XCTAssertGreaterThan(previewHeight, emptyHeight + 30)
+        XCTAssertEqual(crowdedHeight, previewHeight, accuracy: 2, "Overview shows six rows and leaves the full list to Activity")
+    }
+
+    func testMacSortReranksBeforeTrimmingTheActivitySample() async throws {
+        let suiteName = "hh-overview-sort-\(UUID().uuidString)"
+        let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { suite.removePersistentDomain(forName: suiteName) }
+        let rows = (0..<32).map { ("Worker \($0)", Double(100 - $0), UInt64($0 + 1) * 100_000_000) }
+        let store = populatedStore(suite, processRows: rows)
+        XCTAssertEqual(store.rows.first?.name, "Worker 0")
+        XCTAssertFalse(store.rows.contains { $0.name == "Worker 31" })
+
+        store.sort = .memory
+        for _ in 0..<100 where store.rows.first?.name != "Worker 31" {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(store.rows.first?.name, "Worker 31")
+        XCTAssertFalse(store.rows.contains { $0.name == "Worker 0" })
     }
 
     /// The panel must fit within the height it is offered rather than asking

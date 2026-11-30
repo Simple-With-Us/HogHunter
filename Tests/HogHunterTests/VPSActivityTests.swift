@@ -172,4 +172,30 @@ final class VPSActivityTests: XCTestCase {
         XCTAssertNil(storage.blobs.allocatedBytes)
         XCTAssertNil(storage.blobs.changeBytes)
     }
+
+    func testCPURanksRawReadingsAndKeepsTiesStableAcrossSnapshots() {
+        let high = process(pid: 1, cpu: 20.4, memory: 100)
+        let lower = process(pid: 2, cpu: 20.1, memory: 90)
+        let tie = process(pid: 3, cpu: 20.1, memory: 110)
+        let unknown = process(pid: 4, cpu: .nan, memory: nil)
+
+        let result = ServerProcessRank.cpu.sorted([tie, lower, unknown, high])
+        XCTAssertEqual(result.map(\.pid), [1, 2, 3, 4])
+        XCTAssertEqual(ServerProcessRank.cpu.sorted([unknown, lower, high, tie]).map(\.id), result.map(\.id))
+    }
+
+    func testMemoryRanksRawBytesAheadOfZeroAndMissingReadings() {
+        let missing = process(pid: 1, cpu: 100, memory: nil)
+        let zero = process(pid: 2, cpu: 10, memory: 0)
+        let lower = process(pid: 3, cpu: 5, memory: 1_070_000_000)
+        let high = process(pid: 4, cpu: 0, memory: 1_070_000_001)
+
+        let result = ServerProcessRank.memory.sorted([missing, lower, high, zero])
+        XCTAssertEqual(result.map(\.pid), [4, 3, 2, 1])
+    }
+
+    private func process(pid: Int, cpu: Double, memory: Int64?) -> VPSProcess {
+        VPSProcess(pid: pid, name: "fixture", startTime: 1, owner: nil, container: nil,
+                   cpuPercent: cpu, memoryBytes: memory, bootID: "fixture-boot")
+    }
 }

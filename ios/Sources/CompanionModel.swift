@@ -291,7 +291,7 @@ final class CompanionModel {
                 snapshot?.flaggedIssues = issues
             }
             phase = .live
-            saved = SavedMac(peerID: "sample", name: "This Mac", token: "SAMPLE")
+            saved = SavedMac(peerID: "sample", name: "Mac", token: "SAMPLE")
             seedScreenshotCleaner()
             // Set before DashboardView exists, so its onAppear consumes the
             // request.  That is the cold-start path the widget's Clean pill hits.
@@ -705,10 +705,19 @@ final class CompanionModel {
         return serverControlEndpoint(for: saved) != nil
     }
 
+    static let serverActionsNeedFreshReading = "Refresh the server reading before using process or workload actions."
+
     /// Runs one server action the person has confirmed.  One at a time on the
     /// phone, as on the Mac.  The answer lands in `serverActionOutcome`.
     func runServerAction(_ action: CompanionServerActionRequest, rowName: String) async {
         guard !isRunningServerAction else { return }
+        if !action.isMaintenance, snapshot?.server?.resolvedState() != .ok {
+            serverActionOutcome = ServerActionOutcome(
+                title: rowName,
+                response: CompanionServerActionResponse(status: "staleReading", error: Self.serverActionsNeedFreshReading)
+            )
+            return
+        }
         isRunningServerAction = true
         defer { isRunningServerAction = false }
         if isDemoMode {
@@ -1784,7 +1793,7 @@ final class CompanionModel {
 
     static let sample = CompanionSnapshot(
         version: CompanionService.version,
-        hostName: "This Mac",
+        hostName: "Mac",
         sampledAt: Date(timeIntervalSince1970: 1_758_000_000),
         hasBaseline: true,
         window: "Now",
@@ -1943,7 +1952,7 @@ final class CompanionModel {
                 loadText: "2.41",
                 history: [24, 27, 31, 29, 36, 44, 52, 48, 41, 37, 33, 30, 34, 39, 46, 51, 43, 38, 36, 35, 38, 40, 37, 38]
             ),
-            memory: CompanionServerMeter(percent: 71, percentText: "71%", detail: "22.7 GB of 32.0 GB", severity: "calm"),
+            memory: CompanionServerMeter(percent: 71, percentText: "71%", detail: "22.7 GB used · 32.0 GB total", severity: "calm"),
             swap: CompanionServerMeter(percent: 12, percentText: "12%", detail: "491 MB of 4.0 GB swapped", severity: "calm"),
             pressure: CompanionServerPressure(
                 sampledAt: reading,
@@ -1985,14 +1994,14 @@ final class CompanionModel {
                 CompanionServerTool(id: "backup", name: "Backups", state: "unknown", stateText: "Unknown", count: 0, reason: "The backup log is not readable by the collector."),
             ],
             processes: [
-                CompanionServerProcess(id: "a1f0c2d4e6b81735", name: "postgres", owner: "postgres", container: "orders-db", cpuText: "118%", memoryText: "6.2 GB", swapText: "120 MB", isTamed: false, actions: ["quit", "forceQuit", "tame", "sample"]),
-                CompanionServerProcess(id: "b2e1d3c5f7a92846", name: "node", owner: "app", container: "storefront-api", cpuText: "64%", memoryText: "1.8 GB", isTamed: false, actions: ["quit", "forceQuit", "tame", "sample"]),
-                CompanionServerProcess(id: "c3d2e4b6a8f03957", name: "ffmpeg", owner: "media", cpuText: "42%", memoryText: "880 MB", isTamed: true, actions: ["quit", "forceQuit", "untame", "sample"]),
-                CompanionServerProcess(id: "d4c3f5a7b9e14a68", name: "dockerd", owner: "root", cpuText: "6%", memoryText: "512 MB", isTamed: false, protectionReason: "Host infrastructure", actions: []),
+                CompanionServerProcess(id: "a1f0c2d4e6b81735", name: "postgres", owner: "postgres", container: "orders-db", cpuText: "118%", memoryText: "6.2 GB", cpuPercent: 118, memoryBytes: 6_657_199_309, swapText: "120 MB", isTamed: false, actions: ["quit", "forceQuit", "tame", "sample"]),
+                CompanionServerProcess(id: "b2e1d3c5f7a92846", name: "node", owner: "app", container: "storefront-api", cpuText: "64%", memoryText: "8.0 GB", cpuPercent: 64, memoryBytes: 8_589_934_592, isTamed: false, actions: ["quit", "forceQuit", "tame", "sample"]),
+                CompanionServerProcess(id: "c3d2e4b6a8f03957", name: "ffmpeg", owner: "media", cpuText: "42%", memoryText: "880 MB", cpuPercent: 42, memoryBytes: 922_746_880, isTamed: true, actions: ["quit", "forceQuit", "untame", "sample"]),
+                CompanionServerProcess(id: "d4c3f5a7b9e14a68", name: "dockerd", owner: "root", cpuText: "6%", memoryText: "512 MB", cpuPercent: 6, memoryBytes: 536_870_912, isTamed: false, protectionReason: "Host infrastructure", actions: []),
             ],
-            processCount: 214,
+            processCount: 4,
             workloads: [
-                CompanionServerWorkload(id: "e5b4a6f8c0d25b79", name: "Storefront API", type: "application", status: "running", isHealthy: true, cpuText: "64%", memoryText: "1.8 GB", actions: ["stop", "restart"]),
+                CompanionServerWorkload(id: "e5b4a6f8c0d25b79", name: "Storefront API", type: "application", status: "running", isHealthy: true, cpuText: "64%", memoryText: "8.0 GB", actions: ["stop", "restart"]),
                 CompanionServerWorkload(id: "f6a5b7c9d1e36c80", name: "Orders Database", type: "database", status: "running", isHealthy: true, cpuText: "118%", memoryText: "6.2 GB", protectionReason: "Protected database", actions: []),
                 CompanionServerWorkload(id: "07f6c8dae2f47d91", name: "Nightly Reports", type: "service", status: "exited", isHealthy: false, actions: ["restart"]),
             ]
@@ -2039,7 +2048,12 @@ final class CompanionModel {
             customScripts: [
                 CompanionMaintainScript(name: "prune-docker.sh", isEnabled: true, mode: "owned", scope: "local"),
                 CompanionMaintainScript(name: "Hog Hunter Maintenance", isEnabled: true, mode: "observed", scope: "local"),
-            ]
+            ],
+            automaticCleanup: CompanionAutomaticCleanupStatus(
+                observedAt: now, isEnabled: true, isRunning: false, isWaiting: false,
+                intervalHours: 24, nextCheckAt: now.addingTimeInterval(3600),
+                lastRunEndedAt: now.addingTimeInterval(-86400)
+            )
         )
     }
 

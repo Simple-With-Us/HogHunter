@@ -146,6 +146,42 @@ final class PanelServerStatusTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(HogHunterPanel.panelWidth, 700)
     }
 
+    func testRenderServerActivityWithMeasuredAndProtectedProcesses() async throws {
+        let base = try sampleSnapshot()
+        let snapshot = VPSStatusSnapshot(
+            generatedAt: ISO8601DateFormatter().string(from: Date()),
+            host: "Example Server",
+            devices: base.devices,
+            cpu: base.cpu,
+            memory: base.memory,
+            processes: [
+                VPSProcess(pid: 27, name: "Transcoder", startTime: 110, owner: "app", container: "Media",
+                           cpuPercent: 136, memoryBytes: 200_000_000, bootID: "fixture",
+                           allowedActions: ["quit", "tame", "sample"]),
+                VPSProcess(pid: 38, name: "Search Index", startTime: 220, owner: "app", container: "Search",
+                           cpuPercent: 31, memoryBytes: 9_000_000_000, bootID: "fixture",
+                           allowedActions: ["quit", "tame", "sample"]),
+                VPSProcess(pid: 18, name: "Host Supervisor", startTime: 90, owner: "root", container: nil,
+                           cpuPercent: 7, memoryBytes: nil, bootID: "fixture",
+                           allowedActions: [], protectionReason: "Host infrastructure")
+            ]
+        )
+        let maintain = store(withSnapshot: snapshot)
+        maintain.vpsStore.setHost("fixture")
+        maintain.vpsStore.fetch(force: true)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(maintain.vpsStore.snapshot?.processes?.count, 3)
+
+        // The 860-point dashboard leaves about 646 points after the sidebar and content padding.
+        let size = CGSize(width: 646, height: 460)
+        let activity = VPSResourceCardView(store: maintain.vpsStore, section: .activity)
+            .frame(width: size.width, height: size.height, alignment: .topLeading)
+            .background(Color(nsColor: .windowBackgroundColor))
+        let image = try XCTUnwrap(bitmap(of: activity, size: size))
+        XCTAssertGreaterThanOrEqual(image.pixelsWide, Int(size.width))
+        try savePNG(image, named: "hh240-server-activity")
+    }
+
     private func bitmap<V: View>(of view: V, size: CGSize) -> NSBitmapImageRep? {
         let host = NSHostingView(rootView: view)
         host.frame = CGRect(origin: .zero, size: size)

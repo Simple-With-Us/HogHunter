@@ -1,22 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// One hog: icon, name, detail, and the two numbers that matter, with a Quit
-/// button when quitting is actually allowed and a context menu of the things
-/// you reach for next.
+/// One activity row with CPU, memory and the controls available to that process.
 struct HogRowView: View {
     let row: HogRow
     let scale: CpuScale
     let coreCount: Int
-    /// Used only to report a failed action; the row does not observe it, so a
-    /// store update never redraws twenty-five rows.
     let store: HogStore
     var sort: HogSort = .cpu
     let onQuit: () -> Void
-    /// Tame/untame from the context menu goes through the same confirmation
-    /// as `MacProcessActions` and the iPhone, instead of acting at once.
-    @State private var pendingTame: Bool?
-
     /// History rows describe a key that may be long gone, so they offer none
     /// of the actions that need a live pid.
     private var isLive: Bool { !row.keys.isEmpty }
@@ -33,6 +25,22 @@ struct HogRowView: View {
     }
 
     var body: some View {
+        MacProcessActions(row: row, store: store, presentation: .activity) {
+            summary
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(accessibilityLabel)
+            trailingControl
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.7))
+        )
+        .contentShape(Rectangle())
+    }
+
+    private var summary: some View {
         HStack(spacing: 8) {
             icon
             VStack(alignment: .leading, spacing: 1) {
@@ -75,39 +83,6 @@ struct HogRowView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            trailingControl
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.7))
-        )
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(accessibilityLabel)
-        // The combined element swallows the Quit button, so Quit is offered
-        // again as a named VoiceOver action; the confirmation still decides.
-        .accessibilityActions {
-            if row.canQuit {
-                Button("Quit") { onQuit() }
-            }
-        }
-        .contextMenu { menu }
-        .confirmationDialog(
-            pendingTame == true ? "Tame \(row.name)?" : "Restore Priority for \(row.name)?",
-            isPresented: Binding(get: { pendingTame != nil }, set: { if !$0 { pendingTame = nil } }),
-            titleVisibility: .visible
-        ) {
-            if let isTame = pendingTame {
-                Button(isTame ? "Tame App (Lower Priority)" : "Restore Priority") {
-                    pendingTame = nil
-                    if isTame { store.tame(row) } else { store.untame(row) }
-                }
-            }
-            Button("Cancel", role: .cancel) { pendingTame = nil }
-        } message: {
-            Text("This changes scheduling priority and may affect response times.\u{00A0} Hog Hunter rechecks the process identity and its protections before acting.")
         }
     }
 
@@ -133,6 +108,7 @@ struct HogRowView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .help("Quit This Process")
+                .accessibilityLabel("Quit \(row.name) on Mac")
         } else if isLive, let reason = row.quitBlockReason {
             Image(systemName: "lock")
                 .font(.system(size: 9))
@@ -140,53 +116,6 @@ struct HogRowView: View {
                 .frame(width: 16)
                 .help("Quit is unavailable: \(reason).")
                 .accessibilityLabel("Quit is unavailable: \(reason)")
-        }
-    }
-
-    // MARK: - Context menu
-
-    @ViewBuilder
-    private var menu: some View {
-        if isLive {
-            if row.canTame {
-                if row.isTamed {
-                    Button("Restore Priority (Untame)") { pendingTame = false }
-                } else {
-                    Button("Tame Hog (Background QoS)") { pendingTame = true }
-                }
-                Divider()
-            }
-            Button("Copy PID") { copyPids() }
-            Button("Reveal in Finder") { reveal() }
-                .disabled((row.path ?? "").isEmpty)
-            Button("Sample for 3 Seconds") { sample() }
-            Divider()
-        }
-        Button("Open Activity Monitor") { HogActions.openActivityMonitor() }
-    }
-
-    private func copyPids() {
-        let pids = row.keys.map { String($0.pid) }.joined(separator: ", ")
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(pids, forType: .string)
-    }
-
-    private func reveal() {
-        guard let path = row.path, !path.isEmpty else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-    }
-
-    private func sample() {
-        guard let pid = row.pid else { return }
-        store.lastError = nil
-        SampleReport.run(name: row.name, pid: pid) { outcome in
-            switch outcome {
-            case .written(let url):
-                NSWorkspace.shared.open(url)
-            case .failed(let message):
-                store.lastError = message
-            }
         }
     }
 }

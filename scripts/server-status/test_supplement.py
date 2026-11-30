@@ -70,12 +70,29 @@ class SupplementTests(unittest.TestCase):
         self.assertEqual(states['fleet-listener']['count'], 1)
         self.assertIn('container', states['fleet-listener']['reason'])
 
+    def test_current_eavesdropper_labels_identify_one_listener_without_a_host_unit(self):
+        cid = 'a' * 64
+        inspected = dict(id=cid, container='/eavesdropper', name='eavesdropper', resource='eavesdropper',
+                         service='eavesdropper', type='application', status='running', started_at='2026-11-29T00:00:00Z')
+
+        def docker(args, **_):
+            self.assertTrue('ps' in args or 'inspect' in args)
+            return subprocess.CompletedProcess(args, 0, cid if 'ps' in args else json.dumps(inspected), '')
+
+        containers = module.container_inventory(docker)
+        output = module.supplement({}, Path('/fixture'), lambda _: None, ([{'python3'}], True),
+                                   lambda _: None, lambda _: 'unknown', containers=containers)
+        listener = next(row for row in output['tool_statuses'] if row['id'] == 'fleet-listener')
+        self.assertEqual((listener['state'], listener['count'], listener['reason']), ('running', 1, '1 container'))
+        self.assertEqual(module.container_tool_counts({'eavesdropper-kcd934'}), {'fleet-listener': 1})
+
     def test_an_unrelated_operator_container_does_not_answer_for_the_listener(self):
         """A container that merely starts with the word operator is not the
         listener: the match is on the workload name operator-listener, so an
         unrelated operator-* workload cannot mask a real outage."""
         rows = module.tool_statuses([{'python3'}], True, lambda _: '/fixture/bin', installed=lambda _: True,
-                                    containers={'operator-backup'})
+                                    containers={'operator-backup', 'operator-listeners', 'eavesdropperbackup',
+                                                'archived-eavesdropper'})
         states = {row['id']: row for row in rows}
         self.assertEqual(states['fleet-listener']['state'], 'unknown')
         self.assertEqual(states['fleet-listener']['count'], 0)
@@ -329,6 +346,38 @@ class SupplementTests(unittest.TestCase):
             binary.write_text('fixture')
             binary.chmod(0o700)
             self.assertTrue(module.installed_command('mcode', root))
+
+    def test_root_sees_executable_wrappers_from_the_approved_fleet_account(self):
+        with tempfile.TemporaryDirectory() as directory:
+            homes = Path(directory)
+            root = homes / 'root'
+            fleet = homes / 'fleet'
+            bin_dir = fleet / '.local/bin'
+            bin_dir.mkdir(parents=True)
+            target = fleet / 'wrapper'
+            target.write_text('fixture metadata only')
+            target.chmod(0o700)
+            (bin_dir / 'simple-board').symlink_to(target)
+            (bin_dir / 'simple-chat').write_text('fixture without execute permission')
+            (bin_dir / 'codex').symlink_to(target)
+            other_bin = homes / 'other/.local/bin'
+            other_bin.mkdir(parents=True)
+            (other_bin / 'board').symlink_to(target)
+
+            account = mock.Mock(pw_dir=str(fleet))
+            with mock.patch.object(module.pwd, 'getpwnam', return_value=account) as lookup:
+                rows = module.tool_statuses([{'python3'}], True, which=lambda _: None,
+                                            installed=lambda command: module.installed_command(command, root))
+                cli = next(row for row in rows if row['id'] == 'fleet-cli')
+                self.assertEqual(cli['state'], 'unknown')
+                self.assertIn('not provable', cli['reason'])
+                lookup.assert_called_once_with('jay')
+                self.assertFalse(module.installed_command('simple-chat', root))
+                self.assertFalse(module.installed_command('board', root))
+                self.assertFalse(module.installed_command('codex', root))
+
+            with mock.patch.object(module.pwd, 'getpwnam', side_effect=KeyError):
+                self.assertFalse(module.installed_command('simple-board', root))
 
     def test_shellular_filtered_identity(self):
         import json

@@ -17,6 +17,13 @@ private enum ServerFormat {
     static func color(_ severity: String?) -> Color {
         CompanionColor.color(severity ?? "calm")
     }
+
+    static func diskDetail(_ device: CompanionServerDevice) -> String? {
+        let free = device.freeText.map { "\($0) free" }
+        let total = device.totalText.map { "\($0) total" }
+        let parts = [free, total].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
 }
 
 // MARK: - Flagged Issues
@@ -26,13 +33,59 @@ private enum ServerFormat {
 /// both: an empty list on a link that withholds the server's issues is the
 /// Mac's calm alone.
 struct FlaggedIssuesSection: View {
+    enum Scope {
+        case all, mac, server
+    }
+
     let snapshot: CompanionSnapshot
+    var scope: Scope = .all
     /// Whether this phone may offer an action now: its opt-in is on and this
     /// link is one the Mac takes controls on.  Off unless the caller says so.
     var canAct: (CompanionIssueAction) -> Bool = { _ in false }
     var onAction: (CompanionFlaggedIssue, CompanionIssueAction) -> Void = { _, _ in }
 
     var body: some View {
+        switch scope {
+        case .all:
+            allHosts
+        case .mac:
+            hostIssues(.mac)
+        case .server:
+            hostIssues(.server)
+        }
+    }
+
+    @ViewBuilder
+    private func hostIssues(_ host: Scope) -> some View {
+        if let issues = snapshot.flaggedIssues,
+           host == .mac || snapshot.flaggedIssuesCoverServer == true {
+            let rows = issues.filter { $0.isServer == (host == .server) }
+            if !rows.isEmpty || host == .mac || snapshot.server?.resolvedState() == .ok {
+                Section {
+                    if rows.isEmpty {
+                        calmRow(title: host == .mac ? "Mac Is Calm" : "Server Is Calm", note: nil)
+                    } else {
+                        issueRows(rows)
+                    }
+                } header: {
+                    Text(rows.isEmpty ? "Flagged Issues" : "Flagged Issues (\(rows.count))")
+                }
+            }
+        }
+    }
+
+    private func issueRows(_ issues: [CompanionFlaggedIssue]) -> some View {
+        ForEach(issues) { issue in
+            FlaggedIssueRow(
+                issue: issue,
+                action: issue.actionKind.flatMap { canAct($0) ? $0 : nil },
+                onAction: { onAction(issue, $0) }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var allHosts: some View {
         let summary = snapshot.flaggedSummary()
         if summary != .unavailable {
             Section {
@@ -40,13 +93,7 @@ struct FlaggedIssuesSection: View {
                 case .unavailable:
                     EmptyView()
                 case .issues(_, let serverIncluded):
-                    ForEach(snapshot.flaggedIssues ?? []) { issue in
-                        FlaggedIssueRow(
-                            issue: issue,
-                            action: issue.actionKind.flatMap { canAct($0) ? $0 : nil },
-                            onAction: { onAction(issue, $0) }
-                        )
-                    }
+                    issueRows(snapshot.flaggedIssues ?? [])
                     if !serverIncluded {
                         Text(Self.macOnlyNote)
                             .font(.footnote)
@@ -55,9 +102,9 @@ struct FlaggedIssuesSection: View {
                 case .allCalm:
                     calmRow(title: "All Systems Calm", note: nil)
                 case .macCalmServerNotShown:
-                    calmRow(title: "This Mac Is Calm", note: Self.macOnlyNote)
+                    calmRow(title: "Mac Is Calm", note: Self.macOnlyNote)
                 case .macCalmServerUnknown:
-                    calmRow(title: "This Mac Is Calm", note: "The server has no current reading, so it is not counted here.")
+                    calmRow(title: "Mac Is Calm", note: "The server has no current reading, so it is not counted here.")
                 }
             } header: {
                 if case .issues(let count, _) = summary {
@@ -146,21 +193,48 @@ private struct FlaggedIssueRow: View {
 
 // MARK: - Server Tab
 
-/// The Server tab.  Read-only: it shows what the Mac last read from the server,
-/// next to the Mac itself, so it is always plain which machine a number is from.
+/// The selector stays visible while the Server tab's readings scroll.
+struct ServerSectionPicker: View {
+    let snapshot: CompanionSnapshot
+    @Binding var selection: CompanionServerSection
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let frame = ServerScreenshotFrame.current
+        if case .available(let server) = snapshot.serverAccess,
+           server.hasReading, frame == .top || frame == .section {
+            Group {
+                if dynamicTypeSize.isAccessibilitySize {
+                    picker.pickerStyle(.menu)
+                } else {
+                    picker.pickerStyle(.segmented)
+                }
+            }
+            .disabled(CompanionServerSection.screenshotSection != nil)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color(uiColor: .systemGroupedBackground))
+        }
+    }
+
+    private var picker: some View {
+        Picker("Server Section", selection: $selection) {
+            ForEach(CompanionServerSection.allCases) { choice in
+                Text(choice.rawValue).tag(choice)
+            }
+        }
+    }
+}
+
+/// The Server tab shows the Mac's last server reading alongside its existing controls.
 struct ServerTabContent: View {
     let snapshot: CompanionSnapshot
     @Bindable var model: CompanionModel
+    let section: CompanionServerSection
     /// The screenshot lane's flag.  The rows are far down a lazy list, so the
     /// frame's confirmation hangs off the top card instead.
     @State private var previewProcess: PendingServerProcessAction?
-    /// The section the person last looked at.  A screenshot flag wins, so a
-    /// capture never depends on what an earlier run stored.
-    @AppStorage("hoghunter.ios.serverSection") private var storedSection = CompanionServerSection.overview.rawValue
-
-    private var section: CompanionServerSection {
-        CompanionServerSection.screenshotSection ?? CompanionServerSection.stored(storedSection)
-    }
 
     static let optInNote = "Server status on iPhone is off.\u{00A0} Turn on Allow iPhone to See Server Status in Hog Hunter Settings > iPhone on your Mac."
     static let linkNote = "Server status is on, but it reaches only a phone paired with its own token on your local network or Tailscale.\u{00A0} Connect that way, or pair this phone again, to see it."
@@ -188,9 +262,6 @@ struct ServerTabContent: View {
                     refreshSection
                 }
             }
-            if frame == .top || frame == .section, server.hasReading {
-                sectionPicker
-            }
             if server.hasReading {
                 ServerControlNote(snapshot: snapshot, model: model)
                 // A section capture puts the maintenance controls ahead of the
@@ -211,24 +282,6 @@ struct ServerTabContent: View {
                 // A section capture before the Mac has read the server still says why it is empty.
                 noteSection(icon: "hourglass", title: "No Reading Yet", note: Self.noReadingNote)
             }
-        }
-    }
-
-    /// The Mac's server sections, as a segmented picker under the cards.
-    private var sectionPicker: some View {
-        Section {
-            Picker("Server Section", selection: Binding(
-                get: { section },
-                set: { storedSection = $0.rawValue }
-            )) {
-                ForEach(CompanionServerSection.allCases) { choice in
-                    Text(choice.rawValue).tag(choice)
-                }
-            }
-            .pickerStyle(.segmented)
-            // A pinned section is a screenshot frame; a tap must not rewrite the stored choice.
-            .disabled(CompanionServerSection.screenshotSection != nil)
-            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
         }
     }
 
@@ -414,6 +467,7 @@ private struct ServerReadings: View {
     let server: CompanionServerStatus
     let section: CompanionServerSection
     let controls: ServerRowControls
+    @AppStorage(ServerProcessRankingPicker.storageKey) private var processRanking = CompanionServerProcess.Ranking.cpu
 
     var body: some View {
         // The details and controls frames start the Overview further down;
@@ -454,7 +508,7 @@ private struct ServerReadings: View {
                         .accessibilityValue("Latest \(Int(history.last ?? 0)) percent")
                 }
             }
-            MeterRow(title: "Memory", value: server.memory?.percentText, percent: server.memory?.percent, severity: server.memory?.severity, detail: server.memory?.detail)
+            MeterRow(title: "RAM", value: server.memory?.percentText, percent: server.memory?.percent, severity: server.memory?.severity, detail: server.memory?.detail)
             MeterRow(title: "Swap", value: server.swap?.percentText, percent: server.swap?.percent, severity: server.swap?.severity, detail: server.swap?.detail)
         }
     }
@@ -491,7 +545,7 @@ private struct ServerReadings: View {
                             value: device.usedText,
                             percent: device.usedPercent,
                             severity: device.severity,
-                            detail: deviceDetail(device)
+                            detail: ServerFormat.diskDetail(device)
                         )
                         // The Mac shows this in the disk's tooltip.
                         if let note = device.note, !note.isEmpty {
@@ -503,12 +557,6 @@ private struct ServerReadings: View {
                 }
             }
         }
-    }
-
-    private func deviceDetail(_ device: CompanionServerDevice) -> String {
-        let free = "\(device.freeText ?? ServerFormat.dash) free"
-        guard let total = device.totalText else { return free }
-        return "\(free) of \(total)"
     }
 
     @ViewBuilder
@@ -625,54 +673,40 @@ private struct ServerReadings: View {
     @ViewBuilder
     private var processesSection: some View {
         if let processes = server.processes {
-            Section {
+            Section("Top Server Processes") {
                 if processes.isEmpty {
                     Text("No processes in the server's latest reading.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                }
-                ForEach(processes) { process in
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack {
-                            Text(process.name)
-                                .font(.subheadline)
-                                .lineLimit(1)
-                            Spacer(minLength: 8)
-                            Text(process.cpuText ?? ServerFormat.dash)
-                                .font(.subheadline.weight(.semibold).monospacedDigit())
-                            Text(process.memoryText ?? ServerFormat.dash)
-                                .font(.caption.monospacedDigit())
+                } else {
+                    let ranked = processRanking.ranked(processes)
+                    VStack(alignment: .leading, spacing: 6) {
+                        ServerProcessRankingPicker(title: "Rank Processes By", ranking: $processRanking)
+                        processSampleCount(processes.count)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        if ranked == nil {
+                            Text("\(processRanking.title) ranking is unavailable for this reading.\u{00A0} Showing sample order.")
+                                .font(.footnote)
                                 .foregroundStyle(.secondary)
-                                .frame(minWidth: 56, alignment: .trailing)
-                            ServerProcessMenu(process: process, host: server.host, controls: controls)
-                        }
-                        if let caption = processCaption(process) {
-                            Text(caption)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
                         }
                     }
-                    .accessibilityElement(children: .combine)
-                }
-            } header: {
-                HStack {
-                    Text("Top Server Processes")
-                    Spacer()
-                    if let count = server.processCount {
-                        Text("\(count) in all")
+                    ForEach(ranked ?? processes) { process in
+                        ServerProcessRow(process: process, ranking: processRanking, host: server.host, controls: controls)
                     }
                 }
             }
         }
     }
 
-    private func processCaption(_ process: CompanionServerProcess) -> String? {
-        var parts = [process.container ?? process.owner].compactMap { $0 }
-        if let swap = process.swapText { parts.append("Swap \(swap)") }
-        if process.isTamed == true { parts.append("Tamed") }
-        if let reason = process.protectionReason { parts.append(reason) }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    private func processSampleCount(_ shown: Int) -> Text {
+        if let count = server.processCount, count > shown {
+            Text("Showing \(shown) of \(count) sampled processes")
+        } else if shown == 1 {
+            Text("Showing 1 sampled process")
+        } else {
+            Text("Showing \(shown) sampled processes")
+        }
     }
 
     @ViewBuilder
@@ -735,15 +769,14 @@ private struct MeterRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
+            HStack(alignment: .firstTextBaseline) {
                 Text(title)
                     .font(.subheadline)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
                 Spacer(minLength: 8)
                 Text(value ?? ServerFormat.dash)
                     .font(.subheadline.weight(.semibold).monospacedDigit())
                     .foregroundStyle(value == nil ? Color.secondary : Color.primary)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             if let percent {
                 ProgressView(value: min(max(percent / 100, 0), 1))
@@ -757,60 +790,141 @@ private struct MeterRow: View {
     }
 }
 
-/// The server on the Overview tab, beside the Mac: its CPU, memory and disk
-/// with bars, and its busiest processes.  Read-only; the Server tab owns
-/// every control.  It draws only when the phone may see the server and the
-/// reading has numbers; any other state keeps the one-line strip.
-struct ServerOverviewSummary: View {
-    let server: CompanionServerStatus
+private struct ServerProcessRankingPicker: View {
+    static let storageKey = "hoghunter.ios.serverProcessRanking"
 
+    var title: LocalizedStringKey
+    @Binding var ranking: CompanionServerProcess.Ranking
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        let picker = Picker(title, selection: $ranking) {
+            ForEach(CompanionServerProcess.Ranking.allCases, id: \.self) { ranking in
+                Text(ranking.title).tag(ranking)
+            }
+        }
+        if dynamicTypeSize.isAccessibilitySize {
+            picker.pickerStyle(.menu)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Rank By")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                picker.pickerStyle(.segmented)
+            }
+        }
+    }
+}
+
+private struct ServerProcessRow: View {
+    var process: CompanionServerProcess
+    var ranking: CompanionServerProcess.Ranking
+    var host: String?
+    var controls: ServerRowControls
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(process.name)
+                    .font(.subheadline.weight(.medium))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        processMetric("CPU", value: process.cpuText, isRanked: ranking == .cpu)
+                        processMetric("Memory", value: process.memoryText, isRanked: ranking == .memory)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    VStack(alignment: .leading, spacing: 2) {
+                        processMetric("CPU", value: process.cpuText, isRanked: ranking == .cpu)
+                        processMetric("Memory", value: process.memoryText, isRanked: ranking == .memory)
+                    }
+                }
+                if let caption = processCaption(process) {
+                    Text(caption)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            ServerProcessMenu(process: process, host: host, controls: controls)
+        }
+    }
+
+    private func processMetric(_ label: String, value: String?, isRanked: Bool) -> some View {
+        Text("\(label) \(value ?? ServerFormat.dash)")
+            .font(.caption.weight(isRanked ? .semibold : .regular).monospacedDigit())
+            .foregroundStyle(isRanked ? .primary : .secondary)
+            .accessibilityLabel(Text("\(label) \(value ?? "Unavailable")"))
+    }
+
+    private func processCaption(_ process: CompanionServerProcess) -> String? {
+        var parts = [process.container ?? process.owner].compactMap { $0 }
+        if let swap = process.swapText { parts.append("Swap \(swap)") }
+        if process.isTamed == true { parts.append("Tamed") }
+        if let reason = process.protectionReason { parts.append(reason) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// The server's resource summary on the combined Overview tab.
+struct ServerOverviewSummary: View {
+    var server: CompanionServerStatus
     /// True when the reading has a number to draw, so the Overview never
     /// shows a section of dashes.
     static func hasNumbers(_ server: CompanionServerStatus) -> Bool {
-        server.cpu != nil || server.memory != nil || server.devices?.isEmpty == false || server.processes?.isEmpty == false
+        server.cpu != nil || server.memory != nil || server.devices?.isEmpty == false
     }
-    let openServerTab: () -> Void
 
     var body: some View {
-        Section {
-            if server.resolvedState() == .stale {
-                Text("This reading is stale.\u{00A0} The numbers are what the Mac last saw \(ServerFormat.age(server.generatedAt)).")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            if server.cpu != nil {
-                MeterRow(title: "CPU", value: server.cpu?.percentText, percent: server.cpu?.percent, severity: server.cpu?.severity, detail: cpuDetail)
-            }
-            if server.memory != nil {
-                MeterRow(title: "Memory", value: server.memory?.percentText, percent: server.memory?.percent, severity: server.memory?.severity, detail: server.memory?.detail)
-            }
-            if let disk = server.devices?.first {
-                MeterRow(title: disk.title, value: disk.usedText, percent: disk.usedPercent, severity: disk.severity, detail: nil)
-            }
-            ForEach(Array((server.processes ?? []).prefix(3))) { process in
-                HStack {
-                    Text(process.name)
-                        .font(.subheadline)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Text(process.cpuText ?? ServerFormat.dash)
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                    Text(process.memoryText ?? ServerFormat.dash)
-                        .font(.caption.monospacedDigit())
+        let isStale = server.resolvedState() == .stale
+        if isStale || Self.hasNumbers(server) {
+            Section("Server") {
+                if isStale {
+                    Text("This reading is stale.\u{00A0} The numbers are what the Mac last saw \(ServerFormat.age(server.generatedAt)).")
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .frame(minWidth: 56, alignment: .trailing)
+                }
+                if server.cpu != nil {
+                    MeterRow(title: "CPU", value: server.cpu?.percentText, percent: server.cpu?.percent, severity: server.cpu?.severity, detail: cpuDetail)
+                }
+                if server.memory != nil {
+                    MeterRow(title: "RAM", value: server.memory?.percentText, percent: server.memory?.percent, severity: server.memory?.severity, detail: server.memory?.detail)
+                }
+                if let disk = server.devices?.first {
+                    MeterRow(title: disk.title, value: disk.usedText, percent: disk.usedPercent, severity: disk.severity, detail: ServerFormat.diskDetail(disk))
                 }
             }
-            Button("Open Server tab", action: openServerTab)
-                .font(.caption.weight(.medium))
-        } header: {
-            Text("Server")
         }
     }
 
     private var cpuDetail: String {
         let cores = server.cpu?.cores.map { "\($0) cores" } ?? "\(ServerFormat.dash) cores"
         return "\(cores) · 1m load \(server.cpu?.loadText ?? ServerFormat.dash)"
+    }
+}
+
+/// The compact Server ranking uses the same choice and commands as Server Activity.
+struct ServerOverviewActivity: View {
+    var server: CompanionServerStatus
+    var controls: ServerRowControls
+    @AppStorage(ServerProcessRankingPicker.storageKey) private var processRanking = CompanionServerProcess.Ranking.cpu
+
+    var body: some View {
+        if let processes = server.processes, !processes.isEmpty {
+            let ranked = processRanking.ranked(processes)
+            Section("Server Top Activity") {
+                ServerProcessRankingPicker(title: "Rank Server Activity By", ranking: $processRanking)
+                if ranked == nil {
+                    Text("\(processRanking.title) ranking is unavailable for this reading.\u{00A0} Showing sample order.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach((ranked ?? processes).prefix(3)) { process in
+                    ServerProcessRow(process: process, ranking: processRanking, host: server.host, controls: controls)
+                }
+            }
+        }
     }
 }
 
@@ -840,7 +954,9 @@ struct ServerRowControls {
     let model: CompanionModel
 
     var enabled: Bool {
-        snapshot.remoteServerControlAllowed == true && model.serverControlsReachable && !model.isRunningServerAction
+        let live = model.snapshot ?? snapshot
+        return live.remoteServerControlAllowed == true && live.server?.resolvedState() == .ok
+            && model.serverControlsReachable && !model.isRunningServerAction
     }
 }
 
@@ -854,6 +970,8 @@ private struct ServerControlNote: View {
             note(icon: "lock", title: "Server Controls Are Off", text: CompanionServerControl.optInNote)
         } else if snapshot.remoteServerControlAllowed == true, !model.serverControlsReachable {
             note(icon: "network.slash", title: "Server Controls Need Tailscale", text: CompanionServerControl.tailscaleOnlyNote)
+        } else if snapshot.remoteServerControlAllowed == true, snapshot.server?.resolvedState() != .ok {
+            note(icon: "arrow.clockwise", title: "Refresh to Use Row Actions", text: CompanionModel.serverActionsNeedFreshReading)
         }
     }
 
@@ -950,7 +1068,10 @@ private struct ServerProcessMenu: View {
             } label: {
                 Label("Actions for \(process.name)", systemImage: "ellipsis.circle")
                     .labelStyle(.iconOnly)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.borderless)
             .disabled(!controls.enabled)
             .modifier(ServerProcessConfirmation(pending: $pending, host: host, model: controls.model))
         }
@@ -1143,7 +1264,7 @@ private struct ServerMaintenanceSection: View {
             } header: {
                 Text("Server Maintenance")
             } footer: {
-                Text("Only age-qualified, unused items are eligible.\u{00A0} Containers, volumes and active logs are protected.")
+                Text("Only age-qualified, unused items are eligible.\u{00A0} Containers, volumes and active logs are protected.\u{00A0} Removing unused Docker images requires a manual run and explicit confirmation.")
             }
             }
         }

@@ -1,4 +1,8 @@
-# HANDOFF — HH-238 iPhone hosts overhaul (live status)
+# Hog Hunter Overhaul Handoff
+
+HH-238 merged into main at `141e069`.  The [HH-240 handoff](docs/rollouts/2026-11-29-hh-240-handoff.md) tracks the current Mac and iPhone work, verification, and remaining parity work.
+
+## HH-238 Historical Work Log
 
 Update this file after every finished subtask.  Any model picking this up should trust git and this file over chat history, then verify with the commands at the bottom.
 

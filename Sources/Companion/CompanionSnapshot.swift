@@ -622,6 +622,8 @@ struct CompanionMaintainStatus: Codable, Equatable, Sendable {
     /// The custom scripts the Mac knows, by name and on or off state, never by
     /// path.  Read only.  Nil unless the owner allowed the phone to run the maintain.
     var customScripts: [CompanionMaintainScript]? = nil
+    /// Read-only schedule status, sent only with authorized Maintain detail.
+    var automaticCleanup: CompanionAutomaticCleanupStatus? = nil
 
     /// `recentRuns` without any watch tick, so an older Mac that still lists
     /// them reads the same as a newer one.  Nil when the Mac sent no list.
@@ -632,6 +634,23 @@ struct CompanionMaintainStatus: Codable, Equatable, Sendable {
     /// and sends an escalated one as "pressure", which passes here.
     var cleaningRuns: [CompanionMaintainRun]? {
         recentRuns?.filter { $0.trigger != CompanionMaintainRun.watchTrigger }
+    }
+}
+
+/// The Mac's automatic cleanup schedule, without engine messages or paths.
+struct CompanionAutomaticCleanupStatus: Codable, Equatable, Sendable {
+    var observedAt: Date
+    var isEnabled: Bool
+    var isRunning: Bool
+    var isWaiting: Bool
+    var intervalHours: Double? = nil
+    var nextCheckAt: Date? = nil
+    var lastRunEndedAt: Date? = nil
+
+    func isFresh(at now: Date) -> Bool {
+        // Allow two polls of the slowest Mac background refresh setting.
+        let age = now.timeIntervalSince(observedAt)
+        return (-60...60).contains(age)
     }
 }
 
@@ -1597,11 +1616,49 @@ struct CompanionServerProcess: Codable, Equatable, Identifiable, Sendable {
     var container: String? = nil
     var cpuText: String? = nil
     var memoryText: String? = nil
+    /// Numeric readings for ranking without parsing the display strings.
+    var cpuPercent: Double? = nil
+    var memoryBytes: Int64? = nil
     var swapText: String? = nil
     var isTamed: Bool? = nil
     var protectionReason: String? = nil
     /// What the Mac would accept for this row, from `CompanionServerControl`.
     var actions: [String]? = nil
+
+    enum Ranking: String, CaseIterable {
+        case cpu
+        case memory
+
+        var title: String {
+            switch self {
+            case .cpu: "CPU"
+            case .memory: "Memory"
+            }
+        }
+
+        /// Nil when this sample carries no numeric reading for the chosen metric.
+        func ranked(_ sample: [CompanionServerProcess]) -> [CompanionServerProcess]? {
+            switch self {
+            case .cpu: Self.rank(sample, by: \.cpuPercent)
+            case .memory: Self.rank(sample, by: \.memoryBytes)
+            }
+        }
+
+        private static func rank<Value: Comparable>(
+            _ sample: [CompanionServerProcess],
+            by reading: KeyPath<CompanionServerProcess, Value?>
+        ) -> [CompanionServerProcess]? {
+            guard sample.contains(where: { $0[keyPath: reading] != nil }) else { return nil }
+            return sample.sorted { first, second in
+                switch (first[keyPath: reading], second[keyPath: reading]) {
+                case let (a?, b?) where a != b: return a > b
+                case (_?, nil): return true
+                case (nil, _?): return false
+                default: return first.id < second.id
+                }
+            }
+        }
+    }
 }
 
 /// One Coolify workload.  `id` is opaque, like a process's.
@@ -1779,6 +1836,7 @@ extension CompanionSnapshot {
     /// the stripped copy, as before.
     func widgetCopy() -> CompanionSnapshot {
         var copy = withoutServerDetail()
+        copy.maintain?.automaticCleanup = nil
         guard remoteServerStatusAllowed != false, case .available(let server) = serverAccess else { return copy }
         copy.server = CompanionServerStatus(
             state: server.state,

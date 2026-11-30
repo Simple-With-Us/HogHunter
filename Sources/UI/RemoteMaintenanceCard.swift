@@ -2,6 +2,7 @@ import SwiftUI
 
 /// Manual server control is independent of whether Mac maintenance includes it.
 struct RemoteMaintenanceCard: View {
+    @Environment(\.openSettings) private var openSettings
     @ObservedObject var maintain: MaintainStore
     /// The server's published reading, for its own maintenance record.  The
     /// card observes it directly so a fresh snapshot redraws the history even
@@ -35,11 +36,16 @@ struct RemoteMaintenanceCard: View {
                     if busy { ProgressView().controlSize(.small).accessibilityLabel("Running server maintenance") }
                 }
                 if host.isEmpty {
-                    Text("No remote server is configured.\u{00A0} Set one in Settings, then scan or run it from here.")
+                    Text("Add an SSH host to scan or run server maintenance.")
                         .foregroundStyle(.secondary)
                 } else {
                     Text(host).font(.system(size: 11, design: .monospaced))
                         .lineLimit(1).truncationMode(.middle)
+                }
+                Button(host.isEmpty ? "Configure Server…" : "Edit Connection…") {
+                    HogActions.openSettings(tab: .maintenance, using: openSettings)
+                }
+                if !host.isEmpty {
                     Toggle("Include in Mac Maintenance", isOn: Binding(
                         get: { maintain.isStepEnabled("coolify_remote") },
                         set: { maintain.setStepEnabled("coolify_remote", enabled: $0) }
@@ -55,7 +61,7 @@ struct RemoteMaintenanceCard: View {
                             set: { if $0 { selected.insert(strategy) } else { selected.remove(strategy) } }
                         )).toggleStyle(.checkbox).disabled(busy)
                     }
-                    Text("Only age-qualified, unused items are eligible.\u{00A0} Containers, volumes and active logs are protected.")
+                    Text("Only age-qualified, unused items are eligible.\u{00A0} Containers, volumes and active logs are protected.\u{00A0} Removing unused Docker images requires a manual run and explicit confirmation.")
                         .foregroundStyle(.secondary)
                     HStack {
                         Button("Scan") { startScan() }
