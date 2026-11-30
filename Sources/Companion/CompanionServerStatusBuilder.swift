@@ -197,7 +197,7 @@ enum CompanionServerStatusBuilder {
         return CompanionServerMeter(
             percent: nonNegative(memory.usedPercentage),
             percentText: String(format: "%.0f%%", memory.usedPercentage),
-            detail: "\(size(memory.usedBytes)) of \(size(memory.totalBytes))",
+            detail: "\(size(memory.usedBytes)) used · \(size(memory.totalBytes)) total",
             severity: CompanionSnapshotBuilder.severityName(memory.severity)
         )
     }
@@ -356,13 +356,17 @@ enum CompanionServerStatusBuilder {
     }
 
     private static func process(_ process: VPSProcess) -> CompanionServerProcess {
-        CompanionServerProcess(
+        let cpuPercent = nonNegative(process.cpuPercent)
+        let memoryBytes = process.memoryBytes.flatMap { $0 >= 0 ? $0 : nil }
+        return CompanionServerProcess(
             id: opaqueID(process.id),
             name: process.name,
             owner: process.owner,
             container: process.container?.isEmpty == false ? process.container : nil,
-            cpuText: nonNegative(process.cpuPercent).map { String(format: "%.0f%%", $0) },
-            memoryText: process.memoryBytes.flatMap { $0 >= 0 ? size($0) : nil },
+            cpuText: cpuPercent.map { String(format: "%.0f%%", $0) },
+            memoryText: memoryBytes.map(size),
+            cpuPercent: cpuPercent,
+            memoryBytes: memoryBytes,
             swapText: process.swapBytes.flatMap { $0 >= 0 ? size($0) : nil },
             isTamed: process.phoneIsTamed,
             protectionReason: process.protectionReason?.isEmpty == false ? process.protectionReason : nil,

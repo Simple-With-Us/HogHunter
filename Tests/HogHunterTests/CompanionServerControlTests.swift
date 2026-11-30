@@ -554,9 +554,10 @@ final class CompanionServerActionsTests: XCTestCase {
         control seam: Seam = Seam(),
         maintenance maintenanceOutput: String? = nil,
         maintenanceExit: Int32 = 0,
-        maintainRunning: Bool = false
+        maintainRunning: Bool = false,
+        fetcher: VPSStatusStore.Fetcher? = nil
     ) async throws -> (actions: CompanionServerActions, control: Seam, maintenance: Seam, audit: AuditSink, vps: VPSStatusStore) {
-        let vps = VPSStatusStore(fetcher: { _ in
+        let vps = VPSStatusStore(fetcher: fetcher ?? { _ in
             guard let snapshot else { throw NSError(domain: "test", code: 1, userInfo: nil) }
             return snapshot
         }, history: SizeGrowthHistory(fileURL: nil))
@@ -669,6 +670,38 @@ final class CompanionServerActionsTests: XCTestCase {
             .process(rowId: processID(), action: "quit"),
             .workload(rowId: workloadID(), action: "stop"),
             .maintain(mode: "scan", strategies: ["package-cache"], imageRemovalAcknowledged: false),
+        ] {
+            let reply = await setup.actions.perform(request, device: "d")
+            XCTAssertEqual(reply.status, 409)
+            XCTAssertEqual(try decode(reply).status, "stale")
+        }
+        XCTAssertFalse(setup.control.called)
+        XCTAssertFalse(setup.maintenance.called)
+    }
+
+    @MainActor
+    private final class RefreshState {
+        var shouldFail = false
+    }
+
+    func testAFailedRefreshDisablesActionsOnTheRetainedReading() async throws {
+        let snapshot = reading()
+        let refresh = RefreshState()
+        let setup = try await make(reading: snapshot, fetcher: { _ in
+            if await refresh.shouldFail { throw NSError(domain: "test", code: 1) }
+            return snapshot
+        })
+        refresh.shouldFail = true
+        setup.vps.fetch(force: true)
+        for _ in 0..<200 where setup.vps.lastReadError == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(setup.vps.lastReadError)
+        XCTAssertNotNil(setup.vps.snapshot)
+        for request: CompanionServerActionRequest in [
+            .process(rowId: processID(), action: "quit"),
+            .workload(rowId: workloadID(), action: "stop"),
+            .maintain(mode: "scan", strategies: ["package-cache"], imageRemovalAcknowledged: false)
         ] {
             let reply = await setup.actions.perform(request, device: "d")
             XCTAssertEqual(reply.status, 409)

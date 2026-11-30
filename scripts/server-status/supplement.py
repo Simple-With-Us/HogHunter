@@ -40,6 +40,9 @@ def control_policy():
 
 POLICY = control_policy()
 
+FLEET_CLI_COMMANDS = ('simple-board', 'simple-chat', 'board')
+FLEET_CLI_ACCOUNT = 'jay'
+
 TOOLS = (
     ('claude', 'Claude Code', ('claude',)),
     ('codex', 'Codex', ('codex',)),
@@ -48,7 +51,7 @@ TOOLS = (
     # command name.  Both are the same tool, and matching only one of them
     # made a running seat read as unknown.
     ('minimax', 'MiniMax Code', ('mcode', 'minimax-code')),
-    ('fleet-cli', 'Fleet CLI', ('simple-board', 'simple-chat', 'board')),
+    ('fleet-cli', 'Fleet CLI', FLEET_CLI_COMMANDS),
     ('fleet-listener', 'Fleet Listener', ('operator',)),
     ('recall', 'Fleet Recall', ('recall',)),
     ('shellular', 'Shellular', ('shellular',)),
@@ -66,6 +69,7 @@ CONTAINER_TOOLS = {
     # The listener runs as a Coolify workload here, not as a systemd unit, so
     # the workload is the only identity that can answer for it.  Its container
     # is named after the deployment, so the workload's own name is matched too.
+    'eavesdropper': 'fleet-listener',
     'operator-listener': 'fleet-listener',
 }
 
@@ -115,7 +119,18 @@ def installed_command(command, home=None):
                   home / '.cargo/bin' / command, home / '.codex/bin' / command]
     if command == 'shellular' and (home / 'apps/shellular-runtime').is_dir():
         return True
-    return any(path.is_file() and os.access(path, os.X_OK) for path in candidates)
+    if any(path.is_file() and os.access(path, os.X_OK) for path in candidates):
+        return True
+    # The root collector's PATH and home do not include the approved fleet
+    # account's wrappers.  Check only those fixed names, via file metadata.
+    if command not in FLEET_CLI_COMMANDS:
+        return False
+    try:
+        fleet_home = Path(pwd.getpwnam(FLEET_CLI_ACCOUNT).pw_dir)
+        path = fleet_home / '.local/bin' / command
+        return fleet_home.is_absolute() and path.is_file() and os.access(path, os.X_OK)
+    except (KeyError, OSError):
+        return False
 
 
 def container_inventory(run=subprocess.run):
@@ -146,8 +161,9 @@ def container_tool_counts(containers):
         else:
             names = [entry]
         for name in names:
+            name = name.lstrip('/').casefold()
             for prefix, ident in CONTAINER_TOOLS.items():
-                if name == prefix or name.startswith(prefix + '-') or name.startswith(prefix):
+                if name == prefix or name.startswith(prefix + '-'):
                     counts[ident] = counts.get(ident, 0) + 1
                     break
             else:

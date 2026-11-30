@@ -219,6 +219,7 @@ struct MaintainView: View {
         List {
             statusSection
             runSection
+            automaticCleanupSection
             stepSettingsSection
             tuningSection
             customScriptsSection
@@ -367,6 +368,62 @@ struct MaintainView: View {
         } footer: {
             Text("Run Now starts the full set of enabled steps.\u{00A0} Turn steps on or off below.")
         }
+    }
+
+    private var automaticCleanupSection: some View {
+        Section {
+            if model.snapshot == nil {
+                automaticCleanupNote("Reconnect to the Mac to see its cleanup schedule.")
+            } else if !isAvailable {
+                automaticCleanupNote("Update Hog Hunter on the Mac to see Automatic Cleanup.")
+            } else if !isAllowed {
+                automaticCleanupNote("Turn on Allow iPhone to Run Maintenance in Hog Hunter Settings > iPhone on the Mac to see its cleanup schedule.")
+            } else if let cleanup = maintain?.automaticCleanup {
+                TimelineView(.periodic(from: .now, by: 5)) { context in
+                    if cleanup.isFresh(at: context.date) {
+                        automaticCleanupStatus(cleanup)
+                    } else {
+                        automaticCleanupNote("The schedule is out of date.\u{00A0} Reconnect to the Mac for its current status.")
+                    }
+                }
+            } else if maintain?.stepSettings != nil {
+                automaticCleanupNote("Update Hog Hunter on the Mac to see Automatic Cleanup.")
+            } else {
+                automaticCleanupNote("Use a paired iPhone on the local network or Tailscale to see the schedule.\u{00A0} Update Hog Hunter on the Mac if it still does not appear.")
+            }
+        } header: {
+            Text("Automatic Cleanup")
+        } footer: {
+            Text("To change the schedule, open Hog Hunter Settings > Maintenance on the Mac.")
+        }
+    }
+
+    private func automaticCleanupStatus(_ cleanup: CompanionAutomaticCleanupStatus) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LabeledContent("Schedule", value: cleanup.isEnabled ? "On" : "Off")
+            if cleanup.isRunning {
+                LabeledContent("Status", value: "Running")
+            } else if cleanup.isWaiting {
+                LabeledContent("Status", value: "Waiting")
+            }
+            if let hours = cleanup.intervalHours {
+                LabeledContent("Frequency", value: hours == 1 ? "Every hour" : "Every \(hours.formatted()) hours")
+            }
+            if cleanup.isEnabled, !cleanup.isRunning {
+                LabeledContent("Next Check", value: cleanup.nextCheckAt.map {
+                    $0.formatted(date: .abbreviated, time: .shortened)
+                } ?? "Pending")
+            }
+            LabeledContent("Last Completed Run", value: cleanup.lastRunEndedAt.map {
+                $0.formatted(date: .abbreviated, time: .shortened)
+            } ?? "Unavailable")
+        }
+    }
+
+    private func automaticCleanupNote(_ note: String) -> some View {
+        Text(note)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
     }
 
     // MARK: - Settings

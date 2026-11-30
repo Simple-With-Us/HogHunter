@@ -598,6 +598,10 @@ struct DashboardView: View {
         if arguments.contains("-HogHunterNetwork") { return .network }
         return .activity
     }()
+    @AppStorage("hoghunter.ios.serverSection") private var storedServerSection = CompanionServerSection.overview.rawValue
+    @AppStorage("hoghunter.ios.macOverviewRanking") private var macOverviewRanking = CompanionSort.cpu
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var serverReadingListID = UUID()
     @State private var sortOrder: CompanionSort = .cpu
     @State private var sortAscending: Bool = false
     /// Counts the sort requests this view has sent, so a reply for an older
@@ -901,8 +905,10 @@ struct DashboardView: View {
 
                     // Overview is where "is anything wrong?" gets asked
                     // first, so the verdict for both machines leads it.
-                    FlaggedIssuesSection(snapshot: snapshot, canAct: issueActionAllowed, onAction: performIssueAction)
+                    FlaggedIssuesSection(snapshot: snapshot, scope: .all,
+                                          canAct: issueActionAllowed, onAction: performIssueAction)
 
+                    overviewHostShortcuts
                     overviewContent
                 }
                 .listStyle(.insetGrouped)
@@ -918,7 +924,8 @@ struct DashboardView: View {
                     // The Mac's verdict sits beside the rows it names, on
                     // the pane where quit and tame live.
                     if macPane == .activity {
-                        FlaggedIssuesSection(snapshot: snapshot, canAct: issueActionAllowed, onAction: performIssueAction)
+                        FlaggedIssuesSection(snapshot: snapshot, scope: .mac,
+                                          canAct: issueActionAllowed, onAction: performIssueAction)
                     }
 
                     switch macPane {
@@ -935,24 +942,9 @@ struct DashboardView: View {
                 .tabItem { Label(CompanionTab.mac.rawValue, systemImage: CompanionTab.mac.symbol) }
                 .tag(CompanionTab.mac)
 
-                List {
-                    FlaggedIssuesSection(snapshot: snapshot, canAct: issueActionAllowed, onAction: performIssueAction)
-
-                    ServerTabContent(snapshot: snapshot, model: model)
-                }
-                .listStyle(.insetGrouped)
-                .refreshable {
-                    // On the Server tab a pull asks the Mac to read the
-                    // server too, when this phone may see it.  Anywhere
-                    // else it re-polls.
-                    if issueActionAllowed(.retry) {
-                        await model.refreshServer()
-                    } else {
-                        await model.refresh()
-                    }
-                }
-                .tabItem { Label(CompanionTab.server.rawValue, systemImage: CompanionTab.server.symbol) }
-                .tag(CompanionTab.server)
+                serverTab
+                    .tabItem { Label(CompanionTab.server.rawValue, systemImage: CompanionTab.server.symbol) }
+                    .tag(CompanionTab.server)
 
                 List {
                     hostHeaderSection
@@ -1160,6 +1152,44 @@ struct DashboardView: View {
         }
     }
 
+    private var selectedServerSection: CompanionServerSection {
+        CompanionServerSection.screenshotSection ?? CompanionServerSection.stored(storedServerSection)
+    }
+
+    private var serverSectionSelection: Binding<CompanionServerSection> {
+        Binding(get: { selectedServerSection }, set: selectServerSection)
+    }
+
+    private func selectServerSection(_ section: CompanionServerSection) {
+        guard CompanionServerSection.screenshotSection == nil else { return }
+        storedServerSection = section.rawValue
+        // Each destination opens at the start of its readings, even if the
+        // user chose the same section again from Overview.
+        serverReadingListID = UUID()
+    }
+
+    private var serverTab: some View {
+        VStack(spacing: 0) {
+            ServerSectionPicker(snapshot: snapshot, selection: serverSectionSelection)
+            List {
+                FlaggedIssuesSection(snapshot: snapshot, scope: .server,
+                                      canAct: issueActionAllowed, onAction: performIssueAction)
+                ServerTabContent(snapshot: snapshot, model: model, section: selectedServerSection)
+            }
+            .listStyle(.insetGrouped)
+            .refreshable {
+                // Pulling here also asks the Mac to read the server when
+                // this phone may see it.
+                if issueActionAllowed(.retry) {
+                    await model.refreshServer()
+                } else {
+                    await model.refresh()
+                }
+            }
+            .id(serverReadingListID)
+        }
+    }
+
     /// The Mac tab's panes.  Three short segments fit, and the tab above
     /// already names the host, so the picker only chooses a view of it.
     private var macPanePickerSection: some View {
@@ -1183,16 +1213,18 @@ struct DashboardView: View {
                     Text("\(snapshot.window) · \(snapshot.grouping) · \(snapshot.cpuScale)")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    TimelineView(.periodic(from: Date(), by: 1)) { context in
-                        Text(CompanionFreshness.freshnessText(sampledAt: snapshot.sampledAt, lastSuccessfulRefresh: model.lastSuccessfulRefresh, now: context.date, throttledUntil: model.snapshotRetryAvailableAt))
-                            .font(.caption)
-                            .foregroundStyle(CompanionFreshness.state(sampledAt: snapshot.sampledAt, lastSuccessfulRefresh: model.lastSuccessfulRefresh, now: context.date, throttledUntil: model.snapshotRetryAvailableAt) == .live ? Color.secondary : Color.orange)
-                            .accessibilityLabel(CompanionFreshness.freshnessText(sampledAt: snapshot.sampledAt, lastSuccessfulRefresh: model.lastSuccessfulRefresh, now: context.date, throttledUntil: model.snapshotRetryAvailableAt))
-                        if let wait = CompanionFreshness.countdownText(remainingSeconds: model.snapshotRetryRemaining(now: context.date)) {
-                            Text(wait)
+                    if !model.isDemoMode {
+                        TimelineView(.periodic(from: Date(), by: 1)) { context in
+                            Text(CompanionFreshness.freshnessText(sampledAt: snapshot.sampledAt, lastSuccessfulRefresh: model.lastSuccessfulRefresh, now: context.date, throttledUntil: model.snapshotRetryAvailableAt))
                                 .font(.caption)
-                                .foregroundStyle(Color.orange)
-                                .accessibilityLabel(wait)
+                                .foregroundStyle(CompanionFreshness.state(sampledAt: snapshot.sampledAt, lastSuccessfulRefresh: model.lastSuccessfulRefresh, now: context.date, throttledUntil: model.snapshotRetryAvailableAt) == .live ? Color.secondary : Color.orange)
+                                .accessibilityLabel(CompanionFreshness.freshnessText(sampledAt: snapshot.sampledAt, lastSuccessfulRefresh: model.lastSuccessfulRefresh, now: context.date, throttledUntil: model.snapshotRetryAvailableAt))
+                            if let wait = CompanionFreshness.countdownText(remainingSeconds: model.snapshotRetryRemaining(now: context.date)) {
+                                Text(wait)
+                                    .font(.caption)
+                                    .foregroundStyle(Color.orange)
+                                    .accessibilityLabel(wait)
+                            }
                         }
                     }
                 }
@@ -1252,91 +1284,122 @@ struct DashboardView: View {
         }
     }
 
-    /// The Overview's busiest rows, ranked in shared code
-    /// (`rankedByActivity`, covered by the Mac test bundle): strictly
-    /// descending CPU, then memory, name and id.  A total order, never an
-    /// epsilon comparator, so the list cannot cycle; and independent of the
-    /// shared sort, so it keeps its meaning when Activity is sorted by
-    /// memory.
-    private var overviewTopRows: [CompanionRow] {
-        snapshot.rows.rankedByActivity()
-    }
-
-    /// The busiest-rows section.  Takes the ranked rows so one sort per body
-    /// pass serves both the emptiness check and the list, instead of the
-    /// computed property sorting the full snapshot twice per pass.
-    @ViewBuilder
-    private func overviewActivitySection(topRows: [CompanionRow]) -> some View {
-        Section {
-            HStack {
-                Text("Top Activity")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Button("Open Activity") { macPane = .activity; selectedTab = .mac }
-                    .font(.caption.weight(.medium))
-            }
-            if topRows.isEmpty {
+    private var overviewActivitySection: some View {
+        let rows = macOverviewRanking == .memory ? snapshot.rows.rankedByMemory() : snapshot.rows.rankedByActivity()
+        return Section("Mac Top Activity") {
+            if rows.isEmpty {
                 Text(snapshot.hasBaseline ? "Nothing is busy right now." : "Measuring…")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(Array(topRows.prefix(6).enumerated()), id: \.element.id) { index, row in
+                macOverviewRankingPicker
+                ForEach(Array(rows.prefix(6).enumerated()), id: \.element.id) { index, row in
                     HStack(spacing: 8) {
                         Text("#\(index + 1)")
                             .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(index < 3 ? Color.orange : Color.secondary)
-                            .frame(width: 24, alignment: .leading)
-                        Text(row.name)
-                            .font(.subheadline)
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
-                        Text(row.cpuText)
-                        Text(row.memoryText)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.name)
+                                .font(.subheadline.weight(.medium))
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 12) { macOverviewMetrics(row) }
+                                    .fixedSize(horizontal: true, vertical: false)
+                                VStack(alignment: .leading, spacing: 2) { macOverviewMetrics(row) }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("\(index + 1), \(row.name), CPU \(row.cpuText), Memory \(row.memoryText)")
+                        macProcessMenu(row)
                     }
-                    .font(.caption.monospacedDigit())
                 }
             }
         }
     }
 
+    @ViewBuilder
+    private var macOverviewRankingPicker: some View {
+        let picker = Picker("Rank Mac Activity By", selection: $macOverviewRanking) {
+            Text("CPU").tag(CompanionSort.cpu)
+            Text("Memory").tag(CompanionSort.memory)
+        }
+        if dynamicTypeSize.isAccessibilitySize {
+            picker.pickerStyle(.menu)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Rank By")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                picker.pickerStyle(.segmented)
+            }
+        }
+    }
 
-    /// Overview judges every machine: the Mac's meters and busiest rows
-    /// under their own header, the server's summary beside them, and the
-    /// upkeep state last.  Each part opens the tab that owns it; nothing
-    /// here is a second place to manage anything.
+    @ViewBuilder
+    private func macOverviewMetrics(_ row: CompanionRow) -> some View {
+        Text("CPU \(row.cpuText)")
+            .font(.caption.weight(macOverviewRanking == .cpu ? .semibold : .regular).monospacedDigit())
+            .foregroundStyle(macOverviewRanking == .cpu ? .primary : .secondary)
+        Text("Memory \(row.memoryText)")
+            .font(.caption.weight(macOverviewRanking == .memory ? .semibold : .regular).monospacedDigit())
+            .foregroundStyle(macOverviewRanking == .memory ? .primary : .secondary)
+    }
+
+    private var overviewHostShortcuts: some View {
+        Section {
+            Button {
+                macPane = .activity
+                selectedTab = .mac
+            } label: {
+                Label("Mac Activity", systemImage: "laptopcomputer")
+                    .labelStyle(.titleAndIcon)
+            }
+            if case .available(let server) = snapshot.serverAccess, server.hasReading {
+                serverShortcut("Server Activity", systemImage: "waveform.path.ecg", section: .activity)
+                serverShortcut("Server Storage", systemImage: "internaldrive", section: .storage)
+                serverShortcut("Server Maintenance", systemImage: "wrench.and.screwdriver", section: .maintenance)
+            } else {
+                Button("Server", systemImage: "server.rack") {
+                    selectedTab = .server
+                }
+            }
+        }
+    }
+
+    private func serverShortcut(
+        _ title: LocalizedStringKey, systemImage: String, section: CompanionServerSection
+    ) -> some View {
+        Button(title, systemImage: systemImage) {
+            selectServerSection(section)
+            selectedTab = .server
+        }
+    }
+
+    /// Resource summaries and Upkeep lead into both hosts’ activity previews.
     @ViewBuilder
     private var overviewContent: some View {
-        Section {
+        Section("Mac") {
             metersAndPills
-        } header: {
-            Text("Mac")
+            Button("Mac Storage", systemImage: "internaldrive") {
+                storageSubTab = .drives
+                macPane = .storage
+                selectedTab = .mac
+            }
         }
 
-        overviewActivitySection(topRows: overviewTopRows)
-
-        if let server = snapshot.server, (server.resolvedState() == .ok || server.resolvedState() == .stale), ServerOverviewSummary.hasNumbers(server) {
-            ServerOverviewSummary(server: server) { selectedTab = .server }
-        } else if let server = snapshot.server {
-            Section {
-                Button { selectedTab = .server } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "server.rack")
-                            .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Server")
-                                .font(.subheadline.weight(.semibold))
-                            Text(serverStripLine(server))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .buttonStyle(.plain)
+        let server = snapshot.server.flatMap { reading in
+            let state = reading.resolvedState()
+            return state == .ok || state == .stale ? reading : nil
+        }
+        if let server, ServerOverviewSummary.hasNumbers(server) || server.resolvedState() == .stale {
+            ServerOverviewSummary(server: server)
+        } else {
+            Section("Server") {
+                Text(overviewServerStatus)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
         }
 
@@ -1353,6 +1416,20 @@ struct DashboardView: View {
             .accessibilityHint("Opens the Upkeep tab")
         } header: {
             Text("Upkeep")
+        }
+
+        overviewActivitySection
+        if let server {
+            ServerOverviewActivity(server: server, controls: ServerRowControls(snapshot: snapshot, model: model))
+        }
+    }
+
+    private var overviewServerStatus: String {
+        switch snapshot.serverAccess {
+        case .macTooOld: return ServerTabContent.tooOldNote
+        case .optInOff: return ServerTabContent.optInNote
+        case .notOnThisLink: return ServerTabContent.linkNote
+        case .available(let server): return serverStripLine(server)
         }
     }
 
@@ -1476,66 +1553,69 @@ struct DashboardView: View {
                 // this link is one the Mac takes controls on.  Without this
                 // the swipe and long-press actions showed on every row and
                 // answered 403 when used.
-                let controlsOn = snapshot.remoteQuitAllowed == true && model.controlsReachable
+                let controlsOn = macProcessControlsOn
                 ForEach(Array(sortedRows.enumerated()), id: \.element.id) { index, row in
                     let rank = index + 1
-                    HStack(spacing: 10) {
-                        Text("#\(rank)")
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(rank <= 3 ? Color.orange : Color.secondary)
-                            .frame(width: 26, alignment: .leading)
+                    HStack(spacing: 4) {
+                        HStack(spacing: 10) {
+                            Text("#\(rank)")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(rank <= 3 ? Color.orange : Color.secondary)
+                                .frame(width: 26, alignment: .leading)
 
-                        Image(systemName: row.isApp ? "app.fill" : "cpu")
-                            .frame(width: 20)
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 4) {
-                                Text(row.name)
-                                    .font(.body.weight(.medium))
-                                    .lineLimit(2)
-                                if model.samplingRowId == row.id {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .accessibilityLabel("Sampling")
-                                }
-                                if row.isSleepBlocker == true {
-                                    Image(systemName: "moon.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.indigo)
-                                        .accessibilityLabel("Preventing Sleep")
-                                }
-                                if row.isTamed == true {
-                                    StatusChip(text: "Tamed", tone: .notice)
-                                        .accessibilityLabel("Tamed")
-                                }
-                            }
-                            Text(row.detail)
-                                .font(.caption)
+                            Image(systemName: row.isApp ? "app.fill" : "cpu")
+                                .frame(width: 20)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        Spacer(minLength: 8)
-                        VStack(alignment: .trailing, spacing: 2) {
-                            if sortOrder == .memory {
-                                Text(row.memoryText)
-                                    .font(.body.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(Color.primary)
-                                Text(row.cpuText)
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(Color.secondary)
-                            } else {
-                                Text(row.cpuText)
-                                    .font(.body.weight(.bold).monospacedDigit())
-                                    .foregroundStyle(.primary)
-                                Text(row.memoryText)
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(Color.secondary)
+                                .accessibilityHidden(true)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 4) {
+                                    Text(row.name)
+                                        .font(.body.weight(.medium))
+                                        .lineLimit(2)
+                                    if model.samplingRowId == row.id {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .accessibilityLabel("Sampling")
+                                    }
+                                    if row.isSleepBlocker == true {
+                                        Image(systemName: "moon.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.indigo)
+                                            .accessibilityLabel("Preventing Sleep")
+                                    }
+                                    if row.isTamed == true {
+                                        StatusChip(text: "Tamed", tone: .notice)
+                                            .accessibilityLabel("Tamed")
+                                    }
+                                }
+                                Text(row.detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer(minLength: 8)
+                            VStack(alignment: .trailing, spacing: 2) {
+                                if sortOrder == .memory {
+                                    Text(row.memoryText)
+                                        .font(.body.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(Color.primary)
+                                    Text(row.cpuText)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(Color.secondary)
+                                } else {
+                                    Text(row.cpuText)
+                                        .font(.body.weight(.bold).monospacedDigit())
+                                        .foregroundStyle(.primary)
+                                    Text(row.memoryText)
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(Color.secondary)
+                                }
                             }
                         }
+                        .accessibilityElement(children: .combine)
+                        macProcessMenu(row)
                     }
-                    .accessibilityElement(children: .combine)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if controlsOn && row.canQuit && row.pid != nil {
                             Button(role: .destructive) {
@@ -1565,47 +1645,10 @@ struct DashboardView: View {
                         }
                     }
                     .contextMenu {
-                        if !controlsOn {
+                        if controlsOn {
+                            macProcessActions(row)
+                        } else {
                             Text(model.controlOffNote(optedIn: snapshot.remoteQuitAllowed == true, optInNote: "Quit and Tame are off for \(snapshot.hostName).\u{00A0} Turn them on in Hog Hunter Settings > iPhone."))
-                        }
-                        if controlsOn, row.canTame != false, row.pid != nil {
-                            if row.isTamed == true {
-                                Button {
-                                    confirmTame(row: row, action: "untame")
-                                } label: {
-                                    Label("Restore Normal Priority", systemImage: "hare")
-                                }
-                            } else {
-                                Button {
-                                    confirmTame(row: row, action: "tame")
-                                } label: {
-                                    Label("Tame App (Lower Priority)", systemImage: "tortoise")
-                                }
-                            }
-                        }
-
-                        if controlsOn, row.pid != nil {
-                            Button {
-                                confirmSample(row)
-                            } label: {
-                                Label("Sample for 3 Seconds", systemImage: "waveform.path.ecg")
-                            }
-                            .disabled(model.samplingRowId != nil)
-                        }
-
-                        if controlsOn && row.canQuit && row.pid != nil {
-                            Button {
-                                confirmQuit(row: row, force: false)
-                            } label: {
-                                Label("Quit \(row.name)", systemImage: "xmark.circle")
-                            }
-                            Button(role: .destructive) {
-                                confirmQuit(row: row, force: true)
-                            } label: {
-                                Label("Force Quit \(row.name)", systemImage: "bolt.horizontal.circle")
-                            }
-                        } else if controlsOn, let reason = row.quitBlockReason {
-                            Text("Protected: \(reason)")
                         }
                     }
                 }
@@ -1614,7 +1657,7 @@ struct DashboardView: View {
             HStack(spacing: 8) {
                 Text(snapshot.grouping == "Processes" ? "Busy Processes" : "Busy Apps")
                 Spacer()
-                Picker("Sort", selection: Binding(
+                Picker("Rank Processes By", selection: Binding(
                     get: { sortOrder },
                     set: { next in
                         // A new sort starts at the top again, the way the Mac
@@ -1649,8 +1692,8 @@ struct DashboardView: View {
 
         Section {
             if snapshot.remoteQuitAllowed == true && model.controlsReachable {
-                if snapshot.rows.contains(where: { $0.canQuit }) {
-                    Text("Swipe left to quit an app, swipe right to tame runaway CPU, or long-press to quit, tame or sample it on \(snapshot.hostName).\u{00A0} You confirm each one.\u{00A0} System processes and tasks owned by other users are protected.")
+                if sortedRows.contains(where: { $0.pid != nil }) {
+                    Text("Open Actions beside a row to manage it on \(snapshot.hostName).\u{00A0} You confirm each action.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else if sortedRows.isEmpty {
@@ -1658,7 +1701,7 @@ struct DashboardView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Remote control is enabled on \(snapshot.hostName).\u{00A0} All visible processes are protected system tasks and cannot be quit or tamed.")
+                    Text("Process actions appear when live process identities are available.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -1667,6 +1710,69 @@ struct DashboardView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private var macProcessControlsOn: Bool {
+        snapshot.remoteQuitAllowed == true && model.controlsReachable
+    }
+
+    @ViewBuilder
+    private func macProcessMenu(_ row: CompanionRow) -> some View {
+        if macProcessControlsOn, row.pid != nil {
+            Menu {
+                macProcessActions(row)
+            } label: {
+                Label("Actions for \(row.name)", systemImage: "ellipsis.circle")
+                    .labelStyle(.iconOnly)
+                    .font(.body.weight(.medium))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+
+    @ViewBuilder
+    private func macProcessActions(_ row: CompanionRow) -> some View {
+        if row.canTame != false, row.pid != nil {
+            if row.isTamed == true {
+                Button {
+                    confirmTame(row: row, action: "untame")
+                } label: {
+                    Label("Restore Normal Priority", systemImage: "hare")
+                }
+            } else {
+                Button {
+                    confirmTame(row: row, action: "tame")
+                } label: {
+                    Label("Tame App (Lower Priority)", systemImage: "tortoise")
+                }
+            }
+        }
+
+        if row.pid != nil {
+            Button {
+                confirmSample(row)
+            } label: {
+                Label("Sample for 3 Seconds", systemImage: "waveform.path.ecg")
+            }
+            .disabled(model.samplingRowId != nil)
+        }
+
+        if row.canQuit, row.pid != nil {
+            Button {
+                confirmQuit(row: row, force: false)
+            } label: {
+                Label("Quit \(row.name)", systemImage: "xmark.circle")
+            }
+            Button(role: .destructive) {
+                confirmQuit(row: row, force: true)
+            } label: {
+                Label("Force Quit \(row.name)", systemImage: "bolt.horizontal.circle")
+            }
+        } else if let reason = row.quitBlockReason {
+            Text("Protected: \(reason)")
         }
     }
 
@@ -1707,13 +1813,12 @@ struct DashboardView: View {
                     ProgressView(value: min(max(storage.usedPercent / 100.0, 0), 1.0))
                         .tint(storage.usedPercent > 90 ? Color.red : (storage.usedPercent > 75 ? Color.orange : Color.accentColor))
 
-                    HStack {
-                        Text(storage.usedText)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(iPhoneStorage.format(bytes: storage.usedBytes)) of \(iPhoneStorage.format(bytes: storage.totalBytes)) used")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
                         Text(storage.freeText)
-                            .font(.caption.weight(.medium))
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
 
@@ -2291,6 +2396,13 @@ struct DashboardView: View {
     /// rather than hidden in a tooltip.
     @ViewBuilder
     private func macDriveRow(_ drive: CompanionDriveRow) -> some View {
+        let capacity = drive.availableBytes.map { available in
+            if let total = drive.totalBytes {
+                return "\(iPhoneStorage.format(bytes: available)) available of \(iPhoneStorage.format(bytes: total))"
+            }
+            return "\(iPhoneStorage.format(bytes: available)) available"
+        } ?? drive.totalBytes.map { "\(iPhoneStorage.format(bytes: $0)) total" }
+
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Label(drive.name, systemImage: drive.isLocal ? "internaldrive" : "externaldrive")
@@ -2307,6 +2419,12 @@ struct DashboardView: View {
                     .tint(driveSeverityColor(drive.severity))
             }
 
+            if let capacity {
+                Text(capacity)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+            }
+
             Text(drive.path)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -2315,7 +2433,7 @@ struct DashboardView: View {
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(drive.name), mounted at \(drive.path), \(drive.usedPercent.map { String(format: "%.0f percent used", $0) } ?? "capacity unavailable")")
+        .accessibilityLabel("\(drive.name), mounted at \(drive.path), \(drive.usedPercent.map { String(format: "%.0f percent used", $0) } ?? "usage unavailable")\(capacity.map { ", \($0)" } ?? "")")
     }
 
     /// The Mac's own colours for a drive: green while there is room, orange

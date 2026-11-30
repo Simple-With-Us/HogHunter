@@ -235,6 +235,37 @@ class ControlTests(unittest.TestCase):
         for name in ('coolify-db', 'operator-listener-server', 'agent-sync-listener-server', 'qdrant-production', 'postgres-main'):
             self.assertIsNotNone(module.protected_container(self.row(container=name)))
 
+    def test_eavesdropper_workload_and_its_processes_never_allow_mutation(self):
+        for key, value in [('container', '/eavesdropper'), ('name', 'eavesdropper-abc123'),
+                           ('resource', 'eavesdropper'), ('service', 'eavesdropper')]:
+            with self.subTest(key=key, value=value):
+                row = self.row(**{key: value})
+
+                def run(args, **_):
+                    self.assertTrue('ps' in args or 'inspect' in args, 'mutation reached Docker')
+                    return subprocess.CompletedProcess(args, 0, CID if 'ps' in args else json.dumps(row), '')
+
+                inspected = module.coolify_containers(run)
+                self.assertEqual(inspected[0]['allowed_actions'], [])
+                self.assertIn('keeps the host or fleet running', inspected[0]['protection_reason'])
+                for action in ('stop', 'restart'):
+                    self.assertFalse(module.container_action(row['container'].lstrip('/'), action, CID, STARTED, run)['ok'])
+
+                # Reapply the policy even if a stale row still advertised actions.
+                row['allowed_actions'] = ['stop', 'restart']
+                with patch.object(module, 'coolify_containers', return_value=[row]):
+                    self.assertFalse(module.container_action(row['container'], 'restart', CID, STARTED,
+                        lambda *a, **_: self.fail('mutation ran'))['ok'])
+
+                (self.proc / '4242/cgroup').write_text('0::/system.slice/docker-' + CID + '.scope')
+                self.assertFalse(self.action(containers=[row], allow_workload=True)['ok'])
+                self.assertEqual(self.sent, [])
+
+    def test_listener_name_substrings_do_not_protect_unrelated_applications(self):
+        for name in ('eavesdropperbackup', 'archived-eavesdropper', 'operator-listeners', 'operator-backup'):
+            with self.subTest(name=name):
+                self.assertIsNone(module.protected_container(self.row(resource=name)))
+
     def test_audit_json_escapes_newlines_and_is_private(self):
         path = self.proc.parent / 'audit'
         module.audit('quit', 'name\nforged', {'ok': True}, path)

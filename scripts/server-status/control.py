@@ -36,7 +36,7 @@ PROTECTED_UNITS = {'operator.service', 'fleet-recall.service', 'claude-remote-co
                    'smbd.service', 'smb-tailnet-firewall.service', 'docker.service',
                    'containerd.service', 'tailscaled.service', 'ssh.service', 'sshd.service'}
 PROTECTED_CONTAINERS = {'coolify', 'coolify-db', 'coolify-redis', 'coolify-proxy', 'coolify-sentinel',
-                        'traefik', 'datadog-agent', 'operator-listener', 'agent-sync-listener-server',
+                        'traefik', 'datadog-agent', 'eavesdropper', 'operator-listener', 'agent-sync-listener-server',
                         'fleet-recall', 'recall-api'}
 DOCKER = ['/usr/bin/docker', '--host', 'unix:///var/run/docker.sock']
 AUDIT_LOG = Path('/var/log/hoghunter-control.log')

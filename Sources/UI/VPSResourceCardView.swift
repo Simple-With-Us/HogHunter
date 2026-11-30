@@ -46,6 +46,8 @@ struct VPSResourceCardView: View {
     @StateObject private var control: ServerControl
     @StateObject private var maintenance: ServerMaintenanceControl
     @State private var showFullError = false
+    @State private var processSample: ProcessSampleReport?
+    @AppStorage(ServerProcessRank.preferenceKey) private var processRank: ServerProcessRank = .cpu
 
     @MainActor
     init(store: VPSStatusStore, section: VPSResourceSection = .all,
@@ -76,6 +78,7 @@ struct VPSResourceCardView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(4)
         }
+        .sheet(item: $processSample) { ProcessSampleReportView(report: $0) }
         .overlay(alignment: .bottomLeading) {
             if section != .activity, let outcome = control.lastOutcome {
                 Text(outcome.message)
@@ -96,36 +99,49 @@ struct VPSResourceCardView: View {
                 .foregroundStyle(Color.accentColor)
             Text(store.snapshot?.host ?? (store.configuredHost.isEmpty ? "Server Resources" : store.configuredHost))
                 .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
             if store.isLoading {
                 ProgressView()
                     .controlSize(.small)
             }
             Spacer()
             if let snapshot = store.snapshot {
-                if store.isStale {
-                    Text("Stale · \(snapshot.relativeTimeString())")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Color.orange)
+                if readingIsStale(snapshot) {
+                    Text("Stale · \(sampleTime(snapshot))")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.primary)
                         .help(staleReason)
-                        .accessibilityLabel("Stale snapshot, \(snapshot.relativeTimeString())")
+                        .accessibilityLabel("Stale server reading, \(sampleTime(snapshot))")
                         .accessibilityValue(staleReason)
                 } else {
-                    Text("Snapshot \(snapshot.relativeTimeString())")
+                    Text(sampleTime(snapshot))
                         .font(.system(size: 10))
                         .foregroundStyle(Color.secondary)
                 }
             }
-            Button {
+            Button("Refresh Server Reading", systemImage: "arrow.clockwise") {
                 store.fetch(force: true)
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.plain)
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .controlSize(.small)
             .help("Refresh remote server resource status")
             .disabled(store.isLoading || store.configuredHost.isEmpty)
         }
+    }
+
+    private func sampleTime(_ snapshot: VPSStatusSnapshot) -> String {
+        guard let sampledAt = snapshot.generatedAtDate else { return "Sample Time Unavailable" }
+        let age = Date().timeIntervalSince(sampledAt)
+        if age < -CompanionServerStatus.futureTolerance { return "Sample Time Ahead of Clock" }
+        if age < 5 { return "Sampled just now" }
+        return "Sampled \(snapshot.relativeTimeString())"
+    }
+
+    private func readingIsStale(_ snapshot: VPSStatusSnapshot) -> Bool {
+        store.isStale || store.lastReadError != nil
+            || CompanionServerStatus.readingState(generatedAt: snapshot.generatedAtDate, now: Date()) != .ok
     }
 
     /// Why the on-screen reading is stale, for the tooltip and screen
@@ -228,21 +244,28 @@ struct VPSResourceCardView: View {
             let tools = section.showsTools ? (snapshot.toolStatuses ?? []) : []
             let dirs = section.showsDirectories ? (snapshot.largestDirs ?? []) : []
             let workloads = section.showsCoolify ? (snapshot.coolify ?? []) : []
-            let processes = section.showsProcesses ? (snapshot.processes ?? []) : []
-            if section == .activity {
-                Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        processesView(processes)
-                        if !workloads.isEmpty { coolifyView(workloads) }
+            if section.showsProcesses {
+                let processes = processRank.sorted(snapshot.processes ?? [])
+                let isStale = readingIsStale(snapshot)
+                if section == .activity {
+                    Divider()
+                    processHeading(processCount: processes.count, readingIsStale: isStale)
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            processRows(processes, readingIsStale: isStale)
+                            if !workloads.isEmpty { coolifyView(workloads, readingIsStale: isStale) }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .frame(maxHeight: .infinity, alignment: .topLeading)
+                    .accessibilityLabel("Server processes and Coolify workloads")
+                } else {
+                    if !processes.isEmpty {
+                        processHeading(processCount: processes.count, readingIsStale: isStale)
+                        processRows(processes, readingIsStale: isStale)
+                    }
+                    if !workloads.isEmpty { coolifyView(workloads, readingIsStale: isStale) }
                 }
-                .frame(maxHeight: .infinity, alignment: .topLeading)
-                .accessibilityLabel("Server processes and Coolify workloads")
-            } else {
-                if !processes.isEmpty { processesView(processes) }
-                if !workloads.isEmpty { coolifyView(workloads) }
             }
             if !dirs.isEmpty && (!dbs.isEmpty || !tools.isEmpty) {
                 HStack(alignment: .top, spacing: 16) {
@@ -277,28 +300,46 @@ struct VPSResourceCardView: View {
     }
 
     private func storageReadings(_ diagnostics: VPSStorageDiagnostics) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(diagnostics.isFresh() ? "Container Storage" : "Container Storage · Earlier Reading")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
             if diagnostics.categories.status == "complete" {
-                ForEach(diagnostics.categories.items) { row in
-                    Text("\(row.title): \(HogFormat.memory(UInt64(max(0, row.sizeBytes)))); engine reclaimable \(HogFormat.memory(UInt64(max(0, row.engineReclaimableBytes))))")
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
+                    GridRow {
+                        Text("Category").gridColumnAlignment(.leading)
+                        Text("Size").gridColumnAlignment(.trailing)
+                        Text("Engine Reclaimable").gridColumnAlignment(.trailing)
+                    }
+                    .fontWeight(.semibold)
+                    ForEach(diagnostics.categories.items) { row in
+                        GridRow {
+                            Text(row.title)
+                            Text(HogFormat.memory(UInt64(max(0, row.sizeBytes)))).monospacedDigit()
+                            Text(HogFormat.memory(UInt64(max(0, row.engineReclaimableBytes)))).monospacedDigit()
+                        }
+                    }
                 }
             } else {
-                Text("Docker storage totals unavailable")
+                Text("Docker Storage Totals Unavailable")
             }
             if diagnostics.daemon.usesContainerd == true {
                 if diagnostics.blobs.status == "complete", let bytes = diagnostics.blobs.allocatedBytes {
                     Text("Containerd blobs: " + HogFormat.memory(UInt64(max(0, bytes))))
+                        .monospacedDigit()
                 } else {
-                    Text(diagnostics.blobs.status == "incomplete" ? "Containerd blob reading incomplete" : "Containerd blob reading unavailable")
+                    Text(diagnostics.blobs.status == "incomplete" ? "Containerd Blob Reading Incomplete" : "Containerd Blob Reading Unavailable")
                 }
-                Text("Containerd includes a separate image store; unpacked snapshots are not measured here.")
+                Text("The containerd figure measures blob storage only.")
+                    .foregroundStyle(.secondary)
             }
-            Text("Readings overlap; do not add them.\u{00A0} Engine reclaimable is not a cleanup recommendation.")
+            Text("Readings can overlap.\u{00A0} Cleanup uses separate eligibility checks.")
+                .foregroundStyle(.secondary)
         }
-        .font(.system(size: 9))
-        .foregroundStyle(.secondary)
+        .font(.system(size: 11))
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func pagingRate(_ bytes: Double?) -> String {
@@ -338,20 +379,27 @@ struct VPSResourceCardView: View {
     }
 
     private func memoryBox(_ mem: VPSMemory) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let hasReading = mem.totalBytes > 0 && mem.usedBytes >= 0
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text("Memory")
+                Text("RAM")
                     .font(.system(size: 11, weight: .semibold))
                 Spacer()
-                Text(String(format: "%.0f%%", mem.usedPercentage))
-                    .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundStyle(.primary)
+                if hasReading {
+                    Text(String(format: "%.0f%%", mem.usedPercentage))
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                }
             }
-            ProgressView(value: min(max(mem.usedPercentage / 100, 0), 1))
-                .tint(mem.severity.color)
-            Text("\(HogFormat.memory(UInt64(mem.usedBytes))) / \(HogFormat.memory(UInt64(mem.totalBytes)))")
-                .font(.system(size: 10).monospacedDigit())
-                .foregroundStyle(.secondary)
+            if hasReading {
+                ProgressView(value: min(max(mem.usedPercentage / 100, 0), 1))
+                    .tint(mem.severity.color)
+                Text("\(HogFormat.memory(UInt64(mem.usedBytes))) used of \(HogFormat.memory(UInt64(mem.totalBytes)))")
+                    .font(.system(size: 11).monospacedDigit())
+            } else {
+                Text("RAM Reading Unavailable")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -360,24 +408,34 @@ struct VPSResourceCardView: View {
     }
 
     private func deviceBox(_ device: VPSDevice, title: String, tooltip: String? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let fraction = device.freeBytes >= 0 ? device.usedFraction : nil
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
                     .font(.system(size: 11, weight: .semibold))
                 Spacer()
-                if let frac = device.usedFraction {
+                if let frac = fraction {
                     Text(String(format: "%.0f%% used", frac * 100))
                         .font(.system(size: 10, weight: .medium, design: .rounded))
                         .foregroundStyle(.primary)
                 }
             }
-            if let frac = device.usedFraction {
+            if let frac = fraction {
                 ProgressView(value: frac)
                     .tint(Severity.forDisk(frac).color)
             }
-            Text("\(HogFormat.memory(UInt64(device.freeBytes))) free\(device.estimatedTotalBytes != nil ? " of \(HogFormat.memory(UInt64(device.estimatedTotalBytes!)))" : "")")
-                .font(.system(size: 10).monospacedDigit())
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                if device.freeBytes >= 0 {
+                    Text("\(HogFormat.memory(UInt64(device.freeBytes))) free")
+                } else {
+                    Text("Free Space Unavailable")
+                        .foregroundStyle(.secondary)
+                }
+                if let total = device.estimatedTotalBytes, total > 0 {
+                    Text("\(HogFormat.memory(UInt64(total))) estimated total")
+                }
+            }
+            .font(.system(size: 11).monospacedDigit())
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -483,7 +541,7 @@ struct VPSResourceCardView: View {
     }
 
     /// The Coolify workloads this host runs, and how each is doing.
-    private func coolifyView(_ resources: [VPSCoolifyResource]) -> some View {
+    private func coolifyView(_ resources: [VPSCoolifyResource], readingIsStale: Bool) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text("Coolify Workloads")
                 .font(.system(size: 11, weight: .semibold))
@@ -510,7 +568,8 @@ struct VPSResourceCardView: View {
                                 .foregroundStyle(.secondary)
                         }
                         ServerWorkloadActions(resource: resource, host: store.configuredHost, control: control,
-                                              maintenance: maintenance, didAct: { store.fetch(force: true) })
+                                              maintenance: maintenance, readingIsStale: readingIsStale,
+                                              didAct: { store.fetch(force: true) })
                     }
                     .help("\(resource.name): \(resource.status)")
                 }
@@ -518,55 +577,105 @@ struct VPSResourceCardView: View {
         }
     }
 
-    /// The server's own processes, and the one action the owner can take on
-    /// them.  The server stops a process by its identity, so a process that
-    /// changed since the reading is refused rather than signalled.
-    private func processesView(_ processes: [VPSProcess]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
+    private func processHeading(processCount: Int, readingIsStale: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
                 Text("Top Processes")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Text("\(processes.count) processes")
-                    .font(.system(size: 10))
+                Text("Rank by")
+                    .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                ForEach(processes) { process in
-                    HStack(spacing: 8) {
-                        Text(process.name)
-                            .font(.system(size: 11))
-                            .lineLimit(1)
-                        if let container = process.container, !container.isEmpty {
-                            Text(container)
-                                .font(.system(size: 9))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                        Text(String(format: "%.0f%%", process.cpuPercent))
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                        if let memory = process.memoryBytes {
-                            Text(HogFormat.memory(UInt64(max(0, memory))))
-                                .font(.system(size: 10).monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        if let swap = process.swapBytes {
-                            Text("Swap " + HogFormat.memory(UInt64(max(0, swap))))
-                                .font(.system(size: 9).monospacedDigit()).foregroundStyle(.secondary)
-                        }
-                        if process.tameState == .tamed { Text("Tamed").font(.system(size: 9)).foregroundStyle(.secondary) }
-                        ServerProcessActions(process: process, host: store.configuredHost, control: control,
-                                             maintenance: maintenance, didAct: { store.fetch(force: true) })
-                    }
+                    .accessibilityHidden(true)
+                Picker("Rank Server Processes By", selection: $processRank) {
+                    Text("CPU").tag(ServerProcessRank.cpu)
+                    Text("Memory").tag(ServerProcessRank.memory)
                 }
-                if processes.isEmpty {
-                    Text("No processes in the server's latest reading.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(processCount == 0)
+            }
+            if processCount > 0 {
+                Text(processCount == 1 ? "1 sampled process · CPU per core" : "\(processCount) sampled processes · CPU per core")
+                    .foregroundStyle(.secondary)
+                if readingIsStale {
+                    Text("Refresh the server reading to use process actions.")
+                } else if control.isWorking || maintenance.isWorking {
+                    Text("A server action is in progress.")
                 }
             }
         }
+        .font(.system(size: 11))
+    }
+
+    private func processRows(_ processes: [VPSProcess], readingIsStale: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(processes) { process in
+                processRow(process, readingIsStale: readingIsStale)
+            }
+            if processes.isEmpty {
+                Text("No processes in the server’s latest reading.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func processRow(_ process: VPSProcess, readingIsStale: Bool) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Text(process.name)
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                    .help(process.name)
+                if let container = process.container, !container.isEmpty {
+                    Text(container)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .help(container)
+                }
+                if let reason = process.protectionReason, !reason.isEmpty {
+                    Label("Protected", systemImage: "lock")
+                        .fixedSize()
+                        .help(reason)
+                        .accessibilityValue(reason)
+                }
+                if process.tameState == .tamed {
+                    Text("Tamed")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.system(size: 10))
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: 4)
+            let cpu = process.cpuPercent.isFinite && process.cpuPercent >= 0
+                ? String(format: "%.0f%%", process.cpuPercent) : nil
+            let memory = process.memoryBytes.flatMap(processByteText)
+            Text(cpu.map { "\($0) CPU" } ?? "— CPU")
+                .fontWeight(processRank == .cpu ? .semibold : .regular)
+                .accessibilityLabel(cpu.map { "\($0) of one CPU core" } ?? "CPU unavailable")
+            Text(memory.map { "\($0) RAM" } ?? "— RAM")
+                .fontWeight(processRank == .memory ? .semibold : .regular)
+                .accessibilityLabel(memory.map { "\($0) of RAM" } ?? "RAM unavailable")
+            if let swap = process.swapBytes.flatMap(processByteText) {
+                Text("\(swap) Swap")
+                    .foregroundStyle(.secondary)
+            }
+            ServerProcessActions(process: process, host: store.configuredHost, control: control,
+                                 maintenance: maintenance, readingIsStale: readingIsStale,
+                                 showsActionTitle: section == .activity, didAct: { store.fetch(force: true) },
+                                 showSample: { processSample = $0 })
+        }
+        .font(.system(size: 11).monospacedDigit())
+    }
+
+    private func processByteText(_ bytes: Int64) -> String? {
+        guard bytes >= 0 else { return nil }
+        return HogFormat.memory(UInt64(bytes))
     }
 
     private func toolStatusLabel(_ state: VPSToolStatus.State) -> String {
@@ -584,6 +693,29 @@ struct VPSResourceCardView: View {
         case .stopped: return .secondary
         case .absent: return .secondary.opacity(0.4)
         case .unknown: return .orange
+        }
+    }
+}
+
+enum ServerProcessRank: String {
+    case cpu
+    case memory
+
+    static let preferenceKey = "serverProcessRank"
+
+    func sorted(_ processes: [VPSProcess]) -> [VPSProcess] {
+        processes.sorted { lhs, rhs in
+            switch self {
+            case .cpu:
+                let left = lhs.cpuPercent.isFinite && lhs.cpuPercent >= 0 ? lhs.cpuPercent : -1
+                let right = rhs.cpuPercent.isFinite && rhs.cpuPercent >= 0 ? rhs.cpuPercent : -1
+                if left != right { return left > right }
+            case .memory:
+                let left = max(-1, lhs.memoryBytes ?? -1)
+                let right = max(-1, rhs.memoryBytes ?? -1)
+                if left != right { return left > right }
+            }
+            return lhs.id < rhs.id
         }
     }
 }

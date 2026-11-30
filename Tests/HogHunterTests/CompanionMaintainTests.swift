@@ -299,8 +299,73 @@ final class CompanionMaintainOptInTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(store.maintainStatusForPhone()).steps, "the plain snapshot still has none")
         XCTAssertEqual(try XCTUnwrap(store.maintainStatusForPhone(detailed: true)).steps?.count, 3)
 
+        let snapshots = store.companionSnapshots()
+        XCTAssertNil(snapshots.plain.maintain?.automaticCleanup)
+        XCTAssertNotNil(snapshots.detailed?.maintain?.automaticCleanup)
+        XCTAssertNil(snapshots.detailed?.widgetCopy().maintain?.automaticCleanup)
+
+        // Server status can still create a detailed snapshot without this access.
+        store.allowRemoteServerStatus = true
         store.allowRemoteMaintain = false
         XCTAssertNil(try XCTUnwrap(store.maintainStatusForPhone(detailed: true)).steps, "turning it off takes the detail back out")
+        let serverOnly = try XCTUnwrap(store.companionSnapshots().detailed)
+        XCTAssertNil(serverOnly.maintain?.automaticCleanup)
+    }
+
+    @MainActor
+    func testAutomaticCleanupUsesScheduleAndFinishedRunWithoutEngineDetails() throws {
+        let suite = "hoghunter.tests.remoteautomaticcleanup.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = Date(timeIntervalSince1970: 1_760_000_100)
+        let endedAt = now.addingTimeInterval(-30)
+        let runner = CleanRegimenRunner(now: { now }, defaults: defaults, historyDefaults: defaults)
+        let regimen = CleanRegimen(isEnabled: true)
+        runner.scheduleFromNow(regimen: regimen)
+        runner.finish(RegimenRun(
+            startedAt: endedAt.addingTimeInterval(-45),
+            finishedAt: endedAt,
+            errors: ["/private/fixture/path"],
+            snapshotName: "fixture-snapshot-name"
+        ), regimen: regimen)
+        runner.finish(RegimenRun(
+            startedAt: now.addingTimeInterval(-10),
+            finishedAt: now.addingTimeInterval(-5),
+            skippedReason: "Another cleanup is already running, so the regimen waited."
+        ), regimen: regimen)
+        runner.finish(RegimenRun(
+            startedAt: now.addingTimeInterval(-4),
+            finishedAt: now,
+            cancelled: true
+        ), regimen: regimen)
+        XCTAssertEqual(runner.lastRun?.finishedAt, now)
+
+        let summary = CompanionSnapshotBuilder.automaticCleanup(regimen: regimen, runner: runner, now: now)
+        XCTAssertTrue(summary.isEnabled)
+        XCTAssertFalse(summary.isRunning)
+        XCTAssertFalse(summary.isWaiting)
+        XCTAssertEqual(summary.intervalHours, regimen.effectiveIntervalHours)
+        XCTAssertEqual(summary.nextCheckAt, runner.nextRunDate)
+        XCTAssertEqual(summary.lastRunEndedAt, endedAt)
+        XCTAssertTrue(summary.isFresh(at: now.addingTimeInterval(30)))
+        XCTAssertFalse(summary.isFresh(at: now.addingTimeInterval(61)))
+        XCTAssertFalse(summary.isFresh(at: now.addingTimeInterval(-61)))
+
+        let encoded = try CompanionJSON.encoder().encode(summary)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(Set(wire.keys), [
+            "observedAt", "isEnabled", "isRunning", "isWaiting",
+            "intervalHours", "nextCheckAt", "lastRunEndedAt"
+        ])
+        XCTAssertEqual(try CompanionJSON.decoder().decode(CompanionAutomaticCleanupStatus.self, from: encoded), summary)
+
+        let reopenedRunner = CleanRegimenRunner(now: { now }, defaults: defaults, historyDefaults: defaults)
+        let off = CompanionSnapshotBuilder.automaticCleanup(regimen: CleanRegimen(), runner: reopenedRunner, now: now)
+        XCTAssertFalse(off.isEnabled)
+        XCTAssertNil(off.intervalHours)
+        XCTAssertNil(off.nextCheckAt)
+        XCTAssertEqual(off.lastRunEndedAt, endedAt)
     }
 
     /// The engine writes history oldest first and the store hands it over
@@ -890,6 +955,7 @@ final class CompanionMaintainSnapshotTests: XCTestCase {
         XCTAssertNil(decoded.lastRunBytesFreed)
         XCTAssertNil(decoded.lastRunTrigger, "an older Mac does not say what kind of run it was")
         XCTAssertNil(decoded.recentRuns, "an older Mac sends no recent runs: unknown, not empty")
+        XCTAssertNil(decoded.automaticCleanup)
     }
 
     func testTheRecentRunsAndTheirTriggerSurviveTheWire() throws {
@@ -1053,6 +1119,12 @@ final class CompanionMaintainDisclosureTests: XCTestCase {
         var status = CompanionMaintainStatus(health: "healthy", displayHealth: "On schedule", launchdLoaded: true, isRunning: false)
         if steps {
             status.steps = [CompanionMaintainStep(stepId: "janitor_worktree_retire", title: "Retire old merged git worktrees", statusLabel: "Done", reason: "Retired ~/apps/lanes/hoghunter/claude-secret-lane.", bytesFreed: 1)]
+            status.automaticCleanup = CompanionAutomaticCleanupStatus(
+                observedAt: Date(timeIntervalSince1970: 1_760_000_100),
+                isEnabled: true,
+                isRunning: false,
+                isWaiting: false
+            )
         }
         snapshot.maintain = status
         return snapshot
@@ -1060,9 +1132,12 @@ final class CompanionMaintainDisclosureTests: XCTestCase {
 
     private func served(_ server: CompanionServer, token: String, from peer: CompanionPeer) throws -> CompanionSnapshot {
         let disposition = server.syncOnQueue { server.disposition(for: CompanionHTTP.request(token: token), peer: peer) }
-        guard case .reply(let data) = disposition, let parsed = CompanionHTTP.parseResponse(data), parsed.status == 200 else {
-            throw XCTSkip("the snapshot was not served")
-        }
+        let replyData: Data?
+        if case .reply(let data) = disposition { replyData = data }
+        else { replyData = nil }
+        let data = try XCTUnwrap(replyData, "the snapshot was not served")
+        let parsed = try XCTUnwrap(CompanionHTTP.parseResponse(data))
+        XCTAssertEqual(parsed.status, 200)
         return try CompanionJSON.decode(parsed.body)
     }
 
@@ -1073,6 +1148,10 @@ final class CompanionMaintainDisclosureTests: XCTestCase {
         server.update(snapshot: snapshot(steps: false), detailed: snapshot(steps: true))
         server.syncOnQueue {}
 
+        XCTAssertNotNil(try served(server, token: token, from: lan).maintain?.automaticCleanup)
+        XCTAssertNil(try served(server, token: token, from: wan).maintain?.automaticCleanup)
+        XCTAssertNil(try served(server, token: code, from: lan).maintain?.automaticCleanup)
+        XCTAssertNil(try served(server, token: code, from: wan).maintain?.automaticCleanup)
         XCTAssertNotNil(try served(server, token: token, from: lan).maintain?.steps, "a paired phone at home reads the detail")
         XCTAssertNil(try served(server, token: token, from: wan).maintain?.steps, "from outside the local network it reads the plain snapshot")
         XCTAssertNil(try served(server, token: code, from: lan).maintain?.steps, "the shared code never reads the detail")
@@ -1087,5 +1166,6 @@ final class CompanionMaintainDisclosureTests: XCTestCase {
         server.update(snapshot: snapshot(steps: false))
         server.syncOnQueue {}
         XCTAssertNil(try served(server, token: token, from: lan).maintain?.steps)
+        XCTAssertNil(try served(server, token: token, from: lan).maintain?.automaticCleanup)
     }
 }

@@ -373,6 +373,8 @@ class SceneChecks(unittest.TestCase):
         model = (ROOT / "ios/Sources/CompanionModel.swift").read_text()
         sample = model.split('if ProcessInfo.processInfo.arguments.contains("-HogHunterSample") {')[1].split('saved = loadSaved()')[0]
         self.assertIn('isDemoMode = true', sample)
+        snapshot = model.split("static let sample = CompanionSnapshot(")[1].split("static func sampleServer")[0]
+        self.assertIn('hostName: "This Mac",', snapshot)
         reachability = model.split('var controlsReachable: Bool {')[1].split('return CompanionPeer.isTrustedEndpoint')[0]
         self.assertIn('if isDemoMode && ProcessInfo.processInfo.arguments.contains("-HogHunterSample")', reachability)
         self.assertIn('guard let saved, let endpoint', reachability)
