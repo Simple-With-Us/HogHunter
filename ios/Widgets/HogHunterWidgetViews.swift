@@ -14,7 +14,7 @@ enum HostFocus: String, AppEnum {
     static var typeDisplayRepresentation: TypeDisplayRepresentation { "Machines" }
 
     static var caseDisplayRepresentations: [HostFocus: DisplayRepresentation] {
-        [.both: "Mac and Server", .mac: "Mac Only", .server: "Server Only"]
+        [.both: "Computer and Server", .mac: "Computer Only", .server: "Server Only"]
     }
 
     var showsMac: Bool { self == .both || self == .mac }
@@ -45,7 +45,7 @@ enum WidgetTab: String, AppEnum {
     static var typeDisplayRepresentation: TypeDisplayRepresentation { "Tap Opens" }
 
     static var caseDisplayRepresentations: [WidgetTab: DisplayRepresentation] {
-        [.overview: "Overview", .mac: "Mac", .server: "Server", .upkeep: "Upkeep"]
+        [.overview: "Overview", .mac: "Computer", .server: "Server", .upkeep: "Upkeep"]
     }
 
     var url: URL { URL(string: "hoghunter://open/\(rawValue)")! }
@@ -53,7 +53,7 @@ enum WidgetTab: String, AppEnum {
 
 struct SelectHostIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "Machines"
-    static var description = IntentDescription("Show your Mac, your server, or both.")
+    static var description = IntentDescription("Show your computer, your server, or both.")
 
     @Parameter(title: "Show", default: .both)
     var hostFocus: HostFocus

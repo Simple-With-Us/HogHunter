@@ -437,6 +437,21 @@ class ReleaseContractTests(unittest.TestCase):
         text = (ROOT / "ios/Info.plist").read_text(encoding="utf-8")
         self.assertRegex(text, r"<key>ITSAppUsesNonExemptEncryption</key>\s*<false/>")
 
+    def test_widget_intent_display_copy_avoids_rejected_product_name(self):
+        # App Store Connect rejected the Mac display copy with ITMS-90626.
+        # Saved enum values and the deep link use the implementation identifiers.
+        source = (ROOT / "ios/Widgets/HogHunterWidgetViews.swift").read_text(encoding="utf-8")
+        descriptions = re.findall(r'IntentDescription\("([^"]+)"\)', source)
+        case_labels = re.findall(r'\.\w+: "([^"]+)"', source.split("struct SelectHostIntent", 1)[0])
+        self.assertTrue(descriptions)
+        self.assertTrue(case_labels)
+        for label in descriptions + case_labels:
+            self.assertNotRegex(label, r"(?i)\bmac\b")
+        for name in ("HostFocus", "WidgetTab"):
+            enum = source.split(f"enum {name}: String, AppEnum {{", 1)[1]
+            self.assertRegex(enum.split("static var", 1)[0], r"(?m)^    case mac$")
+        self.assertIn(r'hoghunter://open/\(rawValue)', source)
+
     def test_iphone_targets_carry_the_shared_app_group_entitlements(self):
         # This check used to pin the opposite: no entitlements file on the
         # iPhone targets at all.  That pin was the old release validator's
