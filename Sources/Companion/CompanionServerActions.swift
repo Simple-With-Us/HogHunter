@@ -276,6 +276,9 @@ final class CompanionServerActions {
         guard let snapshot = vps.snapshot else {
             return .failure(Self.answer(409, CompanionServerActionResponse(status: "stale", error: "The Mac has no reading from the server yet, so nothing was done."), row: "", outcome: "no reading"))
         }
+        guard vps.lastReadError == nil else {
+            return .failure(Self.answer(409, CompanionServerActionResponse(status: "stale", error: "The Mac could not refresh its server reading.\u{00A0} Wait for a new reading, then try again."), row: "", outcome: "server read failed"))
+        }
         guard CompanionServerStatus.readingState(generatedAt: snapshot.generatedAtDate, now: now()) == .ok else {
             return .failure(Self.answer(409, CompanionServerActionResponse(status: "stale", error: "The Mac's reading from the server is too old to act on, so nothing was done.\u{00A0} Wait for a new reading, then try again."), row: "", outcome: "stale reading"))
         }

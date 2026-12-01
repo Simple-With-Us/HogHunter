@@ -90,6 +90,7 @@ struct HogHunterPanel: View {
         case mac = "This Mac"
         case server = "Server"
         var id: String { rawValue }
+        var title: String { self == .mac ? "Mac" : rawValue }
     }
 
     /// Overview is shared; the server snapshot has no Network detail.
@@ -259,7 +260,7 @@ struct HogHunterPanel: View {
         .background(Color(nsColor: .controlBackgroundColor))
     }
 
-    /// "This Mac" and "Server" as a pair of tabs at the top of the rail.
+    /// "Mac" and "Server" as a pair of tabs at the top of the rail.
     private var scopeTabs: some View {
         HStack(spacing: 4) {
             ForEach(HostScope.allCases) { scope in
@@ -267,7 +268,7 @@ struct HogHunterPanel: View {
                     hostScope = scope
                     if selectedTab == .overview { selectedTab = .activity }
                 } label: {
-                    Text(scope.rawValue)
+                    Text(scope.title)
                         .font(.system(size: 11, weight: (selectedTab != .overview && hostScope == scope) ? .semibold : .regular))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 5)
@@ -276,7 +277,7 @@ struct HogHunterPanel: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits((selectedTab != .overview && hostScope == scope) ? [.isSelected] : [])
-                .accessibilityLabel(scope.rawValue)
+                .accessibilityLabel(scope.title)
             }
         }
     }
@@ -298,7 +299,7 @@ struct HogHunterPanel: View {
 
     /// Only host-specific pages name one host.
     private var pageTitle: String {
-        selectedTab == .overview ? "Overview" : "\(hostScope.rawValue) \(selectedTab.rawValue)"
+        selectedTab == .overview ? "Overview" : "\(hostScope.title) \(selectedTab.rawValue)"
     }
 
     private func tabSymbol(_ tab: PanelTab) -> String {
@@ -331,16 +332,13 @@ struct HogHunterPanel: View {
             case .network:
                 Text("Remote per-process connections and network rates are unavailable.")
                     .foregroundStyle(.secondary)
-            case .storage:
-                Text("Server Disks, App Databases and Largest Directories")
-                    .font(.headline)
             case .maintenance:
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Server Status")
                         .font(.headline)
                     remoteMaintenanceCard
                 }
-            case .overview, .activity:
+            case .overview, .activity, .storage:
                 EmptyView()
             }
             if let section = Self.serverSection(for: selectedTab) {
@@ -409,26 +407,19 @@ struct HogHunterPanel: View {
     }
 
     private var overview: some View {
-        // One scroll region for host summaries; process and workload lists
-        // live on Activity instead of inside a second scroll region.
+        // The preview rows share the same scroll as the resource summary.
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("CPU, memory, and storage across both hosts. Open Activity for processes and workloads.")
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Button("This Mac Activity") {
-                        hostScope = .mac
-                        selectedTab = .activity
-                    }
-                    Button("Server Activity") {
-                        hostScope = .server
-                        selectedTab = .activity
-                    }
-                    if store.isStale { lateReadingsControl }
+                HStack(spacing: 8) {
+                    overviewLinks(for: .mac)
+                    overviewLinks(for: .server)
                 }
+                if store.isStale { lateReadingsControl }
                 cpuSection
                 ramSection
                 storageSection
+                CompactActivityLists(vps: store.maintain.vpsStore, isOverview: true)
+                panelActionFeedback
                 if store.maintain.vpsStore.configuredHost.isEmpty {
                     Text("No server configured. Set an SSH host in Settings to see server readings.")
                         .font(.caption)
@@ -444,6 +435,36 @@ struct HogHunterPanel: View {
         .accessibilityLabel("Overview of Mac and server resources")
     }
 
+    private func overviewLinks(for scope: HostScope) -> some View {
+        HStack(spacing: 6) {
+            Label(scope.title, systemImage: scope == .mac ? "laptopcomputer" : "server.rack")
+                .font(.subheadline.weight(.semibold))
+            Spacer(minLength: 4)
+            Button("Activity") {
+                hostScope = scope
+                selectedTab = .activity
+            }
+            .accessibilityLabel("\(scope.title) Activity")
+            Button("Storage") {
+                hostScope = scope
+                if scope == .mac { storageSubTab = .drives }
+                selectedTab = .storage
+            }
+            .accessibilityLabel("\(scope.title) Storage")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .padding(8)
+        .frame(maxWidth: .infinity)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.65), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
     /// Shared by the menu bar and the dashboard.  Clicking it reads the Mac again.
     private var lateReadingsControl: some View {
         let age = max(0, Int(Date().timeIntervalSince(store.pulse.sampledAt)))
@@ -456,6 +477,22 @@ struct HogHunterPanel: View {
         .help("The last reading is \(age) seconds old.\u{00A0} Click to read again.")
         .accessibilityLabel("Readings are late")
         .accessibilityHint("Reads the Mac again")
+    }
+
+    @ViewBuilder
+    private var panelActionFeedback: some View {
+        if store.lastNotice != nil || store.lastError != nil {
+            VStack(alignment: .leading, spacing: 3) {
+                if let notice = store.lastNotice {
+                    Text(notice).foregroundStyle(.secondary)
+                }
+                if let error = store.lastError {
+                    Text(error).foregroundStyle(.red)
+                }
+            }
+            .font(.system(size: 10.5))
+            .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     /// Consolidated drop-down menu bar window.  Combines system alerts/flagged issues,
@@ -504,30 +541,9 @@ struct HogHunterPanel: View {
             }
             .frame(height: 240)
             .accessibilityLabel("Resource summary, scroll for more drives")
-            activitySection()
+            CompactActivityLists(vps: store.maintain.vpsStore, isOverview: false)
                 .frame(minHeight: 100, maxHeight: .infinity, alignment: .topLeading)
-
-            // Panel action feedback.  The dashboard shows notices and errors
-            // in captions; the panel has no captions, so outcomes from the
-            // row actions (tame, sample) surface here, above the footer, and
-            // only while there is something to say.
-            if store.lastNotice != nil || store.lastError != nil {
-                VStack(alignment: .leading, spacing: 3) {
-                    if let notice = store.lastNotice {
-                        Text(notice)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    if let error = store.lastError {
-                        Text(error)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
+            panelActionFeedback
         }
         .font(.system(size: 11))
         .padding(.horizontal, 14)
@@ -739,7 +755,9 @@ struct HogHunterPanel: View {
                 DashboardCpuHistoryView(history: store.cpuMinuteHistory, height: 30)
             }
 
-            Text("\(store.pulse.coreCount) cores · \(HogFormat.percent(store.pulse.cpuPercent / 100)) total")
+            Text(store.hasBaseline
+                 ? "\(store.pulse.coreCount) cores · \(HogFormat.percent(store.pulse.cpuPercent / 100)) total"
+                 : "\(store.pulse.coreCount) cores · Waiting for a reading")
                 .font(.system(size: 8.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -841,7 +859,9 @@ struct HogHunterPanel: View {
                     Text("Mac")
                         .font(.system(size: 9.5, weight: .medium))
                     Spacer()
-                    Text(store.memorySizeCaption)
+                    Text(store.pulse.memoryUsedBytes > 0
+                         ? store.memorySizeCaption
+                         : "\(HogFormat.memory(store.pulse.totalMemoryBytes)) total")
                         .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
                     Text(store.pulse.pressure == .unknown ? "unavailable" : store.pulse.pressure.label)
                         .font(.system(size: 8, weight: .bold))
@@ -948,7 +968,7 @@ struct HogHunterPanel: View {
                 Image(systemName: "internaldrive")
                     .font(.system(size: 10))
                     .foregroundStyle(Color.accentColor)
-                Text("Storage (All Volumes)")
+                Text("Storage")
                     .font(.system(size: 10.5, weight: .semibold))
                 Spacer()
             }
@@ -971,6 +991,7 @@ struct HogHunterPanel: View {
                     name: "Mac (Internal /)",
                     icon: "laptopcomputer",
                     freeBytes: disk.freeBytes,
+                    totalBytes: disk.totalBytes,
                     usedFraction: disk.usedFraction
                 )
             }
@@ -980,8 +1001,9 @@ struct HogHunterPanel: View {
                 quickStorageRow(
                     name: "Mac (\(drive.name))",
                     icon: "externaldrive",
-                    freeBytes: UInt64(max(0, drive.availableBytes ?? 0)),
-                    usedFraction: (drive.usedPercent ?? 0) / 100.0
+                    freeBytes: drive.availableBytes.map { UInt64($0) },
+                    totalBytes: drive.totalBytes.map { UInt64($0) },
+                    usedFraction: drive.usedPercent.map { $0 / 100 }
                 )
             }
 
@@ -1000,8 +1022,10 @@ struct HogHunterPanel: View {
                 quickStorageRow(
                     name: vps.isStale ? "Server (Root /) · Stale" : "Server (Root /)",
                     icon: "server.rack",
-                    freeBytes: UInt64(max(0, root.freeBytes)),
-                    usedFraction: root.usedFraction
+                    freeBytes: UInt64(exactly: root.freeBytes),
+                    totalBytes: root.estimatedTotalBytes.flatMap { UInt64(exactly: $0) },
+                    estimatedTotal: true,
+                    usedFraction: root.freeBytes >= 0 ? root.usedFraction : nil
                 )
             }
 
@@ -1010,8 +1034,10 @@ struct HogHunterPanel: View {
                 quickStorageRow(
                     name: vps.isStale ? "Server (/mnt/fleet-extra) · Stale" : "Server (/mnt/fleet-extra)",
                     icon: "externaldrive.connected.to.line.below",
-                    freeBytes: UInt64(max(0, extra.freeBytes)),
-                    usedFraction: extra.usedFraction
+                    freeBytes: UInt64(exactly: extra.freeBytes),
+                    totalBytes: extra.estimatedTotalBytes.flatMap { UInt64(exactly: $0) },
+                    estimatedTotal: true,
+                    usedFraction: extra.freeBytes >= 0 ? extra.usedFraction : nil
                 )
             }
 
@@ -1026,8 +1052,13 @@ struct HogHunterPanel: View {
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
     }
 
-    private func quickStorageRow(name: String, icon: String, freeBytes: UInt64, usedFraction: Double?) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+    private func quickStorageRow(name: String, icon: String, freeBytes: UInt64?,
+                                 totalBytes: UInt64? = nil, estimatedTotal: Bool = false,
+                                 usedFraction: Double?) -> some View {
+        let capacity = capacityAmountsText(freeBytes: freeBytes, totalBytes: totalBytes)
+        let amounts = estimatedTotal && totalBytes != nil ? "\(capacity) est." : capacity
+        let detail = usedFraction.map { "\(amounts) · \(HogFormat.percent($0)) used" } ?? amounts
+        return VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Image(systemName: icon)
                     .font(.system(size: 8))
@@ -1036,15 +1067,10 @@ struct HogHunterPanel: View {
                     .font(.system(size: 9, weight: .medium))
                     .lineLimit(1)
                 Spacer()
-                if let fraction = usedFraction {
-                    Text("\(HogFormat.memory(freeBytes)) free (\(Int(fraction * 100))%)")
-                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.primary)
-                } else {
-                    Text("\(HogFormat.memory(freeBytes)) free")
-                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
+                Text(detail)
+                    .font(.system(size: 9, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(usedFraction == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
+                    .fixedSize(horizontal: true, vertical: false)
             }
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
@@ -1063,189 +1089,11 @@ struct HogHunterPanel: View {
 
     // MARK: - Activity Section
 
-    /// The store's one server control, shared with the phone routes and the
-    /// server card, so only one server action runs at a time whoever asked.
-    private var serverActivityControl: ServerControl { store.serverControl }
-
-    /// The server's processes, as its own collector saw them.
-    private var serverProcesses: [VPSProcess] {
-        store.maintain.vpsStore.snapshot?.processes ?? []
-    }
-
-    /// When `unified`, the rows size their own block inside the page's one
-    /// scroll instead of clipping to a fixed strip with their own
-    /// scrollbars.  The quick view and the server overview keep the strip:
-    /// they are fixed-height surfaces with no page scroll of their own.
-    private func activitySection(unified: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Top Activity")
-                    .font(.system(size: 10.5, weight: .semibold))
-                Spacer()
-            }
-
-            // Mac on the left half, server on the right half, so the two
-            // lists read against each other with no toggle in between.
-            HStack(alignment: .top, spacing: 6) {
-                macActivityColumn(unified: unified)
-                if !store.maintain.vpsStore.configuredHost.isEmpty {
-                    serverActivityColumn(unified: unified)
-                }
-            }
-            .frame(maxHeight: unified ? nil : .infinity, alignment: .topLeading)
-            .background(
-                GeometryReader { rows in
-                    Color.clear.preference(key: OverviewActivityHeight.self, value: rows.size.height)
-                }
-            )
-
-            ServerControlOutcomeView(control: serverActivityControl)
-        }
-        .frame(minHeight: 100)
-    }
-
-    private func macActivityColumn(unified: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Image(systemName: "laptopcomputer")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
-                Text("Mac")
-                    .font(.system(size: 9.5, weight: .medium))
-                Spacer()
-                Text("\(store.rows.count) processes")
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(.secondary)
-            }
-            if unified {
-                macActivityRows
-            } else {
-                ScrollView(.vertical) {
-                    macActivityRows
-                }
-                .accessibilityLabel("Mac activity, scroll for more processes")
-            }
-        }
-        .padding(5)
-        .frame(maxWidth: .infinity, maxHeight: unified ? nil : .infinity, alignment: .topLeading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    private var macActivityRows: some View {
-        LazyVStack(alignment: .leading, spacing: 3) {
-            ForEach(store.rows) { row in
-                HStack(spacing: 6) {
-                    Text(row.name)
-                        .font(.system(size: 9.5, weight: .medium))
-                        .lineLimit(1)
-                    Spacer()
-                    if row.cpuPercent.isFinite && row.cpuPercent >= 100 {
-                        // The number stays black; this small mark is the only
-                        // color, and only on a row using a full core or more (the per-core
-                        // value, the same rule Severity.forProcessCpu calls elevated).
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.yellow)
-                            .help("Using a full CPU core or more")
-                            .accessibilityLabel("High CPU")
-                    }
-                    Text(HogFormat.cpu(row.cpuPercent, scale: store.cpuScale, coreCount: store.pulse.coreCount))
-                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.primary)
-                    Text(HogFormat.memory(row.memoryBytes))
-                        .font(.system(size: 9).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    MacProcessActions(row: row, store: store, showsStopButton: true)
-                }
-            }
-            if store.rows.isEmpty {
-                Text(store.hasBaseline ? "Nothing heavy right now." : "Measuring…")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private func serverActivityColumn(unified: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Image(systemName: "server.rack")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
-                Text("Server")
-                    .font(.system(size: 9.5, weight: .medium))
-                Spacer()
-                Text("\(serverProcesses.count) processes")
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(.secondary)
-            }
-            if unified {
-                serverActivityRows
-            } else {
-                ScrollView(.vertical) {
-                    serverActivityRows
-                }
-                .accessibilityLabel("Server activity, scroll for more processes")
-            }
-        }
-        .padding(5)
-        .frame(maxWidth: .infinity, maxHeight: unified ? nil : .infinity, alignment: .topLeading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    private var serverActivityRows: some View {
-        LazyVStack(alignment: .leading, spacing: 3) {
-            ForEach(serverProcesses) { process in
-                HStack(spacing: 6) {
-                    Text(process.name)
-                        .font(.system(size: 9.5, weight: .medium))
-                        .lineLimit(1)
-                    if let container = process.container, !container.isEmpty {
-                        Text(container)
-                            .font(.system(size: 8))
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    if process.cpuPercent.isFinite && process.cpuPercent >= 100 {
-                        // The number stays black; this small mark is the only
-                        // color, and only on a row using a full core or more (the per-core
-                        // value, the same rule Severity.forProcessCpu calls elevated).
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 8))
-                            .foregroundStyle(.yellow)
-                            .help("Using a full CPU core or more")
-                            .accessibilityLabel("High CPU")
-                    }
-                    Text(String(format: "%.0f%%", process.cpuPercent))
-                        .font(.system(size: 9, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.primary)
-                    Text(process.memoryBytes.map { HogFormat.memory(UInt64(max(0, $0))) } ?? "—")
-                        .font(.system(size: 9).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                    ServerProcessActions(process: process, host: store.maintain.vpsStore.configuredHost,
-                                         control: serverActivityControl, maintenance: store.serverMaintenance,
-                                         showsStopButton: true)
-                }
-            }
-            if serverProcesses.isEmpty {
-                Text("No processes in the server's latest reading.")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    /// One wording for every volume: how much of it is spoken for, and how
-    /// much room is left.  The internal disk used to say "17.0 of 460.4 GB
-    /// free" while the external ones said "69% used · 145.4 GB free", which
-    /// read as two different facts about two different things.
-    private var quickInternalText: String {
+    private var internalCapacityText: String {
         // The reading is pending until the first sample, which is a different
         // thing from a volume that cannot be read.
         guard let diskSpace = store.diskSpace else { return "Reading…" }
-        return HogFormat.capacity(usedPercent: diskSpace.usedFraction * 100,
-                                  freeBytes: diskSpace.freeBytes)
+        return capacityAmountsText(freeBytes: diskSpace.freeBytes, totalBytes: diskSpace.totalBytes)
     }
 
     /// Internal plus one card per mounted drive, each card under the drive's
@@ -1289,11 +1137,10 @@ struct HogHunterPanel: View {
         let columns = Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 3)
         return VStack(alignment: .leading, spacing: 8) {
             LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
-                capacityCard("Internal", value: quickInternalText,
+                capacityCard("Internal", value: internalCapacityText,
                              percent: store.diskSpace.map { $0.usedFraction * 100 })
                 ForEach(pagedMountedDrives) { drive in
-                    capacityCard(drive.name, value: quickDriveText(drive),
-                                 percent: drive.usedPercent)
+                    capacityCard(drive.name, value: capacityAmountsText(drive), percent: drive.usedPercent)
                 }
                 if mountedDrives.rows.isEmpty, !driveReadAttempted || mountedDrives.isRefreshing {
                     capacityCard("External", value: "Reading…", percent: nil)
@@ -1361,25 +1208,30 @@ struct HogHunterPanel: View {
         }
     }
 
-    private func quickDriveText(_ drive: MountedDriveUsage) -> String {
-        HogFormat.capacity(usedPercent: drive.usedPercent,
-                           freeBytes: drive.availableBytes.map { UInt64(max(0, $0)) })
-    }
-
-    private func capacityText(_ drive: MountedDriveUsage) -> String {
-        "\(drive.name) · \(capacityAmountsText(drive))"
-    }
-
     private func capacityAmountsText(_ drive: MountedDriveUsage) -> String {
-        guard let available = drive.availableBytes, let total = drive.totalBytes else { return "Unavailable" }
-        return "\(HogFormat.memory(UInt64(available))) free of \(HogFormat.memory(UInt64(total)))"
+        capacityAmountsText(freeBytes: drive.availableBytes.map { UInt64($0) },
+                            totalBytes: drive.totalBytes.map { UInt64($0) })
+    }
+
+    private func capacityAmountsText(freeBytes: UInt64?, totalBytes: UInt64?) -> String {
+        guard let freeBytes else { return "Unavailable" }
+        let free = "\(HogFormat.memory(freeBytes)) free"
+        guard let totalBytes else { return free }
+        return "\(free) of \(HogFormat.memory(totalBytes))"
     }
 
     private func capacityCard(_ title: String, value: String, percent: Double?) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.system(size: 11, weight: .semibold))
                 .lineLimit(1)
-            Text(value).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(value).lineLimit(2)
+                if let percent {
+                    Text("\(HogFormat.percent(percent / 100)) used")
+                }
+            }
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
             if let percent { ProgressView(value: percent, total: 100) }
         }
         .frame(maxWidth: .infinity, minHeight: 62, alignment: .topLeading)
@@ -1751,31 +1603,9 @@ struct HogHunterPanel: View {
             // Even stretch across the row, then anchor the sort-direction
             // arrow on the far right.
             Spacer(minLength: 0)
-            sortDirectionButton
+            MacSortDirectionButton(ascending: $store.sortAscending)
                 .padding(.bottom, 4)
         }
-    }
-
-    /// Sort-direction toggle, pinned to the right edge of the controls row.
-    /// Lives at the same baseline as the toggle groups so the row reads as
-    /// one tidy band.
-    private var sortDirectionButton: some View {
-        Button {
-            store.sortAscending.toggle()
-        } label: {
-            Image(systemName: store.sortAscending ? "arrow.up" : "arrow.down")
-                .font(.system(size: 10.5, weight: .bold))
-                .foregroundStyle(.primary)
-                .frame(width: 22, height: 21)
-                .background(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(Color(nsColor: .controlBackgroundColor))
-                        .shadow(color: .black.opacity(0.06), radius: 1, y: 0.5)
-                )
-        }
-        .buttonStyle(.plain)
-        .help(store.sortAscending ? "Sort lowest first (ascending)" : "Sort highest first (descending)")
-        .accessibilityLabel(store.sortAscending ? "Sort lowest first" : "Sort highest first")
     }
 
     // MARK: - Rows
@@ -1824,6 +1654,233 @@ struct HogHunterPanel: View {
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+private struct MacSortDirectionButton: View {
+    @Binding var ascending: Bool
+
+    var body: some View {
+        Button {
+            ascending.toggle()
+        } label: {
+            Image(systemName: ascending ? "arrow.up" : "arrow.down")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(.primary)
+                .frame(width: 22, height: 21)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .shadow(color: .black.opacity(0.06), radius: 1, y: 0.5)
+                )
+        }
+        .buttonStyle(.plain)
+        .help(ascending ? "Lowest first.\u{00A0} Click to show highest first." : "Highest first.\u{00A0} Click to show lowest first.")
+        .accessibilityLabel("Change Mac Sort Direction")
+        .accessibilityValue(ascending ? "Lowest First" : "Highest First")
+    }
+}
+
+/// The dashboard previews each list in its page scroll; the menu bar gives
+/// both lists their own scrollable lanes in the remaining panel space.
+private struct CompactActivityLists: View {
+    @EnvironmentObject private var store: HogStore
+    @ObservedObject var vps: VPSStatusStore
+    var isOverview: Bool
+    @AppStorage(ServerProcessRank.preferenceKey) private var serverRank: ServerProcessRank = .cpu
+
+    @State private var processSample: ProcessSampleReport?
+
+    private let previewLimit = 6
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Activity")
+                .font(.system(size: 10.5, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            HStack(alignment: .top, spacing: 6) {
+                macColumn
+                if !vps.configuredHost.isEmpty {
+                    serverColumn
+                }
+            }
+            .frame(maxHeight: isOverview ? nil : .infinity, alignment: .topLeading)
+            .background {
+                GeometryReader { rows in
+                    Color.clear.preference(key: OverviewActivityHeight.self, value: rows.size.height)
+                }
+            }
+            ServerControlOutcomeView(control: store.serverControl)
+        }
+        .sheet(item: $processSample) { ProcessSampleReportView(report: $0) }
+    }
+
+    private var macColumn: some View {
+        activityColumn(
+            title: "Mac", symbol: "laptopcomputer", scope: store.window.rawValue,
+            total: store.rows.count
+        ) {
+            Picker("Sort Mac Activity By", selection: $store.sort) {
+                ForEach(HogSort.allCases) { sort in
+                    Text(sort.rawValue).tag(sort)
+                }
+            }
+            MacSortDirectionButton(ascending: $store.sortAscending)
+        } rows: {
+            if store.rows.isEmpty {
+                emptyMessage(store.hasBaseline ? "Nothing heavy in this reading." : "Measuring…")
+            }
+            ForEach(store.rows.prefix(displayedCount(store.rows.count))) { row in
+                HStack(spacing: 5) {
+                    processName(row.name)
+                    if row.isTamed {
+                        Image(systemName: "speedometer")
+                            .accessibilityLabel("Tamed")
+                            .help("Tamed")
+                    }
+                    Spacer(minLength: 2)
+                    readings(
+                        cpu: HogFormat.cpu(row.cpuPercent, scale: store.cpuScale, coreCount: store.pulse.coreCount),
+                        memory: HogFormat.memory(row.memoryBytes),
+                        memoryFirst: store.sort == .memory,
+                        highCPU: row.cpuPercent.isFinite && row.cpuPercent >= 100
+                    )
+                    MacProcessActions(row: row, store: store, presentation: .quickView,
+                                      showSample: { processSample = $0 }) { EmptyView() }
+                }
+            }
+        }
+    }
+
+    private var serverColumn: some View {
+        let processes = serverRank.sorted(vps.snapshot?.processes ?? [])
+        let readingIsStale = vps.isStale || vps.lastReadError != nil
+            || CompanionServerStatus.readingState(generatedAt: vps.snapshot?.generatedAtDate, now: .now) != .ok
+        return activityColumn(title: "Server", symbol: "server.rack", total: processes.count) {
+            Picker("Sort Server Activity By", selection: $serverRank) {
+                Text("CPU").tag(ServerProcessRank.cpu)
+                Text("Memory").tag(ServerProcessRank.memory)
+            }
+        } rows: {
+            if processes.isEmpty {
+                emptyMessage(vps.snapshot == nil ? "Waiting for a server reading." : "No processes in the server’s latest reading.")
+            }
+            ForEach(processes.prefix(displayedCount(processes.count))) { process in
+                HStack(spacing: 5) {
+                    processName(process.name)
+                    if let container = process.container, !container.isEmpty {
+                        Text(container)
+                            .font(.system(size: 8))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help(container)
+                    }
+                    if let reason = process.protectionReason, !reason.isEmpty {
+                        Image(systemName: "lock")
+                            .accessibilityLabel("Protected: \(reason)")
+                            .help(reason)
+                    } else if process.isTamed {
+                        Image(systemName: "speedometer")
+                            .accessibilityLabel("Tamed")
+                            .help("Tamed")
+                    }
+                    Spacer(minLength: 2)
+                    readings(
+                        cpu: process.cpuPercent.isFinite && process.cpuPercent >= 0
+                            ? String(format: "%.0f%%", process.cpuPercent) : "—",
+                        memory: process.memoryBytes.flatMap { $0 >= 0 ? HogFormat.memory(UInt64($0)) : nil } ?? "—",
+                        memoryFirst: serverRank == .memory,
+                        highCPU: process.cpuPercent.isFinite && process.cpuPercent >= 100
+                    )
+                    ServerProcessActions(process: process, host: vps.configuredHost,
+                                         control: store.serverControl, maintenance: store.serverMaintenance,
+                                         showsStopButton: true, readingIsStale: readingIsStale,
+                                         didAct: { vps.fetch(force: true) },
+                                         showSample: { processSample = $0 })
+                }
+            }
+        }
+    }
+
+    private func activityColumn<SortControl: View, Rows: View>(
+        title: String, symbol: String, scope: String? = nil, total: Int,
+        @ViewBuilder sortControl: () -> SortControl,
+        @ViewBuilder rows: () -> Rows
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 5) {
+                Label(title, systemImage: symbol)
+                    .font(.system(size: 10, weight: .semibold))
+                if let scope {
+                    Text(scope).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 3)
+                if total > 0 {
+                    Text(isOverview && total > previewLimit ? "\(previewLimit) of \(total)" : "\(total)")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("\(displayedCount(total)) of \(total) results")
+                }
+                sortControl()
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(isOverview ? .small : .mini)
+                    .fixedSize()
+            }
+            .font(.system(size: 9))
+            .frame(minHeight: 21)
+            if isOverview {
+                VStack(alignment: .leading, spacing: 3, content: rows)
+            } else {
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 3, content: rows)
+                }
+                .accessibilityLabel("\(title) Activity")
+            }
+        }
+        .padding(5)
+        .frame(maxWidth: .infinity, maxHeight: isOverview ? nil : .infinity, alignment: .topLeading)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func displayedCount(_ total: Int) -> Int {
+        isOverview ? min(previewLimit, total) : total
+    }
+
+    private func processName(_ name: String) -> some View {
+        Text(name)
+            .font(.system(size: 9.5, weight: .medium))
+            .lineLimit(1)
+            .layoutPriority(1)
+            .help(name)
+    }
+
+    private func emptyMessage(_ message: String) -> some View {
+        Text(message)
+            .font(.system(size: 9.5))
+            .foregroundStyle(.secondary)
+    }
+
+    private func readings(cpu: String, memory: String, memoryFirst: Bool, highCPU: Bool) -> some View {
+        HStack(spacing: 4) {
+            if highCPU {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 8))
+                    .foregroundStyle(.yellow)
+                    .help("Using a full CPU core or more")
+                    .accessibilityLabel("High CPU")
+            }
+            Text(cpu)
+                .fontWeight(memoryFirst ? .regular : .semibold)
+                .foregroundStyle(memoryFirst ? .secondary : .primary)
+                .accessibilityLabel(cpu == "—" ? "CPU unavailable" : "\(cpu) CPU")
+            Text(memory)
+                .fontWeight(memoryFirst ? .semibold : .regular)
+                .foregroundStyle(memoryFirst ? .primary : .secondary)
+                .accessibilityLabel(memory == "—" ? "Memory unavailable" : "\(memory) memory")
+        }
+        .font(.system(size: 9).monospacedDigit())
+        .fixedSize()
     }
 }
 

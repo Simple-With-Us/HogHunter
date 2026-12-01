@@ -52,17 +52,20 @@ extension HogRow {
 /// signalled, reniced, or sampled by mistake.  Reveal in Finder and Copy PID
 /// ride along below the five, carried over from the quick panel's first Mac
 /// actions menu (#369) so nothing it offered is lost.
-struct MacProcessActions: View {
+struct MacProcessActions<RowContent: View>: View {
+    enum Presentation {
+        case quickView
+        case activity
+    }
+
     let row: HogRow
     /// Used to run the actions and to report a failed sample; the row does
     /// not observe it, so a store update never redraws the list.
     let store: HogStore
-    var showsStopButton = false
-    var didAct: () -> Void = {}
+    var presentation: Presentation
+    var showSample: ((ProcessSampleReport) -> Void)? = nil
+    @ViewBuilder var rowContent: () -> RowContent
     @State private var pending: PendingAction?
-    @State private var sampleText: String?
-    @State private var sampleFileName: String?
-    @State private var sampledName: String?
     @State private var isSampling = false
 
     private enum Action: String, Identifiable {
@@ -84,49 +87,29 @@ struct MacProcessActions: View {
     }
 
     var body: some View {
-        // Computed once per render and shared by every control below:
-        // `allowedActions` probes the kernel for Sample eligibility (see
-        // `HogRow.canSample`), so each button reading it separately would
-        // re-run those probes on every redraw.
-        let actions = row.allowedActions
-        return HStack(spacing: 3) {
-            if showsStopButton {
-                Button("Stop…") { pending = PendingAction(action: .quit, row: row) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(!actions.contains("quit"))
-                    .help(row.protectionReason ?? "Ask this Mac process to quit after confirmation")
-                    .accessibilityLabel("Stop \(row.name) on Mac")
+        HStack(spacing: 8) {
+            rowContent()
+            HStack(spacing: 3) {
+                if presentation == .quickView {
+                    Button("Stop…") { pending = PendingAction(action: .quit, row: row) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .disabled(!row.canQuit)
+                        .help(row.protectionReason ?? "Ask this Mac process to quit after confirmation")
+                        .accessibilityLabel("Stop \(row.name) on Mac")
+                }
+                actionMenu
+                    .fixedSize()
+                    .disabled(row.keys.isEmpty && presentation == .quickView)
+                    .accessibilityLabel("Actions for \(row.name) on Mac")
+                    .help(row.protectionReason ?? "Actions for \(row.name) on Mac")
             }
-            actionMenu(actions: actions)
         }
-    }
-
-    private func actionMenu(actions: [String]) -> some View {
-        Menu {
-            Button("Quit…") { pending = PendingAction(action: .quit, row: row) }.disabled(!actions.contains("quit"))
-            Button("Force Quit…", role: .destructive) { pending = PendingAction(action: .forceQuit, row: row) }
-                .disabled(!actions.contains("force-quit"))
-            Divider()
-            Button("Tame…") { pending = PendingAction(action: .tame, row: row) }.disabled(!actions.contains("tame"))
-            Button("Restore Priority…") { pending = PendingAction(action: .untame, row: row) }.disabled(!actions.contains("untame"))
-            Button("Sample For 3 Seconds") { sample() }
-                .disabled(!actions.contains("sample") || isSampling)
-            Divider()
-            Button("Reveal in Finder") { reveal() }
-                .disabled((row.path ?? "").isEmpty)
-            Button("Copy PID") { copyPids() }
-        } label: {
-            Label("Process Actions", systemImage: "ellipsis.circle")
-                .labelStyle(.iconOnly)
+        .contextMenu {
+            if presentation == .activity {
+                actionItems(actions: row.allowedActions)
+            }
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        // A live row always opens the menu — Reveal and Copy PID stay
-        // reachable for a fully blocked row, as they were in #369 — while a
-        // history row with no keys and no actions leaves it disabled.
-        .disabled(actions.isEmpty && row.keys.isEmpty)
-        .help(row.protectionReason ?? "Actions for \(row.name) on this Mac")
         .confirmationDialog(
             "\(pending?.action.title ?? "Change") \(pending?.row.name ?? row.name) On Mac?",
             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
@@ -143,7 +126,6 @@ struct MacProcessActions: View {
                     case .tame: store.tame(row)
                     case .untame: store.untame(row)
                     }
-                    didAct()
                 }
             }
             Button("Cancel", role: .cancel) { pending = nil }
@@ -162,17 +144,53 @@ struct MacProcessActions: View {
                 Text("Asks \(pending?.row.name ?? row.name) to quit.\u{00A0} It may show a save prompt or refuse.\u{00A0} \(included)\u{00A0} Unsaved work may be lost.\u{00A0} Hog Hunter rechecks the process identity and its protections before acting.")
             }
         }
-        .sheet(isPresented: Binding(get: { sampleText != nil }, set: { if !$0 { sampleText = nil } })) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Mac Process Sample").font(.headline)
-                Text("A three-second sample of \(sampledName ?? row.name).\u{00A0} The full report is saved in Logs/HogHunter\(sampleFileName.map { " as \($0)" } ?? "").")
-                    .foregroundStyle(.secondary)
-                ScrollView {
-                    Text(sampleText ?? "").font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-                }
-                HStack { Spacer(); Button("Done") { sampleText = nil }.keyboardShortcut(.defaultAction) }
-            }.padding().frame(minWidth: 560, minHeight: 380)
+    }
+
+    @ViewBuilder
+    private var actionMenu: some View {
+        let menu = Menu {
+            actionItems(actions: row.allowedActions)
+        } label: {
+            if presentation == .activity {
+                Text("Actions")
+            } else {
+                Label("Process Actions", systemImage: "ellipsis.circle")
+                    .labelStyle(.iconOnly)
+            }
+        }
+
+        if presentation == .activity {
+            menu.menuStyle(.borderedButton).controlSize(.small)
+        } else {
+            menu.menuStyle(.borderlessButton)
+        }
+    }
+
+    @ViewBuilder
+    private func actionItems(actions: [String]) -> some View {
+        if !row.keys.isEmpty {
+            Button("Quit…") { pending = PendingAction(action: .quit, row: row) }
+                .disabled(!actions.contains("quit"))
+            Button("Force Quit…", role: .destructive) { pending = PendingAction(action: .forceQuit, row: row) }
+                .disabled(!actions.contains("force-quit"))
+            Divider()
+            if row.isTamed {
+                Button("Restore Priority…") { pending = PendingAction(action: .untame, row: row) }
+                    .disabled(!actions.contains("untame"))
+            } else {
+                Button("Tame…") { pending = PendingAction(action: .tame, row: row) }
+                    .disabled(!actions.contains("tame"))
+            }
+            Button("Sample for 3 Seconds") { sample() }
+                .disabled(!actions.contains("sample") || isSampling)
+            Divider()
+            Button("Reveal in Finder") { reveal() }
+                .disabled((row.path ?? "").isEmpty)
+            Button("Copy PID") { copyPids() }
+        }
+        if presentation == .activity {
+            if !row.keys.isEmpty { Divider() }
+            Button("Open Activity Monitor") { HogActions.openActivityMonitor() }
         }
     }
 
@@ -197,18 +215,23 @@ struct MacProcessActions: View {
         store.lastNotice = nil
         switch ProcessControl.sampleChoice(members: row.keys, fallbackName: row.name) {
         case .ready(let key, let name):
-            sampledName = name
-            sampleFileName = nil
             isSampling = true
             SampleReport.run(name: name, pid: key.pid) { outcome in
                 isSampling = false
                 switch outcome {
                 case .written(let url):
-                    sampleFileName = url.lastPathComponent
-                    let tail = SampleReport.tailText(of: url)
-                    sampleText = tail.isEmpty
-                        ? "The report was written but could not be read back.\u{00A0} Open it from Logs/HogHunter."
-                        : tail
+                    if let showSample {
+                        let tail = SampleReport.tailText(of: url)
+                        showSample(ProcessSampleReport(
+                            title: "Mac Process Sample",
+                            detail: "A three-second sample of \(name).\u{00A0} The full report is saved in Logs/HogHunter as \(url.lastPathComponent).",
+                            text: tail.isEmpty
+                                ? "The report was written but could not be read back.\u{00A0} Open it from Logs/HogHunter."
+                                : tail
+                        ))
+                    } else {
+                        NSWorkspace.shared.open(url)
+                    }
                 case .failed(let message):
                     store.lastError = message
                 }
@@ -218,5 +241,38 @@ struct MacProcessActions: View {
         case .changed(let name):
             store.lastError = "Nothing was sampled: \(name) changed since sampling."
         }
+    }
+}
+
+
+/// Stored above the activity list so a refresh cannot dismiss a completed sample.
+struct ProcessSampleReport: Identifiable {
+    let id = UUID()
+    var title: String
+    var detail: String
+    var text: String
+}
+
+struct ProcessSampleReportView: View {
+    var report: ProcessSampleReport
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(report.title).font(.headline)
+            Text(report.detail).foregroundStyle(.secondary)
+            ScrollView {
+                Text(report.text)
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding()
+        .frame(minWidth: 560, minHeight: 380)
     }
 }

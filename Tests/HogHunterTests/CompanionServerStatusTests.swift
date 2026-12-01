@@ -270,6 +270,7 @@ final class CompanionServerStatusBuilderTests: XCTestCase {
         status.cpu = CompanionServerCPU(history: status.cpu?.history)
         XCTAssertNil(status.directories?.first?.changePercent)
         XCTAssertNil(status.processes?.first?.cpuText)
+        XCTAssertNil(status.processes?.first?.cpuPercent)
         var snapshot = CompanionTestSnapshots.plain()
         snapshot.server = status
         XCTAssertNoThrow(try CompanionJSON.encode(snapshot))
@@ -316,6 +317,48 @@ final class CompanionServerStatusBuilderTests: XCTestCase {
         let status = build(reading: VPSStatusSnapshot(generatedAt: iso(Date()), host: "h", devices: [:], processes: many))
         XCTAssertEqual(status.processes?.count, CompanionServerStatusBuilder.processLimit)
         XCTAssertEqual(status.processCount, 50)
+    }
+
+    func testNumericProcessRankingsRoundTripAndKeepMeasuredZero() throws {
+        let processes = [
+            VPSProcess(pid: 1, name: "CPU", startTime: 1, owner: nil, container: nil, cpuPercent: 42.4, memoryBytes: 0),
+            VPSProcess(pid: 2, name: "Memory", startTime: 1, owner: nil, container: nil, cpuPercent: 0, memoryBytes: 4_000),
+            VPSProcess(pid: 3, name: "Invalid", startTime: 1, owner: nil, container: nil, cpuPercent: -1, memoryBytes: -1),
+        ]
+        let reading = VPSStatusSnapshot(generatedAt: iso(Date()), host: "h", devices: [:], processes: processes)
+        var snapshot = CompanionTestSnapshots.plain()
+        snapshot.server = build(reading: reading)
+        let decoded = try CompanionJSON.decode(CompanionJSON.encode(snapshot))
+        let sample = try XCTUnwrap(decoded.server?.processes)
+        XCTAssertEqual(sample.map(\.cpuPercent), [42.4, 0, nil])
+        XCTAssertEqual(sample.map(\.memoryBytes), [0, 4_000, nil])
+        XCTAssertEqual(CompanionServerProcess.Ranking.cpu.ranked(sample)?.map(\.name), ["CPU", "Memory", "Invalid"])
+        XCTAssertEqual(CompanionServerProcess.Ranking.memory.ranked(sample)?.map(\.name), ["Memory", "CPU", "Invalid"])
+    }
+
+    func testProcessRankingUsesExactReadingsAndStableOpaqueIDs() {
+        let sample = [
+            CompanionServerProcess(id: "c", name: "Equal Reading", cpuText: "1%", memoryText: "2 GB", cpuPercent: 1.02, memoryBytes: 2_000_000_001),
+            CompanionServerProcess(id: "b", name: "Higher CPU", cpuText: "1%", memoryText: "2 GB", cpuPercent: 1.03, memoryBytes: 2_000_000_000),
+            CompanionServerProcess(id: "a", name: "Higher Memory", cpuText: "1%", memoryText: "2 GB", cpuPercent: 1.02, memoryBytes: 2_000_000_001),
+        ]
+        let reordered = Array(sample.reversed())
+        XCTAssertEqual(CompanionServerProcess.Ranking.cpu.ranked(reordered)?.map(\.id), ["b", "a", "c"])
+        XCTAssertEqual(CompanionServerProcess.Ranking.cpu.ranked(sample)?.map(\.id), ["b", "a", "c"])
+        XCTAssertEqual(CompanionServerProcess.Ranking.memory.ranked(sample)?.map(\.id), ["a", "c", "b"])
+    }
+
+    func testOlderProcessRowsKeepTheirDisplayValuesWithoutClaimingARank() throws {
+        let json = """
+        [{"id":"b","name":"One","cpuText":"1%","memoryText":"1,5 GB"},
+         {"id":"a","name":"Two","cpuText":"2%","memoryText":"950 MB"}]
+        """
+        let sample = try JSONDecoder().decode([CompanionServerProcess].self, from: Data(json.utf8))
+        XCTAssertEqual(sample.map(\.id), ["b", "a"])
+        XCTAssertEqual(sample.map(\.cpuText), ["1%", "2%"])
+        XCTAssertEqual(sample.map(\.memoryText), ["1,5 GB", "950 MB"])
+        XCTAssertNil(CompanionServerProcess.Ranking.cpu.ranked(sample))
+        XCTAssertNil(CompanionServerProcess.Ranking.memory.ranked(sample))
     }
 
     func testFreshnessMatchesTheMacsRules() {

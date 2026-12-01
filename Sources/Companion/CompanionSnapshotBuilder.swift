@@ -5,6 +5,32 @@ import AppKit
 
 /// Builds the phone snapshot from the rows the Mac panel is already showing.
 enum CompanionSnapshotBuilder {
+    @MainActor
+    static func automaticCleanup(regimen: CleanRegimen, runner: CleanRegimenRunner,
+                                 now: Date) -> CompanionAutomaticCleanupStatus {
+        let interval = regimen.effectiveIntervalHours
+        // The schedule clock can be reset by enabling the regimen.  Use
+        // actual completed records for the end timestamp.
+        let lastCompletedAt = runner.recentRuns.lazy.compactMap(completedCleanupEnd).first
+            ?? runner.persistedRecentRuns().lazy.compactMap(completedCleanupEnd).first
+        let gateRetry = runner.gateRetryDate.map { $0 > now } ?? false
+        let partialRetry = runner.partialRetryDate.map { $0 > now } ?? false
+        return CompanionAutomaticCleanupStatus(
+            observedAt: now,
+            isEnabled: regimen.isEnabled,
+            isRunning: runner.isRunning,
+            isWaiting: regimen.isEnabled && (runner.waitingReason != nil || gateRetry || partialRetry),
+            intervalHours: regimen.isEnabled && interval.isFinite && interval > 0 ? interval : nil,
+            nextCheckAt: regimen.isEnabled ? runner.nextRunDate : nil,
+            lastRunEndedAt: lastCompletedAt
+        )
+    }
+
+    private static func completedCleanupEnd(_ run: RegimenRun) -> Date? {
+        guard !run.cancelled, run.skippedReason == nil else { return nil }
+        return run.finishedAt
+    }
+
     static func make(
         hostName: String,
         sampledAt: Date,

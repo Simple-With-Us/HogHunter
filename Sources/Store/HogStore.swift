@@ -2731,14 +2731,22 @@ final class HogStore: ObservableObject {
     /// lane folders and servers, and the snapshot is readable with the shared
     /// code from anywhere, so the steps travel only when the owner allowed
     /// the phone to run the maintain.
-    func maintainStatusForPhone(detailed: Bool = false) -> CompanionMaintainStatus? {
-        CompanionMaintain.status(
+    func maintainStatusForPhone(detailed: Bool = false, now: Date = Date()) -> CompanionMaintainStatus? {
+        let includeDetails = detailed && allowRemoteMaintain
+        var status = CompanionMaintain.status(
             from: maintain.status,
             history: maintain.history,
             isRunning: maintain.isRunningNow,
-            includeSteps: detailed && allowRemoteMaintain,
-            settings: detailed && allowRemoteMaintain ? maintainSettingsForPhone() : nil
+            includeSteps: includeDetails,
+            now: now,
+            settings: includeDetails ? maintainSettingsForPhone() : nil
         )
+        if includeDetails {
+            status?.automaticCleanup = CompanionSnapshotBuilder.automaticCleanup(
+                regimen: CleanRegimen.load().sanitized(), runner: cleanRegimen, now: now
+            )
+        }
+        return status
     }
 
     /// The steps, thresholds and custom script names the phone may see and
@@ -2887,7 +2895,7 @@ final class HogStore: ObservableObject {
                 launchesAtLogin: launchesAtLogin
             ),
             remoteMaintainAllowed: allowRemoteMaintain,
-            maintain: maintainStatusForPhone()
+            maintain: maintainStatusForPhone(now: now)
         )
         // The issues are worked out once, with the server's in them, and the
         // plain snapshot keeps only the Mac's.  `lastReadError` rather than
@@ -2923,7 +2931,7 @@ final class HogStore: ObservableObject {
         var detailed = plain
         detailed.flaggedIssues = actionIssues.filter { !$0.isServer }
         if allowRemoteMaintain {
-            detailed.maintain = maintainStatusForPhone(detailed: true)
+            detailed.maintain = maintainStatusForPhone(detailed: true, now: now)
         }
         if allowRemoteServerStatus {
             detailed.server = serverStatusForPhone(now: now)
