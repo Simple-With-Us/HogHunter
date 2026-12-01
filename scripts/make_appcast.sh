@@ -59,6 +59,7 @@ feed="$work/appcast.xml"
 items="$(/usr/bin/grep -c '<item>' "$feed" || true)"
 [[ "$items" == "1" ]] || { echo "error: expected one appcast item, found $items" >&2; exit 1; }
 /usr/bin/grep -q 'sparkle:edSignature=' "$feed" || { echo "error: the appcast item carries no EdDSA signature" >&2; exit 1; }
+/usr/bin/grep -Eq '<sparkle:hardwareRequirements>[[:space:]]*arm64[[:space:]]*</sparkle:hardwareRequirements>' "$feed" || { echo "error: arm64-only appcast item must declare its Apple Silicon requirement" >&2; exit 1; }
 /usr/bin/grep -q "url=\"$PREFIX$archive_name\"" "$feed" || { echo "error: the appcast does not point at $PREFIX$archive_name" >&2; exit 1; }
 
 mkdir -p "$OUT_DIR"
