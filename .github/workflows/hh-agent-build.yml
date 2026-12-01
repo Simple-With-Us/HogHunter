@@ -45,7 +45,7 @@ jobs:
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$GITHUB_WORKSPACE/dist/hh-agent" ./cmd/hh-agent
           cd "$GITHUB_WORKSPACE/dist" && sha256sum hh-agent > hh-agent.sha256
       - name: Upload Binary Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: hh-agent-linux-amd64
           path: |
