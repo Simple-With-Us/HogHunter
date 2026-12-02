@@ -107,6 +107,8 @@ final class ICloudDriveCleaner: @unchecked Sendable {
         var bytesFreed: UInt64
         var skipped: Int
         var errors: [String]
+        /// The findings whose download was removed, by id.
+        var removedIds: Set<String> = []
     }
 
     static let installerExtensions: Set<String> = ["dmg", "pkg", "mpkg", "iso", "xip", "msi", "exe"]
@@ -222,8 +224,12 @@ final class ICloudDriveCleaner: @unchecked Sendable {
         // walk takes many minutes (199,426 items in the owner's iCloud
         // Drive, December 2).  It only nominates candidates:  each one's
         // iCloud state is still read from the file itself.  When Spotlight
-        // cannot answer, the bounded walk below runs instead.
-        if let candidates = candidateSearch(found, Self.smallestCandidate) {
+        // cannot answer, the bounded walk below runs instead.  An empty
+        // answer counts as "cannot answer":  indexing that is off, excluded
+        // in Spotlight's privacy list or still building also answers with
+        // nothing, and a report that said "nothing found" then would be
+        // false.  A truly empty iCloud Drive is cheap to walk.
+        if let candidates = candidateSearch(found, Self.smallestCandidate), !candidates.isEmpty {
             var seen = Set<String>()
             var packageCache: [String: Bool] = [:]
             for url in candidates {
@@ -238,7 +244,7 @@ final class ICloudDriveCleaner: @unchecked Sendable {
                 guard !insidePackage(url, roots: found, cache: &packageCache),
                       let fact = facts(url), !fact.isPackage, fact.isRegularFile, fact.isUbiquitous, fact.isUploaded,
                       let finding = classify(url, fact, ageLine: ageLine),
-                      !isExcluded(url.path), !isKept(url) else { continue }
+                      !isExcluded(url.standardizedFileURL.path), !isKept(url) else { continue }
                 findings.append(finding)
             }
             return finish(findings, partial: partial, source: .spotlight)
@@ -266,7 +272,7 @@ final class ICloudDriveCleaner: @unchecked Sendable {
                 // they run on the few candidates, not on every entry; a
                 // marker in any parent folder still protects the file.
                 guard let finding = classify(url, fact, ageLine: ageLine),
-                      !isExcluded(url.path), !isKept(url) else { continue }
+                      !isExcluded(url.standardizedFileURL.path), !isKept(url) else { continue }
                 findings.append(finding)
             }
             if partial { break }
@@ -341,7 +347,7 @@ final class ICloudDriveCleaner: @unchecked Sendable {
         let canRemove = fact.isDownloaded && fact.isUploaded && fact.isRegularFile && fact.allocatedBytes > 0
         func finding(_ kind: Kind) -> Finding {
             Finding(kind: kind, url: url, title: url.lastPathComponent,
-                    subtitle: url.path.replacingOccurrences(of: home.path, with: "~"),
+                    subtitle: url.standardizedFileURL.path.replacingOccurrences(of: home.path, with: "~"),
                     bytesOnMac: fact.isDownloaded ? fact.allocatedBytes : 0,
                     bytesInICloud: fact.logicalBytes, modified: fact.modified, canRemoveDownload: canRemove)
         }
@@ -387,7 +393,7 @@ final class ICloudDriveCleaner: @unchecked Sendable {
         var result = RemoveResult(removed: 0, bytesFreed: 0, skipped: 0, errors: [])
         for finding in findings {
             if isCancelled() { result.errors.append("Stopped before every download was removed."); break }
-            guard isInScope(finding.url), !isKept(finding.url), !isExcluded(finding.url.path) else {
+            guard isInScope(finding.url), !isKept(finding.url), !isExcluded(finding.url.standardizedFileURL.path) else {
                 result.skipped += 1
                 continue
             }
@@ -399,6 +405,7 @@ final class ICloudDriveCleaner: @unchecked Sendable {
             do {
                 try evict(finding.url)
                 result.removed += 1
+                result.removedIds.insert(finding.id)
                 result.bytesFreed &+= fact.allocatedBytes
             } catch {
                 result.errors.append("Could not remove the download of \(finding.title).")

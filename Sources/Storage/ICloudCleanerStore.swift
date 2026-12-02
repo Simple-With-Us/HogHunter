@@ -124,10 +124,37 @@ final class ICloudCleanerStore: ObservableObject {
             guard let self, self.isCurrent(operation) else { return }
             self.selectedIds.subtract(chosen.map(\.id))
             self.lastSummary = Self.summary(result)
+            // The removed files are cloud-only now.  Update the report in
+            // place rather than rescanning, which also works when the view
+            // has gone away while the removal ran.
+            if var report = self.report {
+                report.findings = Self.afterRemoval(report.findings, removed: result.removedIds)
+                self.report = report
+            }
             self.state = .idle
-            // The removed files are cloud-only now; a fresh scan shows that.
-            self.scan()
         }
+    }
+
+    /// Findings after their downloads were removed:  a downloaded copy has
+    /// nothing left to offer and leaves the list; any other finding stays,
+    /// cloud-only now.
+    static func afterRemoval(_ findings: [ICloudDriveCleaner.Finding],
+                             removed: Set<String>) -> [ICloudDriveCleaner.Finding] {
+        findings.compactMap { finding in
+            guard removed.contains(finding.id) else { return finding }
+            if finding.kind == .downloadedCopy { return nil }
+            var cloudOnly = finding
+            cloudOnly.bytesOnMac = 0
+            cloudOnly.canRemoveDownload = false
+            return cloudOnly
+        }
+    }
+
+    /// Stops a running scan and nothing else.  A confirmed removal keeps
+    /// going when the view goes away, so its result is never silently lost
+    /// (HH-251 review).
+    func cancelScan() {
+        if state == .scanning { cancel() }
     }
 
     static func summary(_ result: ICloudDriveCleaner.RemoveResult) -> String {

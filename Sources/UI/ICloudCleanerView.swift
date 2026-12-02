@@ -33,7 +33,9 @@ struct ICloudCleanerView: View {
             bottomBar
         }
         .onAppear { if autoScanOnAppear { store.scanIfIdle() } }
-        .onDisappear { store.cancel() }
+        // Leaving stops a scan; a confirmed removal finishes and its result
+        // waits here for the next visit.
+        .onDisappear { store.cancelScan() }
         .confirmationDialog("Remove Downloads?", isPresented: $store.showConfirmation, titleVisibility: .visible) {
             Button("Remove \(store.selectedFindings.count) Download\(store.selectedFindings.count == 1 ? "" : "s")") {
                 store.removeSelectedDownloads()
@@ -126,6 +128,7 @@ struct ICloudCleanerView: View {
                     .toggleStyle(.checkbox)
                     .labelsHidden()
                     .disabled(store.isBusy)
+                    .accessibilityLabel(store.isSelected(finding) ? "Deselect \(finding.title)" : "Select \(finding.title)")
             } else {
                 Image(systemName: "icloud")
                     .font(.system(size: 11))
@@ -151,6 +154,7 @@ struct ICloudCleanerView: View {
             }
             .buttonStyle(.borderless)
             .help("Show in Finder")
+            .accessibilityLabel("Reveal \(finding.title) in Finder")
         }
     }
 

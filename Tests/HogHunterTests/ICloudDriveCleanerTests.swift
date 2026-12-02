@@ -203,6 +203,19 @@ final class ICloudDriveCleanerTests: XCTestCase {
         XCTAssertEqual(cleaner(spotlight: [inner]).scan().findings, [])
     }
 
+    func testAnEmptySpotlightAnswerFallsBackToTheWalk() throws {
+        try file("Setup.dmg", downloaded: false, size: 600 * mb)
+        let report = cleaner(spotlight: []).scan()
+        XCTAssertEqual(report.source, .walk, "indexing off or excluded also answers with nothing")
+        XCTAssertEqual(kinds(report), ["Setup.dmg": .installer])
+    }
+
+    func testSubtitlesUseTheHomeShorthandWhateverPathFormTheWalkReturns() throws {
+        try file("Setup.dmg", downloaded: false, size: 600 * mb)
+        let finding = try XCTUnwrap(cleaner().scan().findings.first)
+        XCTAssertTrue(finding.subtitle.hasPrefix("~/Library/Mobile Documents/"), finding.subtitle)
+    }
+
     func testWhenSpotlightCannotAnswerTheFoldersAreWalked() throws {
         try file("Setup.dmg", downloaded: false, size: 600 * mb)
         let report = cleaner(spotlight: nil).scan()
@@ -368,6 +381,41 @@ final class ICloudDriveCleanerTests: XCTestCase {
         XCTAssertEqual(store.state, .idle)
         XCTAssertEqual(searches, searchesBefore, "no scan was started after the cancelled removal")
         XCTAssertNil(store.lastSummary, "a cancelled removal's result is not shown")
+    }
+
+    /// Leaving the view stops a scan, never a confirmed removal:  the removal
+    /// finishes, its summary is kept and the report shows the files as
+    /// cloud-only, without a rescan.
+    @MainActor
+    func testLeavingTheViewLetsAConfirmedRemovalFinish() async throws {
+        let gate = Gate()
+        var searches = 0
+        try file("Big.mov", size: 80 * mb)
+        try file("Setup.dmg", size: 600 * mb)
+        let blocking = ICloudDriveCleaner(
+            home: home,
+            facts: { [unowned self] url in self.facts[url.standardizedFileURL.path] ?? Facts(
+                isRegularFile: false, isPackage: false, isUbiquitous: false, isDownloaded: false,
+                isUploaded: false, allocatedBytes: 0, logicalBytes: 0, modified: nil) },
+            evict: { _ in gate.pass() },
+            isKept: { _ in false }, isExcluded: { _ in false }, now: { [unowned self] in self.now },
+            candidateSearch: { _, _ in searches += 1; return nil })
+        let store = ICloudCleanerStore(cleaner: blocking)
+        store.setReportForTest(blocking.scan())
+        let searchesBefore = searches
+        for finding in store.report?.findings ?? [] { store.toggle(finding) }
+        store.removeSelectedDownloads()
+        await waitUntil { gate.entries == 1 }
+        store.cancelScan()                       // what leaving the view does
+        XCTAssertEqual(store.state, .removing)
+        gate.open(2)
+        await waitUntil { store.state == .idle }
+        XCTAssertEqual(store.lastSummary?.hasPrefix("Removed 2 downloads"), true, store.lastSummary ?? "nil")
+        XCTAssertEqual(searches, searchesBefore, "the report is updated in place, not by a rescan")
+        let findings = try XCTUnwrap(store.report?.findings)
+        XCTAssertEqual(findings.map(\.title), ["Setup.dmg"], "the removed downloaded copy leaves the list")
+        XCTAssertEqual(findings.first?.canRemoveDownload, false)
+        XCTAssertEqual(findings.first?.bytesOnMac, 0)
     }
 
     func testTheBadgeNamesTheICloudChoice() {
