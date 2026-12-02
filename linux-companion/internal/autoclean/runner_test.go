@@ -616,6 +616,99 @@ func TestRunnerVolumeWatchAlertsAndDeletesNothing(t *testing.T) {
 	}
 }
 
+// writeSQLiteFile writes a file whose first bytes are the SQLite
+// magic, padded with zeros to size, with the given mtime.
+func writeSQLiteFile(t *testing.T, path string, size int, mtime time.Time) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	data := make([]byte, size)
+	copy(data, sqliteMagic)
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunnerVolumeWatchExcludesLiveDatabases(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	w := &fakeWorld{
+		usage: DiskUsage{TotalBytes: 300 << 30, UsedBytes: 276 << 30, FreeBytes: 24 << 30, UsedPercent: 92},
+		now:   now,
+	}
+	cfg := testConfig(t, w)
+	cfg.DockerVolumesDir = filepath.Join(t.TempDir(), "volumes")
+	cfg.VolumeWatchThresholdBytes = 100
+	fresh := now.Add(-time.Hour)
+	// A live database: SQLite header with fresh WAL sidecars.  The
+	// sidecars stay under the watch threshold themselves, so they
+	// are probe evidence, never candidates.
+	live := filepath.Join(cfg.DockerVolumesDir, "um-usage-data", "_data", "prod.db")
+	writeSQLiteFile(t, live, 500, fresh)
+	writeFile(t, live+"-wal", 50, fresh)
+	writeFile(t, live+"-shm", 32, fresh)
+	// A stray repair snapshot: a SQLite file, but no live sidecars
+	// and nothing holding it open — it must still alert.
+	snap := filepath.Join(cfg.DockerVolumesDir, "st-prod-app-data", "_data", ".backup-repair-20261202", "snapshot.db")
+	writeSQLiteFile(t, snap, 600, fresh)
+	// A database known only by its open handle: no sidecars, but
+	// this test process holds it open through the run.
+	held := filepath.Join(cfg.DockerVolumesDir, "st-prod-app-data", "_data", "held.db")
+	writeSQLiteFile(t, held, 400, fresh)
+	hf, err := os.Open(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hf.Close()
+	d := w.deps()
+	d.OpenFiles = openFiles // the real /proc scan: the held file is ours
+	d.HistoryPath = filepath.Join(t.TempDir(), "cleanup-history.jsonl")
+	r := NewRunner(cfg, d)
+	sum, err := r.RunOnce(false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sum.Alerts) != 1 || sum.Alerts[0].Path != snap {
+		t.Fatalf("alerts=%v, want exactly the repair snapshot", sum.Alerts)
+	}
+	if len(sum.LiveDatabases) != 2 {
+		t.Fatalf("live databases=%v, want prod.db and held.db", sum.LiveDatabases)
+	}
+	seen := map[string]bool{}
+	for _, f := range sum.LiveDatabases {
+		seen[f.Path] = true
+	}
+	if !seen[live] || !seen[held] {
+		t.Errorf("live databases=%v, want %s and %s", sum.LiveDatabases, live, held)
+	}
+	for _, p := range []string{live, snap, held} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("the watch must never delete: %s must survive the run", p)
+		}
+	}
+	// The exclusion is audit-logged, and the history row (forced by
+	// the alert) carries the exclusions.
+	foundExcluded := false
+	for _, a := range w.audits {
+		if strings.HasPrefix(a, "autoclean-watch:") && strings.HasSuffix(a, ":live-database") {
+			foundExcluded = true
+		}
+	}
+	if !foundExcluded {
+		t.Error("a live-database exclusion must be audit-logged")
+	}
+	recs, err := ReadHistory(d.HistoryPath)
+	if err != nil || len(recs) == 0 {
+		t.Fatalf("history=%v err=%v", recs, err)
+	}
+	if len(recs[0].LiveDatabases) != 2 {
+		t.Errorf("the history record must carry the exclusions: %+v", recs[0])
+	}
+}
+
 func TestRunnerBackupsRetentionLine(t *testing.T) {
 	now := time.Date(2026, 11, 21, 12, 0, 0, 0, time.UTC)
 	w := &fakeWorld{

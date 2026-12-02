@@ -444,6 +444,86 @@ func TestFindLargeNewFiles(t *testing.T) {
 	}
 }
 
+func TestIsLiveDatabase(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	window := 24 * time.Hour
+	fresh := now.Add(-time.Hour)
+	stale := now.Add(-72 * time.Hour)
+	base := VolumeFileEntry{Volume: "v", Path: "/v/_data/app.db", Size: 23 << 30, ModTime: fresh, Regular: true, SQLiteHeader: true}
+	cases := []struct {
+		name string
+		mut  func(e *VolumeFileEntry)
+		want bool
+	}{
+		{"fresh shm sidecar", func(e *VolumeFileEntry) { e.ShmPresent = true; e.ShmModTime = fresh }, true},
+		{"fresh non-empty wal", func(e *VolumeFileEntry) { e.WalPresent = true; e.WalSize = 4096; e.WalModTime = fresh }, true},
+		{"zero-length wal only", func(e *VolumeFileEntry) { e.WalPresent = true; e.WalSize = 0; e.WalModTime = fresh }, false},
+		{"stale sidecars, closed", func(e *VolumeFileEntry) {
+			e.ShmPresent = true
+			e.ShmModTime = stale
+			e.WalPresent = true
+			e.WalSize = 4096
+			e.WalModTime = stale
+		}, false},
+		{"stale sidecars but held open", func(e *VolumeFileEntry) {
+			e.ShmPresent = true
+			e.ShmModTime = stale
+			e.OpenByProcess = true
+		}, true},
+		{"header only — the repair-snapshot shape", func(e *VolumeFileEntry) {}, false},
+		{"no header, live-looking sidecars", func(e *VolumeFileEntry) {
+			e.SQLiteHeader = false
+			e.ShmPresent = true
+			e.ShmModTime = fresh
+			e.OpenByProcess = true
+		}, false},
+		{"symlink never", func(e *VolumeFileEntry) {
+			e.Symlink = true
+			e.ShmPresent = true
+			e.ShmModTime = fresh
+		}, false},
+		{"future sidecar mtime counts as fresh", func(e *VolumeFileEntry) {
+			e.ShmPresent = true
+			e.ShmModTime = now.Add(time.Hour)
+		}, true},
+	}
+	for _, c := range cases {
+		e := base
+		c.mut(&e)
+		if got := IsLiveDatabase(e, window, now); got != c.want {
+			t.Errorf("%s: IsLiveDatabase=%v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+func TestClassifyLargeNewFilesPartitionsLiveDatabases(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	fresh := now.Add(-time.Hour)
+	entries := []VolumeFileEntry{
+		// The live UM database: SQLite header plus fresh sidecars.
+		{Volume: "um-data", Path: "/v/um-data/_data/prod.db", Size: 9 << 30, ModTime: fresh, Regular: true, SQLiteHeader: true, ShmPresent: true, ShmModTime: fresh, WalPresent: true, WalSize: 8 << 20, WalModTime: fresh},
+		// The stray repair snapshot: a SQLite file with no live
+		// sidecars and no open handle — it must keep alerting.
+		{Volume: "st-data", Path: "/v/st-data/_data/.backup-repair-20261202/snapshot.db", Size: 21 << 30, ModTime: fresh, Regular: true, SQLiteHeader: true},
+		// A plain large new file.
+		{Volume: "st-data", Path: "/v/st-data/_data/dump.bin", Size: 6 << 30, ModTime: fresh, Regular: true},
+		// A live database known only by its open handle (its
+		// sidecars are stale).
+		{Volume: "ct-data", Path: "/v/ct-data/_data/main.db", Size: 7 << 30, ModTime: fresh, Regular: true, SQLiteHeader: true, OpenByProcess: true},
+	}
+	alerts, live := ClassifyLargeNewFiles(entries, 5<<30, 24*time.Hour, now, 20)
+	if len(alerts) != 2 || len(live) != 2 {
+		t.Fatalf("alerts=%v live=%v, want 2 and 2", alerts, live)
+	}
+	if alerts[0].Path != "/v/st-data/_data/.backup-repair-20261202/snapshot.db" {
+		t.Errorf("the repair snapshot must be the top alert: %v", alerts)
+	}
+	// FindLargeNewFiles still returns alerts only.
+	if got := FindLargeNewFiles(entries, 5<<30, 24*time.Hour, now, 20); len(got) != 2 {
+		t.Errorf("FindLargeNewFiles=%v, want the 2 alerts", got)
+	}
+}
+
 func TestDumpNameClassification(t *testing.T) {
 	if !isDumpName("app-2026-11-07.db") || !isDumpName("dump.sql.gz") || !isDumpName("x.tar.zst") {
 		t.Error("dump names must classify as dumps")
