@@ -732,13 +732,12 @@ struct HogHunterPanel: View {
             }
             .fixedSize(horizontal: false, vertical: true)
 
-            if let topHog = store.rows.first {
+            if let topHog = store.currentTopHog {
                 HStack(spacing: 4) {
                     Image(systemName: "bolt.fill")
                         .font(.system(size: 8))
                         .foregroundStyle(.secondary)
                     Text("Top: \(topHog.name) (\(HogFormat.cpu(topHog.cpuPercent, scale: store.cpuScale, coreCount: store.pulse.coreCount)))")
-
                         .font(.system(size: 8.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

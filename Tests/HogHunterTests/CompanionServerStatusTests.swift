@@ -208,7 +208,34 @@ final class CompanionServerStatusBuilderTests: XCTestCase {
         XCTAssertEqual(reading.maintenance?.thresholds?.usedPercentAtOrAbove, 80)
         XCTAssertNil(reading.maintenance?.history)
         let status = build(reading: reading)
-        XCTAssertEqual(status.maintenance?.history?.count, 0, "an absent history becomes empty, not a lost reading")
+        XCTAssertNotNil(status.maintenance)
+        XCTAssertNil(status.maintenance?.history, "a readable schedule does not imply the history was published")
+    }
+
+    func testAnExplicitlyEmptyMaintenanceHistoryStaysEmpty() {
+        let record = VPSMaintenance(thresholds: nil, history: [])
+        let status = build(reading: fullReading(maintenance: record))
+        XCTAssertEqual(status.maintenance?.history, [])
+    }
+
+    func testMaintenanceSummaryDistinguishesReadOnlyModesAndMeasuredSpace() {
+        let scan = CompanionServerMaintenanceRun(mode: "scan", status: "planned",
+            observedFreeDeltaBytes: 4096, removedCount: 0, candidateCount: 2)
+        XCTAssertTrue(scan.historySummary.hasPrefix("Scan · Planned · Available Space +"))
+        XCTAssertTrue(scan.historySummary.hasSuffix("· 2 Eligible"))
+
+        let plan = CompanionServerMaintenanceRun(mode: "plan", status: "skipped")
+        XCTAssertEqual(plan.historySummary, "Plan · Skipped")
+
+        let manual = CompanionServerMaintenanceRun(mode: "run", status: "ran",
+            observedFreeDeltaBytes: .min, removedCount: 1)
+        XCTAssertTrue(manual.historySummary.hasPrefix("Manual Run · Completed · Available Space −"))
+        XCTAssertTrue(manual.historySummary.hasSuffix("· 1 Removed"))
+
+        let scheduled = CompanionServerMaintenanceRun(mode: "scheduled", status: "ran",
+            observedFreeDeltaBytes: 0, removedCount: 0)
+        XCTAssertEqual(scheduled.historySummary, "Scheduled Run · Completed · Available Space Unchanged · 0 Removed")
+        XCTAssertEqual(CompanionServerMaintenanceRun().historySummary, "Mode Unknown · Status Unknown")
     }
 
     func testAnUnreadableTimeOrAClockFarAheadIsNotCurrent() {

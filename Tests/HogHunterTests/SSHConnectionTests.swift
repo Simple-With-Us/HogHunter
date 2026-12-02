@@ -176,7 +176,7 @@ final class SSHConnectionTests: XCTestCase {
     @MainActor
     func testStoreMarksTheRetainedSnapshotStaleWhenRefreshFails() async throws {
         let snapshot = VPSStatusSnapshot(
-            generatedAt: "2026-11-04T15:00:00Z",
+            generatedAt: Date().ISO8601Format(),
             host: "fleet-hetzner-nbg1",
             devices: ["root": VPSDevice(mount: "/", freeBytes: 150 * 1024 * 1024 * 1024, note: "root")]
         )

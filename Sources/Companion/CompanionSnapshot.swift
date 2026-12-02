@@ -1370,6 +1370,34 @@ struct CompanionServerMaintenanceRun: Codable, Equatable, Sendable {
     var removedCount: Int? = nil
     var candidateCount: Int? = nil
 
+    var historySummary: String {
+        let modeTitle: String = switch mode {
+        case "scan": "Scan"
+        case "plan": "Plan"
+        case "run": "Manual Run"
+        case "scheduled": "Scheduled Run"
+        default: "Mode Unknown"
+        }
+        let statusTitle = status == "ran" ? "Completed" : status?.capitalized ?? "Status Unknown"
+        var parts = [modeTitle, statusTitle]
+        if let delta = observedFreeDeltaBytes {
+            if delta == 0 {
+                parts.append("Available Space Unchanged")
+            } else {
+                let amount = ByteCountFormatter.string(fromByteCount: Int64(clamping: delta.magnitude), countStyle: .file)
+                parts.append("Available Space \(delta < 0 ? "−" : "+")\(amount)")
+            }
+        }
+        if let removedCount, removedCount > 0 {
+            parts.append("\(removedCount) Removed")
+        } else if let candidateCount, candidateCount >= 0 {
+            parts.append("\(candidateCount) Eligible")
+        } else if removedCount == 0 {
+            parts.append("0 Removed")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     enum CodingKeys: String, CodingKey {
         case finishedAt
         case mode

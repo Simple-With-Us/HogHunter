@@ -429,13 +429,59 @@ final class CompanionServerHardeningTests: XCTestCase {
         XCTAssertTrue(CompanionPeer.isTrustedEndpoint(tailscaleOn443))
     }
 
-    func testSplitHostAndPortKeepsBareIPv6Whole() {
-        XCTAssertTrue(CompanionPeer.splitHostAndPort("fd7a:115c:a1e0::1") == ("fd7a:115c:a1e0::1", nil))
-        XCTAssertTrue(CompanionPeer.splitHostAndPort("[fd7a:115c:a1e0::1]:24240") == ("fd7a:115c:a1e0::1", 24240))
-        XCTAssertTrue(CompanionPeer.splitHostAndPort("[fd7a:115c:a1e0::1]") == ("fd7a:115c:a1e0::1", nil))
-        XCTAssertTrue(CompanionPeer.splitHostAndPort("my-mac.tailnet.ts.net:443") == ("my-mac.tailnet.ts.net", 443))
-        XCTAssertTrue(CompanionPeer.splitHostAndPort("100.101.102.103:24240") == ("100.101.102.103", 24240))
-        XCTAssertTrue(CompanionPeer.splitHostAndPort("my-mac.local") == ("my-mac.local", nil))
-        XCTAssertTrue(CompanionPeer.splitHostAndPort("my-mac.local:abc") == ("my-mac.local:abc", nil))
+    func testManualAddressKeepsBareIPv6WholeAndAcceptsPortBoundaries() throws {
+        let cases: [(address: String, field: String, host: String, port: UInt16)] = [
+            ("fd7a:115c:a1e0::1", "", "fd7a:115c:a1e0::1", 24240),
+            ("[fd7a:115c:a1e0::1]", "", "fd7a:115c:a1e0::1", 24240),
+            ("[fd7a:115c:a1e0::1]:65535", "24240", "fd7a:115c:a1e0::1", 65535),
+            ("my-mac.tailnet.ts.net:443", "24240", "my-mac.tailnet.ts.net", 443),
+            ("100.101.102.103:24240", "", "100.101.102.103", 24240),
+            ("my-mac.local", " 1 ", "my-mac.local", 1),
+            ("my-mac.local", "65535", "my-mac.local", 65535)
+        ]
+        for input in cases {
+            let address = try CompanionPeer.parseManualAddress(input.address, port: input.field, useTLS: false, defaultPort: 24240)
+            XCTAssertEqual(address.host, input.host, input.address)
+            XCTAssertEqual(address.port.rawValue, input.port, input.address)
+        }
+    }
+
+    func testManualAddressRejectsInvalidPortsInEitherField() {
+        for port in ["0", "-1", "65536", "99999999999999999999999999", "abc", "+443", "44 3", "443.0"] {
+            assertManualAddressRejectsPort("my-mac.local", field: port)
+            assertManualAddressRejectsPort("my-mac.local:\(port)", field: "24240")
+            assertManualAddressRejectsPort("[fd7a:115c:a1e0::1]:\(port)", field: "24240")
+        }
+        assertManualAddressRejectsPort("my-mac.local:", field: "24240")
+        assertManualAddressRejectsPort("[fd7a:115c:a1e0::1]:", field: "24240")
+        assertManualAddressRejectsPort("my-mac.local:443", field: "abc")
+    }
+
+    func testManualAddressKeepsExistingTLSAndDefaultPortRules() throws {
+        let https = try CompanionPeer.parseManualAddress(" HTTPS://mac.example/path ", port: "", useTLS: false, defaultPort: 24240)
+        XCTAssertEqual(https.host, "mac.example")
+        XCTAssertEqual(https.port.rawValue, 443)
+        XCTAssertEqual(https.useTLS, true)
+
+        let toggled = try CompanionPeer.parseManualAddress("mac.example", port: "", useTLS: true, defaultPort: 24240)
+        XCTAssertEqual(toggled.port.rawValue, 443)
+        XCTAssertEqual(toggled.useTLS, true)
+
+        let http = try CompanionPeer.parseManualAddress("http://mac.example", port: "", useTLS: true, defaultPort: 24240)
+        XCTAssertEqual(http.port.rawValue, 24240)
+        XCTAssertEqual(http.useTLS, false)
+
+        let tlsOnCustomPort = try CompanionPeer.parseManualAddress("https://mac.example:8443", port: "", useTLS: false, defaultPort: 24240)
+        XCTAssertEqual(tlsOnCustomPort.port.rawValue, 8443)
+        XCTAssertEqual(tlsOnCustomPort.useTLS, true)
+
+        let httpsByPort = try CompanionPeer.parseManualAddress("mac.example", port: "443", useTLS: false, defaultPort: 24240)
+        XCTAssertEqual(httpsByPort.useTLS, true)
+    }
+
+    private func assertManualAddressRejectsPort(_ address: String, field: String, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try CompanionPeer.parseManualAddress(address, port: field, useTLS: false, defaultPort: 24240), file: file, line: line) { error in
+            XCTAssertEqual(error as? CompanionPeer.ManualAddressError, .invalidPort, file: file, line: line)
+        }
     }
 }
