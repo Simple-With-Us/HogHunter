@@ -227,7 +227,10 @@ struct HogHunterPanel: View {
                 storageSubTab = .clean
                 selectedTab = .storage
             case .drives:
-                storageSubTab = .drives
+                // Leaving the cleaner sub-tab mid-clean would destroy its
+                // store and cancel the clean (see the Storage picker), so a
+                // running clean keeps its sub-tab and only the page changes.
+                if store.activeCleanProgress?.isCleaning != true { storageSubTab = .drives }
                 selectedTab = .storage
             }
         }
@@ -444,7 +447,7 @@ struct HogHunterPanel: View {
             .accessibilityLabel("\(scope.title) Activity")
             Button("Storage") {
                 hostScope = scope
-                if scope == .mac { storageSubTab = .drives }
+                if scope == .mac, store.activeCleanProgress?.isCleaning != true { storageSubTab = .drives }
                 selectedTab = .storage
             }
             .accessibilityLabel("\(scope.title) Storage")

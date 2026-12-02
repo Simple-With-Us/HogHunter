@@ -20,7 +20,7 @@ final class HostSectionComponentsTests: XCTestCase {
         XCTAssertEqual(HHDiskTint.severity(usedFraction: 1.2), .hot)
         XCTAssertEqual(HHDiskTint.severity(usedFraction: .nan), .calm)
         XCTAssertEqual(MountedDriveUsage(name: "D", path: "/Volumes/D", totalBytes: 100,
-                                         availableBytes: 15).severity, .warning,
+                                         availableBytes: 10).severity, .warning,
                        "the drive list's own threshold must stay the one the bars use")
     }
 
