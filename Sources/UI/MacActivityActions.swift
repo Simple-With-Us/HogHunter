@@ -91,18 +91,23 @@ struct MacProcessActions<RowContent: View>: View {
             rowContent()
             HStack(spacing: 3) {
                 if presentation == .quickView {
-                    Button("Stop…") { pending = PendingAction(action: .quit, row: row) }
+                    Button("Quit…") { pending = PendingAction(action: .quit, row: row) }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                         .disabled(!row.canQuit)
                         .help(row.protectionReason ?? "Ask this Mac process to quit after confirmation")
-                        .accessibilityLabel("Stop \(row.name) on Mac")
+                        .accessibilityLabel("Quit \(row.name) on Mac")
                 }
-                actionMenu
-                    .fixedSize()
-                    .disabled(row.keys.isEmpty && presentation == .quickView)
-                    .accessibilityLabel("Actions for \(row.name) on Mac")
-                    .help(row.protectionReason ?? "Actions for \(row.name) on Mac")
+                // A protected row keeps its menu: Sample, Reveal in Finder
+                // and Copy PID still work there, so protection is a note and
+                // never disables the menu.  Only a quick-view history row,
+                // which has nothing to offer, is disabled.
+                RowActionMenu(accessibilityLabel: "Actions for \(row.name) on Mac",
+                              unavailableReason: menuUnavailableReason,
+                              note: row.protectionReason.map { "Quit is unavailable: \($0)." },
+                              size: presentation == .quickView ? .compact : .regular) {
+                    actionItems(actions: row.allowedActions)
+                }
             }
         }
         .contextMenu {
@@ -146,24 +151,10 @@ struct MacProcessActions<RowContent: View>: View {
         }
     }
 
-    @ViewBuilder
-    private var actionMenu: some View {
-        let menu = Menu {
-            actionItems(actions: row.allowedActions)
-        } label: {
-            if presentation == .activity {
-                Text("Actions")
-            } else {
-                Label("Process Actions", systemImage: "ellipsis.circle")
-                    .labelStyle(.iconOnly)
-            }
-        }
-
-        if presentation == .activity {
-            menu.menuStyle(.borderedButton).controlSize(.small)
-        } else {
-            menu.menuStyle(.borderlessButton)
-        }
+    /// A history row in the quick view has no live process and no Open
+    /// Activity Monitor item, so its menu would be empty.
+    private var menuUnavailableReason: String? {
+        row.keys.isEmpty && presentation == .quickView ? "This row has no live process." : nil
     }
 
     @ViewBuilder

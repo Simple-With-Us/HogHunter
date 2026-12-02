@@ -2,13 +2,16 @@ import AppKit
 import SwiftUI
 
 /// One activity row with CPU, memory and the controls available to that process.
+///
+/// The row ends in the shared circled-ellipsis menu, as the server's rows
+/// do: Quit… lives in that menu, with its confirmation, rather than in a
+/// separate button, and protection shows as a lock beside the name.
 struct HogRowView: View {
     let row: HogRow
     let scale: CpuScale
     let coreCount: Int
     let store: HogStore
     var sort: HogSort = .cpu
-    let onQuit: () -> Void
     /// History rows describe a key that may be long gone, so they offer none
     /// of the actions that need a live pid.
     private var isLive: Bool { !row.keys.isEmpty }
@@ -29,7 +32,6 @@ struct HogRowView: View {
             summary
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(accessibilityLabel)
-            trailingControl
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
@@ -54,6 +56,13 @@ struct HogRowView: View {
                             .foregroundStyle(.indigo)
                             .help("Keeping the Mac awake")
                             .accessibilityLabel("Keeping the Mac awake")
+                    }
+                    if isLive, let reason = row.quitBlockReason {
+                        // The server row's lock, so protection reads the same on both hosts.
+                        Label("Protected", systemImage: "lock")
+                            .font(.system(size: 10.5))
+                            .fixedSize()
+                            .help("Quit is unavailable: \(reason).")
                     }
                     if row.isTamed {
                         ContrastChip(text: "Tamed", tone: .notice)
@@ -98,24 +107,6 @@ struct HogRowView: View {
                 .frame(width: 22, height: 22)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-        }
-    }
-
-    @ViewBuilder
-    private var trailingControl: some View {
-        if row.canQuit {
-            Button("Quit", action: onQuit)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Quit This Process")
-                .accessibilityLabel("Quit \(row.name) on Mac")
-        } else if isLive, let reason = row.quitBlockReason {
-            Image(systemName: "lock")
-                .font(.system(size: 9))
-                .foregroundStyle(.tertiary)
-                .frame(width: 16)
-                .help("Quit is unavailable: \(reason).")
-                .accessibilityLabel("Quit is unavailable: \(reason)")
         }
     }
 }

@@ -1626,9 +1626,7 @@ struct HogHunterPanel: View {
                         coreCount: store.pulse.coreCount,
                         store: store,
                         sort: store.sort
-                    ) {
-                        pendingQuit = row
-                    }
+                    )
                 }
             }
         }
@@ -1795,6 +1793,7 @@ private struct CompactActivityLists: View {
                     ServerProcessActions(process: process, host: vps.configuredHost,
                                          control: store.serverControl, maintenance: store.serverMaintenance,
                                          showsStopButton: true, readingIsStale: readingIsStale,
+                                         menuSize: .compact,
                                          didAct: { vps.fetch(force: true) },
                                          showSample: { processSample = $0 })
                 }

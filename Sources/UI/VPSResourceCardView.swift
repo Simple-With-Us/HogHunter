@@ -667,7 +667,7 @@ struct VPSResourceCardView: View {
             }
             ServerProcessActions(process: process, host: store.configuredHost, control: control,
                                  maintenance: maintenance, readingIsStale: readingIsStale,
-                                 showsActionTitle: section == .activity, didAct: { store.fetch(force: true) },
+                                 didAct: { store.fetch(force: true) },
                                  showSample: { processSample = $0 })
         }
         .font(.system(size: 11).monospacedDigit())
