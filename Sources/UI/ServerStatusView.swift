@@ -184,13 +184,16 @@ struct ServerStatusView: View {
     /// card's own instances, for callers outside the panel.
     var control: ServerControl? = nil
     var maintenance: ServerMaintenanceControl? = nil
+    /// The CPU Scale setting, forwarded to the card.
+    var cpuScale: CpuScale = .perCore
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Remote Server")
                 .font(.system(size: 13, weight: .semibold))
 
-            VPSResourceCardView(store: store, section: section, control: control, maintenance: maintenance)
+            VPSResourceCardView(store: store, section: section, control: control, maintenance: maintenance,
+                                cpuScale: cpuScale)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)

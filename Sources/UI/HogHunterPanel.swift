@@ -131,7 +131,8 @@ struct HogHunterPanel: View {
                                 activityContent
                             } else {
                                 VPSResourceCardView(store: store.maintain.vpsStore, section: .activity,
-                                                    control: store.serverControl, maintenance: store.serverMaintenance)
+                                                    control: store.serverControl, maintenance: store.serverMaintenance,
+                                                    cpuScale: store.cpuScale)
                             }
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -343,7 +344,8 @@ struct HogHunterPanel: View {
             }
             if let section = Self.serverSection(for: selectedTab) {
                 ServerStatusView(store: store.maintain.vpsStore, section: section,
-                                   control: store.serverControl, maintenance: store.serverMaintenance)
+                                   control: store.serverControl, maintenance: store.serverMaintenance,
+                                   cpuScale: store.cpuScale)
             }
         }
     }
@@ -1783,12 +1785,14 @@ private struct CompactActivityLists: View {
                             .help("Tamed")
                     }
                     Spacer(minLength: 2)
+                    // Scaled by the server's own cores; the high-CPU mark
+                    // stays on the raw per-core value, as the Mac column's does.
                     readings(
-                        cpu: process.cpuPercent.isFinite && process.cpuPercent >= 0
-                            ? String(format: "%.0f%%", process.cpuPercent) : "—",
+                        cpu: HogFormat.serverCpu(process.cpuPercent, scale: store.cpuScale, cores: serverCores) ?? "—",
                         memory: process.memoryBytes.flatMap { $0 >= 0 ? HogFormat.memory(UInt64($0)) : nil } ?? "—",
                         memoryFirst: serverRank == .memory,
-                        highCPU: process.cpuPercent.isFinite && process.cpuPercent >= 100
+                        highCPU: process.cpuPercent.isFinite && process.cpuPercent >= 100,
+                        cpuHelp: HogFormat.serverCpuHelp(process.cpuPercent, scale: store.cpuScale, cores: serverCores)
                     )
                     ServerProcessActions(process: process, host: vps.configuredHost,
                                          control: store.serverControl, maintenance: store.serverMaintenance,
@@ -1860,7 +1864,15 @@ private struct CompactActivityLists: View {
             .foregroundStyle(.secondary)
     }
 
-    private func readings(cpu: String, memory: String, memoryFirst: Bool, highCPU: Bool) -> some View {
+    /// The server's own core count, which Per Machine divides server rows
+    /// by.  Nil when the reading does not say; never the Mac's count.
+    private var serverCores: Int? {
+        guard let cores = vps.snapshot?.cpu?.cores, cores > 0 else { return nil }
+        return cores
+    }
+
+    private func readings(cpu: String, memory: String, memoryFirst: Bool, highCPU: Bool,
+                          cpuHelp: String? = nil) -> some View {
         HStack(spacing: 4) {
             if highCPU {
                 Image(systemName: "exclamationmark.triangle.fill")
@@ -1872,6 +1884,7 @@ private struct CompactActivityLists: View {
             Text(cpu)
                 .fontWeight(memoryFirst ? .regular : .semibold)
                 .foregroundStyle(memoryFirst ? .secondary : .primary)
+                .help(cpuHelp ?? "")
                 .accessibilityLabel(cpu == "—" ? "CPU unavailable" : "\(cpu) CPU")
             Text(memory)
                 .fontWeight(memoryFirst ? .semibold : .regular)

@@ -3,6 +3,7 @@ import datetime
 import pwd
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -234,6 +235,58 @@ class SupplementTests(unittest.TestCase):
         self.assertEqual(rows[0]['status'], 'exited')
         self.assertIsNone(rows[0]['cpu_percent'])
         self.assertIsNone(rows[0]['memory_bytes'])
+
+    def coolify_rows_with(self, **limits):
+        identity = 'c' * 64
+        metadata = dict(id=identity, container='/embedder', name='embedder', project='example',
+                        resource='embedder', service=None, type='application', status='running',
+                        started_at='2026-11-03T00:00:00Z', **limits)
+        def run(args, **kwargs):
+            if 'ps' in args:
+                return subprocess.CompletedProcess(args, 0, identity + '\n', '')
+            if 'inspect' in args:
+                return subprocess.CompletedProcess(args, 0, json.dumps(metadata), '')
+            if 'stats' in args:
+                return subprocess.CompletedProcess(args, 0, 'embedder\t489.00%\t2GiB / 8GiB\n', '')
+            return subprocess.CompletedProcess(args, 1, '', '')
+        return module.coolify_resources(run=run)
+
+    def test_coolify_cpu_limit_comes_from_nano_cpus(self):
+        row = self.coolify_rows_with(nano_cpus=6_000_000_000, cpu_quota=0, cpu_period=0)[0]
+        self.assertEqual(row['cpu_limit_cores'], 6.0)
+        self.assertEqual(row['cpu_percent'], 489.0)
+
+    def test_coolify_cpu_limit_falls_back_to_quota_over_period(self):
+        row = self.coolify_rows_with(nano_cpus=0, cpu_quota=150000, cpu_period=100000)[0]
+        self.assertEqual(row['cpu_limit_cores'], 1.5)
+        # A period of 0 is Docker's default period of 100000.
+        row = self.coolify_rows_with(nano_cpus=0, cpu_quota=400000, cpu_period=0)[0]
+        self.assertEqual(row['cpu_limit_cores'], 4.0)
+
+    def test_coolify_cpu_limit_is_omitted_when_unlimited_or_malformed(self):
+        cases = (
+            dict(nano_cpus=0, cpu_quota=0, cpu_period=0),
+            dict(nano_cpus=0, cpu_quota=-1, cpu_period=100000),
+            dict(nano_cpus=True, cpu_quota=None, cpu_period=None),
+            dict(nano_cpus='6000000000', cpu_quota='600000', cpu_period=100000),
+            dict(nano_cpus=0, cpu_quota=600000, cpu_period=-5),
+            dict(nano_cpus=1, cpu_quota=0, cpu_period=0),
+        )
+        for limits in cases:
+            with self.subTest(limits=limits):
+                self.assertNotIn('cpu_limit_cores', self.coolify_rows_with(**limits)[0])
+
+    def test_coolify_cpu_limit_is_omitted_for_an_older_control_policy(self):
+        # A deployed control policy without the HostConfig fields sends none.
+        row = self.coolify_rows_with()[0]
+        self.assertNotIn('cpu_limit_cores', row)
+        self.assertEqual(row['cpu_percent'], 489.0)
+
+    def test_inspect_template_adds_only_the_cpu_limit_from_host_config(self):
+        template = module.POLICY.DOCKER_FORMAT
+        self.assertEqual(sorted(set(re.findall(r'\.HostConfig\.(\w+)', template))), ['CpuPeriod', 'CpuQuota', 'NanoCpus'])
+        self.assertNotIn('Config.Env', template)
+        self.assertNotIn('.Args', template)
 
     def test_collector_exposes_database_service_and_unknown_classification_refusals(self):
         identity = 'a' * 64

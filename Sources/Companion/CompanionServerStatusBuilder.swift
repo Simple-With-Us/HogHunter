@@ -21,6 +21,9 @@ struct CompanionServerStatusMemo {
         let error: String?
         let fetchedAt: Date?
         let readingState: CompanionServerState
+        /// The CPU Scale the rows' text was formatted on, so a change of
+        /// scale rebuilds the block without waiting for the next fetch.
+        var cpuScale: CpuScale = .perCore
     }
 
     private var last: (key: Key, status: CompanionServerStatus)?
@@ -50,6 +53,7 @@ enum CompanionServerStatusBuilder {
         cpuHistory: [Double],
         databaseChange: (String) -> Double?,
         directoryChange: (String) -> Double?,
+        cpuScale: CpuScale = .perCore,
         now: Date = Date()
     ) -> CompanionServerStatus {
         let host = configuredHost.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -70,6 +74,9 @@ enum CompanionServerStatusBuilder {
         let swap = snapshot.swap.flatMap(self.swap)
         let devices = self.devices(snapshot)
         let processes = snapshot.processes
+        // The rows' CPU text follows the Mac's CPU Scale, divided by the
+        // server's own cores; `cpuPercent` stays raw for the phone's sort.
+        let serverCores = snapshot.cpu.flatMap { $0.cores > 0 ? $0.cores : nil }
         return CompanionServerStatus(
             state: state.rawValue,
             host: snapshot.host.isEmpty ? nil : snapshot.host,
@@ -86,9 +93,9 @@ enum CompanionServerStatusBuilder {
             directories: snapshot.largestDirs.map { directories($0, change: directoryChange) },
             storageDiagnostics: snapshot.storageDiagnostics.map(diagnostics),
             tools: snapshot.toolStatuses?.map(tool),
-            processes: processes?.prefix(processLimit).map(process),
+            processes: processes?.prefix(processLimit).map { process($0, scale: cpuScale, cores: serverCores) },
             processCount: processes?.count,
-            workloads: snapshot.coolify?.prefix(workloadLimit).map(workload),
+            workloads: snapshot.coolify?.prefix(workloadLimit).map { workload($0, scale: cpuScale, cores: serverCores) },
             maintenance: snapshot.maintenance.map(maintenance)
         )
     }
@@ -355,7 +362,7 @@ enum CompanionServerStatusBuilder {
         }
     }
 
-    private static func process(_ process: VPSProcess) -> CompanionServerProcess {
+    private static func process(_ process: VPSProcess, scale: CpuScale, cores: Int?) -> CompanionServerProcess {
         let cpuPercent = nonNegative(process.cpuPercent)
         let memoryBytes = process.memoryBytes.flatMap { $0 >= 0 ? $0 : nil }
         return CompanionServerProcess(
@@ -363,7 +370,7 @@ enum CompanionServerStatusBuilder {
             name: process.name,
             owner: process.owner,
             container: process.container?.isEmpty == false ? process.container : nil,
-            cpuText: cpuPercent.map { String(format: "%.0f%%", $0) },
+            cpuText: HogFormat.serverCpu(cpuPercent, scale: scale, cores: cores),
             memoryText: memoryBytes.map(size),
             cpuPercent: cpuPercent,
             memoryBytes: memoryBytes,
@@ -384,14 +391,14 @@ enum CompanionServerStatusBuilder {
         )
     }
 
-    private static func workload(_ resource: VPSCoolifyResource) -> CompanionServerWorkload {
+    private static func workload(_ resource: VPSCoolifyResource, scale: CpuScale, cores: Int?) -> CompanionServerWorkload {
         CompanionServerWorkload(
             id: opaqueID(resource.id),
             name: resource.name,
             type: resource.type.isEmpty ? nil : resource.type,
             status: resource.status.isEmpty ? nil : resource.status,
             isHealthy: resource.status.isEmpty ? nil : resource.isHealthy,
-            cpuText: nonNegative(resource.cpuPercent).map { String(format: "%.0f%%", $0) },
+            cpuText: HogFormat.serverCpu(nonNegative(resource.cpuPercent), scale: scale, cores: cores),
             memoryText: resource.memoryBytes.flatMap { $0 >= 0 ? size($0) : nil },
             protectionReason: resource.protectionReason?.isEmpty == false ? resource.protectionReason : nil,
             actions: CompanionServerControl.workloadActions.filter(resource.can(action:))

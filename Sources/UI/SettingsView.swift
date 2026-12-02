@@ -196,9 +196,9 @@ private struct GeneralSettingsTab: View {
                     ForEach(DashboardCpuChartStyle.allCases) { Text($0.rawValue).tag($0.rawValue) }
                 }
 
-                Picker("CPU Rows Show", selection: $cpuScale) {
+                Picker("CPU Scale", selection: $cpuScale) {
                     ForEach(CpuScale.allCases) {
-                        Text($0.displayLabel(coreCount: store.pulse.coreCount)).tag($0.rawValue)
+                        Text($0.pickerLabel).tag($0.rawValue)
                     }
                 }
                 Text(scaleExplanation)
@@ -212,13 +212,14 @@ private struct GeneralSettingsTab: View {
     }
 
     private var scaleExplanation: String {
-        let cores = max(1, store.pulse.coreCount)
-        switch CpuScale(rawValue: cpuScale) ?? .perCore {
-        case .perCore:
-            return "Per Core matches Activity Monitor: 100% is one core fully busy, so one row can read \(100 * cores)%."
-        case .machineShare:
-            return "Per Machine divides every row by all \(cores) cores, so 100% means the whole machine and one row never exceeds 100%."
-        }
+        let vps = store.maintain.vpsStore
+        let serverCores = vps.snapshot?.cpu?.cores ?? 0
+        return CpuScale.explanation(
+            CpuScale(rawValue: cpuScale) ?? .perCore,
+            macCores: store.pulse.coreCount,
+            serverCores: serverCores > 0 ? serverCores : nil,
+            hasServer: !vps.configuredHost.isEmpty
+        )
     }
 }
 

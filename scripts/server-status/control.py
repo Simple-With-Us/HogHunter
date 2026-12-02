@@ -44,8 +44,10 @@ LOCK_PATH = Path('/run/hoghunter-control.lock')
 STATE_DIR = Path('/var/lib/hoghunter/control')
 
 # The Docker template requests only allowlisted metadata.  A full inspect would
-# read Config.Env and argv even if nobody printed the result.
-DOCKER_FORMAT = '{"id":{{json .Id}},"container":{{json .Name}},"name":{{json (index .Config.Labels "coolify.name")}},"project":{{json (index .Config.Labels "coolify.projectName")}},"resource":{{json (index .Config.Labels "coolify.resourceName")}},"service":{{json (index .Config.Labels "coolify.serviceName")}},"type":{{json (index .Config.Labels "coolify.type")}},"status":{{json .State.Status}},"started_at":{{json .State.StartedAt}}}'
+# read Config.Env and argv even if nobody printed the result.  The three
+# HostConfig numbers are the container's CPU limit, which the status collector
+# reports so the app can say how close a workload is to its cap.
+DOCKER_FORMAT = '{"id":{{json .Id}},"container":{{json .Name}},"name":{{json (index .Config.Labels "coolify.name")}},"project":{{json (index .Config.Labels "coolify.projectName")}},"resource":{{json (index .Config.Labels "coolify.resourceName")}},"service":{{json (index .Config.Labels "coolify.serviceName")}},"type":{{json (index .Config.Labels "coolify.type")}},"status":{{json .State.Status}},"started_at":{{json .State.StartedAt}},"nano_cpus":{{json .HostConfig.NanoCpus}},"cpu_quota":{{json .HostConfig.CpuQuota}},"cpu_period":{{json .HostConfig.CpuPeriod}}}'
 
 
 def read_text(path, limit=65536):

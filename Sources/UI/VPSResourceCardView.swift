@@ -48,12 +48,19 @@ struct VPSResourceCardView: View {
     @State private var showFullError = false
     @State private var processSample: ProcessSampleReport?
     @AppStorage(ServerProcessRank.preferenceKey) private var processRank: ServerProcessRank = .cpu
+    /// The CPU Scale setting, passed in from `HogStore` rather than read
+    /// from defaults here: the store writes through its own injected
+    /// defaults, which a render test's card would not see.  Server numbers
+    /// divide by the server's cores, never the Mac's.
+    var cpuScale: CpuScale = .perCore
 
     @MainActor
     init(store: VPSStatusStore, section: VPSResourceSection = .all,
-         control: ServerControl? = nil, maintenance: ServerMaintenanceControl? = nil) {
+         control: ServerControl? = nil, maintenance: ServerMaintenanceControl? = nil,
+         cpuScale: CpuScale = .perCore) {
         _store = ObservedObject(wrappedValue: store)
         self.section = section
+        self.cpuScale = cpuScale
         _control = StateObject(wrappedValue: control ?? ServerControl())
         _maintenance = StateObject(wrappedValue: maintenance ?? ServerMaintenanceControl())
     }
@@ -558,9 +565,15 @@ struct VPSResourceCardView: View {
                             .font(.system(size: 9))
                             .foregroundStyle(.tertiary)
                         Spacer(minLength: 4)
-                        if let cpu = resource.cpuPercent {
-                            Text(String(format: "%.0f%%", cpu))
+                        if resource.isAtCpuCap {
+                            atCapChip(resource)
+                        }
+                        if let cpu = HogFormat.serverCpu(resource.cpuPercent, scale: cpuScale, cores: serverCores) {
+                            Text(cpu)
                                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .help(HogFormat.serverCpuHelp(resource.cpuPercent, scale: cpuScale, cores: serverCores,
+                                                              limitCores: resource.cpuLimitCores) ?? cpu)
+                                .accessibilityLabel(HogFormat.serverCpuSpoken(cpu, scale: cpuScale, cores: serverCores))
                         }
                         if let memory = resource.memoryBytes {
                             Text(HogFormat.memory(UInt64(max(0, memory))))
@@ -575,6 +588,31 @@ struct VPSResourceCardView: View {
                 }
             }
         }
+    }
+
+    /// The server's own core count, which Per Machine divides by.  Nil when
+    /// the reading does not say, and then the numbers stay per core.
+    private var serverCores: Int? {
+        guard let cores = store.snapshot?.cpu?.cores, cores > 0 else { return nil }
+        return cores
+    }
+
+    /// A small caution chip for a workload using nearly all the CPU its cap
+    /// allows.  Sized to the row's own text, so the row does not grow.
+    private func atCapChip(_ resource: VPSCoolifyResource) -> some View {
+        let used = resource.cpuPercent.map { HogFormat.coreAmount($0 / 100) } ?? "—"
+        let cap = resource.cpuLimitCores.map(HogFormat.coreAmount) ?? "—"
+        let detail = "Using about \(used) of the \(cap) cores its limit allows."
+        return Text("At Cap")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(Color.orange)
+            .padding(.horizontal, 4)
+            .background(Capsule().fill(Color.orange.opacity(0.15)))
+            .fixedSize()
+            .help(detail)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("At its CPU cap")
+            .accessibilityValue(detail)
     }
 
     private func processHeading(processCount: Int, readingIsStale: Bool) -> some View {
@@ -599,7 +637,8 @@ struct VPSResourceCardView: View {
                 .disabled(processCount == 0)
             }
             if processCount > 0 {
-                Text(processCount == 1 ? "1 sampled process · CPU per core" : "\(processCount) sampled processes · CPU per core")
+                let caption = HogFormat.serverCpuCaption(scale: cpuScale, cores: serverCores)
+                Text(processCount == 1 ? "1 sampled process · \(caption)" : "\(processCount) sampled processes · \(caption)")
                     .foregroundStyle(.secondary)
                 if readingIsStale {
                     Text("Refresh the server reading to use process actions.")
@@ -652,12 +691,12 @@ struct VPSResourceCardView: View {
             .font(.system(size: 10))
             .accessibilityElement(children: .combine)
             Spacer(minLength: 4)
-            let cpu = process.cpuPercent.isFinite && process.cpuPercent >= 0
-                ? String(format: "%.0f%%", process.cpuPercent) : nil
+            let cpu = HogFormat.serverCpu(process.cpuPercent, scale: cpuScale, cores: serverCores)
             let memory = process.memoryBytes.flatMap(processByteText)
             Text(cpu.map { "\($0) CPU" } ?? "— CPU")
                 .fontWeight(processRank == .cpu ? .semibold : .regular)
-                .accessibilityLabel(cpu.map { "\($0) of one CPU core" } ?? "CPU unavailable")
+                .help(HogFormat.serverCpuHelp(process.cpuPercent, scale: cpuScale, cores: serverCores) ?? "CPU unavailable")
+                .accessibilityLabel(cpu.map { HogFormat.serverCpuSpoken($0, scale: cpuScale, cores: serverCores) } ?? "CPU unavailable")
             Text(memory.map { "\($0) RAM" } ?? "— RAM")
                 .fontWeight(processRank == .memory ? .semibold : .regular)
                 .accessibilityLabel(memory.map { "\($0) of RAM" } ?? "RAM unavailable")
