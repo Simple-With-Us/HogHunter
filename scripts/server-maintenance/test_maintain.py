@@ -289,6 +289,74 @@ class MaintenanceTests(unittest.TestCase):
             (directory / name).touch()
         self.assertEqual([name for name, _ in self.tool.files("rotated-logs")], ["backup.log.1.gz"])
 
+    def make_file(self, relative, data=b"x"):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_git_tmp_pack_only_old_pack_files_are_eligible(self):
+        pack = "mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_abc123"
+        eligible = self.make_file(pack)
+        self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/pack-abc.idx")
+        self.make_file("mnt/fleet-extra/Code/repo/tmp_pack_stray")
+        self.make_file("mnt/fleet-extra/Code/repo/.git/objects/tmp_pack_wrong_level")
+        self.assertEqual([name for name, _ in self.tool.walk_files("git-tmp-pack")], [str(eligible)])
+        self.tool.clock = lambda: 0
+        self.assertEqual(self.tool.walk_files("git-tmp-pack"), [])
+
+    def test_git_tmp_pack_open_file_is_skipped_on_run(self):
+        target = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_open")
+        s = target.stat()
+        self.tool.active_files = lambda: {(s.st_dev, s.st_ino)}
+        result = self.tool.execute("run", ["git-tmp-pack"], True)
+        self.assertEqual(result["strategies"][0]["removed_count"], 0)
+        self.assertTrue(target.exists())
+        self.tool.active_files = lambda: set()
+        result = self.tool.execute("run", ["git-tmp-pack"], True)
+        self.assertEqual(result["strategies"][0]["removed_count"], 1)
+        self.assertFalse(target.exists())
+        self.assertEqual(self.commands, [])
+
+    def test_node_package_cache_sweeps_only_fixed_cache_roots(self):
+        npm = self.make_file("root/.npm/_cacache/content-v2/sha512/ab/cd/entry", b"npmcache")
+        pnpm = self.make_file("mnt/fleet-extra/.local/share/pnpm/store/v3/files/00/entry", b"pnpmcache")
+        outside = self.make_file("root/.npm/package.json", b"keepme")
+        names = [name for name, _ in self.tool.walk_files("node-package-cache")]
+        self.assertEqual(names, sorted([str(npm), str(pnpm)]))
+        result = self.tool.execute("run", ["node-package-cache"], True)
+        self.assertEqual(result["strategies"][0]["removed_count"], 2)
+        self.assertFalse(npm.exists())
+        self.assertFalse(pnpm.exists())
+        self.assertTrue(outside.exists())
+        self.assertEqual(self.commands, [])
+
+    def test_stale_tmp_apt_crash_and_journal_archived_selection(self):
+        tmp = self.make_file("tmp/stale-file")
+        self.make_file("tmp/nested/inner")
+        crash = self.make_file("var/crash/app.crash")
+        self.make_file("var/crash/notes.txt")
+        archived = self.make_file("var/log/journal/machine/system@0001-0002.journal~")
+        active = self.make_file("var/log/journal/machine/system.journal")
+        self.assertEqual([name for name, _ in self.tool.files("stale-tmp")], ["stale-file"])
+        self.assertEqual([name for name, _ in self.tool.files("apt-crash")], ["app.crash"])
+        self.assertEqual([name for name, _ in self.tool.walk_files("journal-archived")], [str(archived)])
+        result = self.tool.execute("run", ["stale-tmp", "apt-crash", "journal-archived"], True)
+        self.assertEqual([item["removed_count"] for item in result["strategies"]], [1, 1, 1])
+        self.assertFalse(tmp.exists())
+        self.assertFalse(crash.exists())
+        self.assertFalse(archived.exists())
+        self.assertTrue(active.exists())
+        self.assertEqual(self.commands, [])
+
+    def test_new_strategies_are_in_scheduled_defaults_without_docker_images(self):
+        result = self.tool.execute()
+        ids = [item["id"] for item in result["strategies"]]
+        for strategy in ("git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived"):
+            self.assertIn(strategy, ids)
+        self.assertNotIn("docker-images", ids)
+        self.assertFalse(any("image" in part for command in self.commands for part in command))
+
     def test_unknown_legacy_or_live_lock_is_preserved(self):
         self.tool.lock.mkdir()
         self.assertEqual(self.tool.execute()["status"], "partial")
