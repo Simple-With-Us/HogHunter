@@ -81,7 +81,8 @@ final class ICloudCleanerStore: ObservableObject {
     }
 
     /// Stops the running scan or removal.  A removal stops between files;
-    /// what it already removed stays removed, and its result is not shown.
+    /// what it already removed stays removed and leaves the report, but its
+    /// summary is not shown.
     func cancel() {
         flag?.set()
         flag = nil
@@ -121,16 +122,22 @@ final class ICloudCleanerStore: ObservableObject {
             let result = await Task.detached(priority: .utility) {
                 cleaner.removeDownloads(chosen, isCancelled: { flag.isSet })
             }.value
-            guard let self, self.isCurrent(operation) else { return }
-            self.selectedIds.subtract(chosen.map(\.id))
-            self.lastSummary = Self.summary(result)
-            // The removed files are cloud-only now.  Update the report in
-            // place rather than rescanning, which also works when the view
-            // has gone away while the removal ran.
-            if var report = self.report {
+            guard let self else { return }
+            // The removed files are cloud-only now, whether or not this
+            // removal was cancelled or superseded:  a download that is gone
+            // stays gone.  Update the report in place rather than
+            // rescanning, which also works when the view has gone away
+            // while the removal ran.
+            self.selectedIds.subtract(result.removedIds)
+            if var report = self.report, !result.removedIds.isEmpty {
                 report.findings = Self.afterRemoval(report.findings, removed: result.removedIds)
                 self.report = report
             }
+            // A cancelled or superseded removal writes nothing else, so it
+            // cannot reset a newer operation's state or summary.
+            guard self.isCurrent(operation) else { return }
+            self.selectedIds.subtract(chosen.map(\.id))
+            self.lastSummary = Self.summary(result)
             self.state = .idle
         }
     }

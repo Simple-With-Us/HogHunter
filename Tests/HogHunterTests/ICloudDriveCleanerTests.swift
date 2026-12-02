@@ -381,6 +381,11 @@ final class ICloudDriveCleanerTests: XCTestCase {
         XCTAssertEqual(store.state, .idle)
         XCTAssertEqual(searches, searchesBefore, "no scan was started after the cancelled removal")
         XCTAssertNil(store.lastSummary, "a cancelled removal's result is not shown")
+        // The file whose download was already removed before the stop is
+        // cloud-only now:  the report and the selection say so.
+        XCTAssertTrue(store.selectedIds.isEmpty, "an evicted file stays out of the selection")
+        XCTAssertFalse((store.report?.findings ?? []).contains { $0.canRemoveDownload },
+                       "an evicted file is no longer offered for removal")
     }
 
     /// Leaving the view stops a scan, never a confirmed removal:  the removal
