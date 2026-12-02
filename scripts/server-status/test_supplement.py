@@ -81,6 +81,23 @@ class SupplementTests(unittest.TestCase):
             self.assertIn(str(home / 'apps' / 'lanes'), paths)
             self.assertNotIn(str(home / 'apps' / 'runtime'), paths)
 
+    def test_a_failed_direct_measurement_is_not_retried_by_apps_enumeration(self):
+        """apps/lanes is in DIRECTORIES and is an apps root child; a failed
+        measurement must not be repeated by the enumeration, or a slow
+        failure would cost its timeout twice."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / 'apps' / 'lanes').mkdir(parents=True)
+            calls = []
+
+            def measure(path):
+                calls.append(str(path))
+                return None
+
+            module.supplement({}, home, measure, ([], True),
+                              lambda _: None, lambda _: 'unknown', ismount_func=lambda _: False)
+            self.assertEqual(calls.count(str(home / 'apps' / 'lanes')), 1)
+
     def test_a_missing_apps_root_adds_no_rows_and_no_error(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
