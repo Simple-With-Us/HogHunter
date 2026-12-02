@@ -139,7 +139,12 @@ struct StorageView: View {
                 .frame(width: 210)
                 .disabled(cleanerStore.isCleaning)
 
-                Spacer(minLength: 8)
+                // The cleaner's controls carry their own spacer so the tier
+                // badge can sit at the trailing edge; a second spacer here
+                // would split the free space and float the tier picker.
+                if activeTab != .diskCleaner {
+                    Spacer(minLength: 8)
+                }
             }
 
             switch activeTab {
@@ -168,16 +173,22 @@ struct StorageView: View {
             .frame(width: 215)
             .disabled(cleanerStore.isBusy)
 
+            // The badge belongs to the window's trailing edge, on the
+            // picker's line, not pressed against the picker (owner,
+            // December 2):  a flexible gap before it and a real inset after.
+            Spacer(minLength: 16)
+
             ContrastChip(
                 text: cleanerStore.selectedTier.badge,
                 tone: cleanerStore.selectedTier == .extreme ? .caution : .neutral
             )
-
-            if !showModePicker {
-                Spacer(minLength: 8)
-            }
+            .fixedSize()
+            .padding(.trailing, Self.badgeTrailingInset)
         }
     }
+
+    /// Space between the tier badge and the window's trailing edge.
+    static let badgeTrailingInset: CGFloat = 12
 
     private var maintainHeaderControls: some View {
         HStack(spacing: 8) {

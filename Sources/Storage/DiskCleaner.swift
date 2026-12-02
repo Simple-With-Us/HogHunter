@@ -69,7 +69,7 @@ enum CleanCategory: String, CaseIterable, Identifiable, Sendable {
         case .localAIModels:
             return "Downloaded LLM and model weights (.gguf, .safetensors, .bin) from Ollama, Hugging Face, LM Studio, and Whisper."
         case .largeAndOldFiles:
-            return "Files over 100 MB, or over 20 MB untouched for 6+ months."
+            return "Files over 100 MB, or over 20 MB untouched for 6+ months.\u{00A0} iCloud files appear only when downloaded, and stay in iCloud."
         case .apfsSnapshots:
             return "Local Time Machine backup snapshots pinning deleted disk blocks on APFS containers."
         case .tempFiles:
@@ -477,6 +477,12 @@ struct CleanItem: Identifiable, Hashable, Sendable {
     var isExternal: Bool
     var volumeName: String
     var isSymlink: Bool
+    /// An iCloud Drive file (Desktop & Documents sync) that is downloaded and
+    /// fully uploaded.  Cleaning it removes only the downloaded copy from this
+    /// Mac; the file stays in iCloud and downloads again when opened.  It is
+    /// never moved to the Trash, which would delete it from iCloud everywhere
+    /// and free nothing until the Trash is emptied (HH-250).
+    var keepsInCloud: Bool = false
 
     init(
         category: CleanCategory,
@@ -829,6 +835,10 @@ final class DiskCleaner: @unchecked Sendable {
     /// shells out to `git` with local data only (remote-tracking refs); it
     /// never fetches or touches the network.
     private let tempRepoProbeProvider: (URL) -> TempRepoProbe?
+    /// Tests substitute both iCloud seams so no test reads or evicts a real
+    /// iCloud Drive file.
+    private let cloudStateProvider: (URL) -> CloudFileState?
+    private let evictCloudItem: (URL) throws -> Void
 
     init(fileManager: FileManager = .default,
          freeBytesProvider: @escaping () -> UInt64? = { DiskSpace.current()?.freeBytes },
@@ -848,7 +858,9 @@ final class DiskCleaner: @unchecked Sendable {
          tempUptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          tempWalkTimeLimit: TimeInterval = 2,
          tempEnumerationProvider: TempEnumerationProvider? = nil,
-         tempRepoProbeProvider: @escaping (URL) -> TempRepoProbe? = DiskCleaner.defaultTempRepoProbe) {
+         tempRepoProbeProvider: @escaping (URL) -> TempRepoProbe? = DiskCleaner.defaultTempRepoProbe,
+         cloudStateProvider: @escaping (URL) -> CloudFileState? = DiskCleaner.readCloudState,
+         evictCloudItem: ((URL) throws -> Void)? = nil) {
         self.mountPathsProvider = mountPathsProvider
         self.scanUptime = scanUptime
         self.freeBytesProvider = freeBytesProvider
@@ -873,7 +885,47 @@ final class DiskCleaner: @unchecked Sendable {
             fileManager.enumerator(at: url, includingPropertiesForKeys: nil, options: options, errorHandler: handler)
         }
         self.tempRepoProbeProvider = tempRepoProbeProvider
+        self.cloudStateProvider = cloudStateProvider
+        self.evictCloudItem = evictCloudItem ?? { url in
+            try fileManager.evictUbiquitousItem(at: url)
+        }
     }
+
+    // MARK: - iCloud Drive files
+
+    /// What iCloud says about one file.  `nil` from the provider means the
+    /// state could not be read, which is never treated as "not in iCloud".
+    struct CloudFileState: Equatable, Sendable {
+        var isUbiquitous: Bool
+        /// The current version is on this Mac.
+        var isDownloaded: Bool
+        /// Every change is in iCloud, so the local copy can go.
+        var isUploaded: Bool
+        var isRegularFile: Bool
+        var allocatedBytes: UInt64
+
+        /// Only this state may have its download removed.
+        var canRemoveDownload: Bool {
+            isUbiquitous && isDownloaded && isUploaded && isRegularFile && allocatedBytes > 0
+        }
+    }
+
+    static func readCloudState(_ url: URL) -> CloudFileState? {
+        let keys: Set<URLResourceKey> = [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey,
+                                         .ubiquitousItemIsUploadedKey, .isRegularFileKey,
+                                         .fileAllocatedSizeKey, .totalFileAllocatedSizeKey]
+        guard let values = try? url.resourceValues(forKeys: keys) else { return nil }
+        let ubiquitous = values.isUbiquitousItem ?? false
+        let allocated = values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0
+        return CloudFileState(
+            isUbiquitous: ubiquitous,
+            isDownloaded: !ubiquitous || values.ubiquitousItemDownloadingStatus == .current,
+            isUploaded: !ubiquitous || values.ubiquitousItemIsUploaded == true,
+            isRegularFile: values.isRegularFile ?? false,
+            allocatedBytes: UInt64(max(0, allocated)))
+    }
+
+    static let keepsInCloudDetail = "Stays in iCloud; this removes only the downloaded copy from this Mac."
 
     // MARK: - Full Scan
 
@@ -2394,11 +2446,32 @@ final class DiskCleaner: @unchecked Sendable {
 
                 let allocated = values.fileAllocatedSize ?? 0
                 let logical = values.fileSize ?? 0
-                let size = allocated > 0 ? UInt64(allocated) : UInt64(logical)
+                var size = allocated > 0 ? UInt64(allocated) : UInt64(logical)
                 let modDate = values.contentModificationDate
+                let isStale = modDate != nil && modDate! < sixMonthsAgo
 
-                let isLarge = size >= largeThreshold
-                let isOld = size >= oldThreshold && (modDate != nil && modDate! < sixMonthsAgo)
+                var isLarge = size >= largeThreshold
+                var isOld = size >= oldThreshold && isStale
+                var keepsInCloud = false
+
+                if isLarge || isOld {
+                    // Desktop & Documents can live in iCloud Drive (HH-250).
+                    // A file there that is not downloaded takes no space on
+                    // this Mac, though its logical size made it look like
+                    // gigabytes; one not yet uploaded has changes only this
+                    // Mac holds.  Neither is offered.  A downloaded, uploaded
+                    // file is offered as Remove Download, sized by what it
+                    // really takes here, and never goes to the Trash.  A
+                    // state that cannot be read is not offered either.
+                    guard let cloud = cloudStateProvider(fileURL) else { continue }
+                    if cloud.isUbiquitous {
+                        guard cloud.canRemoveDownload else { continue }
+                        size = cloud.allocatedBytes
+                        isLarge = size >= largeThreshold
+                        isOld = size >= oldThreshold && isStale
+                        keepsInCloud = true
+                    }
+                }
 
                 if isLarge || isOld {
                     var reasons: [String] = []
@@ -2407,7 +2480,9 @@ final class DiskCleaner: @unchecked Sendable {
                         reasons.append("Last modified: \(Self.itemDateFormatter.string(from: mod))")
                     }
 
-                    items.append(CleanItem(
+                    var detail = reasons.joined(separator: ", ")
+                    if keepsInCloud { detail = Self.keepsInCloudDetail + "\u{00A0} " + detail }
+                    var item = CleanItem(
                         category: .largeAndOldFiles,
                         title: fileURL.lastPathComponent,
                         subtitle: fileURL.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"),
@@ -2416,8 +2491,10 @@ final class DiskCleaner: @unchecked Sendable {
                         fileCount: 1,
                         lastModified: modDate,
                         isSelected: false, // Never auto-select user files
-                        detail: reasons.joined(separator: ", ")
-                    ))
+                        detail: detail
+                    )
+                    item.keepsInCloud = keepsInCloud
+                    items.append(item)
                 }
             }
         }
@@ -2668,6 +2745,27 @@ final class DiskCleaner: @unchecked Sendable {
             }
 
             do {
+                if item.category == .largeAndOldFiles, !itemIsLink {
+                    // Read iCloud again now:  a phone's clean, or a report
+                    // older than an iCloud change, reaches this point too.
+                    // An iCloud file never goes to the Trash (HH-250).
+                    let cloud = cloudStateProvider(item.url)
+                    if item.keepsInCloud || cloud == nil || cloud?.isUbiquitous == true {
+                        guard let cloud, cloud.isUbiquitous else {
+                            errors.append("Skipped \(item.title): its iCloud state could not be confirmed, so it was left in place")
+                            continue
+                        }
+                        guard cloud.canRemoveDownload else {
+                            errors.append("Skipped \(item.title): it is in iCloud but not fully downloaded and uploaded, so it was left in place")
+                            continue
+                        }
+                        try evictCloudItem(item.url)
+                        reclaimed &+= cloud.allocatedBytes
+                        removedCount += 1
+                        noteSuccess(item)
+                        continue
+                    }
+                }
                 if item.category == .apfsSnapshots {
                     // Handled upfront before safety snapshot creation to preserve reversibility.
                     continue

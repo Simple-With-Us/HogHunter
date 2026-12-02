@@ -172,12 +172,14 @@ struct DiskCleanerView: View {
             .frame(maxWidth: 240)
             .disabled(isBusy)
 
-            Spacer()
+            Spacer(minLength: 16)
 
             ContrastChip(
                 text: store.selectedTier.badge,
                 tone: store.selectedTier == .extreme ? .caution : .neutral
             )
+            .fixedSize()
+            .padding(.trailing, StorageView.badgeTrailingInset)
         }
         .padding(.horizontal, 2)
     }
