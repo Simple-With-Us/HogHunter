@@ -127,7 +127,8 @@ struct DiskCleanerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(CleanerCopy.confirmationMessage(sizeText: "\(store.selectionIsApproximate() ? "at least " : "")\(HogFormat.memory(store.totalSelectedBytes()))", itemCount: store.totalSelectedItemsCount()))
+            let base = CleanerCopy.confirmationMessage(sizeText: "\(store.selectionIsApproximate() ? "at least " : "")\(HogFormat.memory(store.totalSelectedBytes()))", itemCount: store.totalSelectedItemsCount())
+            Text(store.selectionIncludesICloudDownloads() ? base + "\u{00A0} " + DiskCleanerStore.iCloudConfirmationNote : base)
         }
     }
 
@@ -172,12 +173,14 @@ struct DiskCleanerView: View {
             .frame(maxWidth: 240)
             .disabled(isBusy)
 
-            Spacer()
+            Spacer(minLength: 16)
 
             ContrastChip(
                 text: store.selectedTier.badge,
                 tone: store.selectedTier == .extreme ? .caution : .neutral
             )
+            .fixedSize()
+            .padding(.trailing, StorageView.badgeTrailingInset)
         }
         .padding(.horizontal, 2)
     }
