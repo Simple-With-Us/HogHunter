@@ -45,6 +45,52 @@ class SupplementTests(unittest.TestCase):
         self.assertIn('/fixture/Code', [row['path'] for row in output['largest_dirs']])
         self.assertIn('/fixture/apps/lanes', [row['path'] for row in output['largest_dirs']])
 
+    def test_every_apps_root_child_gets_a_row_including_unexpected_ones(self):
+        """The apps root is enumerated, not listed: a tree nobody named in
+        the code still appears, so the panel shows where the space sits."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            apps = home / 'apps'
+            sizes = {}
+            for name, size in (('lanes', 100), ('runtime', 33_000_000_000), ('cli-state', 5_700_000_000),
+                               ('cli', 10), ('scratch', 3_300_000_000), ('brand-new-tree', 42)):
+                (apps / name).mkdir(parents=True)
+                sizes[str(apps / name)] = size
+            (apps / 'a-file').write_text('not a directory')
+            output = module.supplement({}, home, lambda path: sizes.get(str(path)), ([], True),
+                                       lambda _: None, lambda _: 'unknown', ismount_func=lambda _: False)
+            rows = {row['path']: row['bytes'] for row in output['largest_dirs']}
+            for path, size in sizes.items():
+                self.assertEqual(rows.get(path), size)
+            self.assertNotIn(str(apps / 'a-file'), rows)
+
+    def test_an_apps_root_child_that_fails_to_measure_is_omitted_not_zeroed(self):
+        """A child the measure cannot read degrades like a missing
+        DIRECTORIES entry: no row, never a fictitious zero."""
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / 'apps' / 'lanes').mkdir(parents=True)
+            (home / 'apps' / 'runtime').mkdir(parents=True)
+
+            def measure(path):
+                return None if path.name == 'runtime' else 7
+
+            output = module.supplement({}, home, measure, ([], True),
+                                       lambda _: None, lambda _: 'unknown', ismount_func=lambda _: False)
+            paths = [row['path'] for row in output['largest_dirs']]
+            self.assertIn(str(home / 'apps' / 'lanes'), paths)
+            self.assertNotIn(str(home / 'apps' / 'runtime'), paths)
+
+    def test_a_missing_apps_root_adds_no_rows_and_no_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            output = module.supplement({}, home, lambda _: 100, ([], True),
+                                       lambda _: None, lambda _: 'unknown', ismount_func=lambda _: False)
+            paths = [row['path'] for row in output['largest_dirs']]
+            self.assertIn(str(home / 'apps' / 'lanes'), paths)
+            self.assertEqual([path for path in paths if path.startswith(str(home / 'apps'))],
+                             [str(home / 'apps' / 'lanes')])
+
     def test_a_tool_that_is_not_installed_reads_as_absent_even_with_interpreters(self):
         """Nothing on this host can be running a tool the host does not have."""
         rows = module.tool_statuses([{'python3'}], True, lambda _: None, installed=lambda _: False)
