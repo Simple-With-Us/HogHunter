@@ -1,3 +1,4 @@
+import CoreServices
 import Foundation
 
 /// The iCloud Cleaner (HH-250, owner December 2):  a separate choice beside
@@ -87,6 +88,15 @@ final class ICloudDriveCleaner: @unchecked Sendable {
         var scannedAt: Date
         /// No iCloud Drive folder was found on this Mac.
         var iCloudDriveMissing: Bool
+        /// Where the candidates came from.
+        var source: Source = .walk
+
+        enum Source: String, Equatable, Sendable {
+            /// The Spotlight index nominated the files (each was then read).
+            case spotlight
+            /// Spotlight could not answer, so the folders were walked.
+            case walk
+        }
 
         func findings(_ kind: Kind) -> [Finding] { findings.filter { $0.kind == kind } }
         var downloadedBytes: UInt64 { findings.filter(\.canRemoveDownload).reduce(0) { $0 &+ $1.bytesOnMac } }
@@ -106,7 +116,12 @@ final class ICloudDriveCleaner: @unchecked Sendable {
     static let largeOldAge: TimeInterval = 365 * 24 * 3600
     static let possibleCopyMinimum: UInt64 = 20 * 1024 * 1024
     static let entryCap = 300_000
-    static let timeLimit: TimeInterval = 30
+    /// Reading iCloud state goes through the file provider, measured on the
+    /// owner's Mac at 350 to 650 files a second (December 2), so a full
+    /// iCloud Drive takes minutes.  The scan runs off the main thread, shows
+    /// a live count and can be stopped.
+    static let timeLimit: TimeInterval = 300
+    static let progressEvery = 500
 
     private let home: URL
     private let facts: (URL) -> Facts?
@@ -117,6 +132,8 @@ final class ICloudDriveCleaner: @unchecked Sendable {
     private let uptime: () -> TimeInterval
     private let entryCap: Int
     private let timeLimit: TimeInterval
+    /// Tests pass a fixed list, or nil to force the walk; none query Spotlight.
+    private let candidateSearch: ([URL], UInt64) -> [URL]?
 
     init(home: URL = FileManager.default.homeDirectoryForCurrentUser,
          facts: @escaping (URL) -> Facts? = ICloudDriveCleaner.readFacts,
@@ -126,8 +143,10 @@ final class ICloudDriveCleaner: @unchecked Sendable {
          now: @escaping () -> Date = { Date() },
          uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          entryCap: Int = ICloudDriveCleaner.entryCap,
-         timeLimit: TimeInterval = ICloudDriveCleaner.timeLimit) {
+         timeLimit: TimeInterval = ICloudDriveCleaner.timeLimit,
+         candidateSearch: @escaping ([URL], UInt64) -> [URL]? = ICloudDriveCleaner.spotlightCandidates) {
         self.home = home.standardizedFileURL
+        self.candidateSearch = candidateSearch
         self.facts = facts
         self.evict = evict
         self.isKept = isKept
@@ -166,12 +185,14 @@ final class ICloudDriveCleaner: @unchecked Sendable {
     /// are iCloud items themselves; the links to them inside iCloud Drive are
     /// not followed, so nothing is walked twice.
     func roots() -> [URL] {
+        // Desktop and Documents first:  they are smaller and hold most of
+        // the large files, so a walk that runs out of time has seen them.
         var result: [URL] = []
-        if FileManager.default.fileExists(atPath: iCloudDriveRoot.path) { result.append(iCloudDriveRoot) }
         for name in ["Desktop", "Documents"] {
             let url = home.appendingPathComponent(name, isDirectory: true)
             if facts(url)?.isUbiquitous == true { result.append(url) }
         }
+        if FileManager.default.fileExists(atPath: iCloudDriveRoot.path) { result.append(iCloudDriveRoot) }
         return result
     }
 
@@ -187,7 +208,7 @@ final class ICloudDriveCleaner: @unchecked Sendable {
 
     // MARK: - Scan
 
-    func scan(isCancelled: () -> Bool = { false }) -> Report {
+    func scan(isCancelled: () -> Bool = { false }, progress: (Int) -> Void = { _ in }) -> Report {
         let started = uptime()
         let ageLine = now().addingTimeInterval(-Self.largeOldAge)
         var findings: [Finding] = []
@@ -195,6 +216,33 @@ final class ICloudDriveCleaner: @unchecked Sendable {
         var count = 0
         let found = roots()
         let fm = FileManager.default
+
+        // Spotlight already knows the name, size and date of every iCloud
+        // file, cloud-only ones included, and answers in seconds where a
+        // walk takes many minutes (199,426 items in the owner's iCloud
+        // Drive, December 2).  It only nominates candidates:  each one's
+        // iCloud state is still read from the file itself.  When Spotlight
+        // cannot answer, the bounded walk below runs instead.
+        if let candidates = candidateSearch(found, Self.smallestCandidate) {
+            var seen = Set<String>()
+            var packageCache: [String: Bool] = [:]
+            for url in candidates {
+                let path = url.standardizedFileURL.path
+                guard seen.insert(path).inserted, isInScope(url, roots: found) else { continue }
+                count += 1
+                if count % Self.progressEvery == 0 { progress(count) }
+                if isCancelled() || count > entryCap || uptime() - started > timeLimit {
+                    partial = true
+                    break
+                }
+                guard !insidePackage(url, roots: found, cache: &packageCache),
+                      let fact = facts(url), !fact.isPackage, fact.isRegularFile, fact.isUbiquitous, fact.isUploaded,
+                      let finding = classify(url, fact, ageLine: ageLine),
+                      !isExcluded(url.path), !isKept(url) else { continue }
+                findings.append(finding)
+            }
+            return finish(findings, partial: partial, source: .spotlight)
+        }
 
         for root in found {
             guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: nil,
@@ -204,6 +252,7 @@ final class ICloudDriveCleaner: @unchecked Sendable {
             }
             for case let url as URL in enumerator {
                 count += 1
+                if count % Self.progressEvery == 0 { progress(count) }
                 if isCancelled() || count > entryCap || uptime() - started > timeLimit {
                     partial = true
                     break
@@ -222,13 +271,69 @@ final class ICloudDriveCleaner: @unchecked Sendable {
             }
             if partial { break }
         }
+        return finish(findings, partial: partial, source: .walk)
+    }
 
+    private func finish(_ found: [Finding], partial: Bool, source: Report.Source) -> Report {
+        var findings = found
         let order = Dictionary(uniqueKeysWithValues: Kind.allCases.enumerated().map { ($1, $0) })
         findings.sort {
             order[$0.kind]! != order[$1.kind]! ? order[$0.kind]! < order[$1.kind]! : $0.bytesInICloud > $1.bytesInICloud
         }
         return Report(findings: findings, isPartial: partial, scannedAt: now(),
-                      iCloudDriveMissing: !FileManager.default.fileExists(atPath: iCloudDriveRoot.path))
+                      iCloudDriveMissing: !FileManager.default.fileExists(atPath: iCloudDriveRoot.path),
+                      source: source)
+    }
+
+    /// True when a folder between the root and `url` is a package (a Keynote
+    /// deck, a Photos library):  its insides are not files to act on.
+    private func insidePackage(_ url: URL, roots: [URL], cache: inout [String: Bool]) -> Bool {
+        let rootPaths = Set(roots.map { $0.standardizedFileURL.path })
+        var current = url.standardizedFileURL.deletingLastPathComponent()
+        for _ in 0..<64 {
+            let path = current.path
+            if rootPaths.contains(path) || path == "/" { return false }
+            if let known = cache[path] {
+                if known { return true }
+            } else {
+                let isPackage = facts(current)?.isPackage ?? false
+                cache[path] = isPackage
+                if isPackage { return true }
+            }
+            current = current.deletingLastPathComponent()
+        }
+        return true
+    }
+
+    private func isInScope(_ url: URL, roots: [URL]) -> Bool {
+        let path = url.standardizedFileURL.path
+        return roots.contains { path.hasPrefix($0.standardizedFileURL.path + "/") }
+    }
+
+    /// The smallest size any group asks for; Spotlight nominates nothing
+    /// smaller.
+    static let smallestCandidate: UInt64 = min(downloadedCopyMinimum, installerMinimum, largeOldMinimum, possibleCopyMinimum)
+
+    /// Files of at least `minimumBytes` under `roots`, from the Spotlight
+    /// index; nil when Spotlight cannot answer.  Read-only, and only paths are
+    /// taken from it.
+    static func spotlightCandidates(_ roots: [URL], _ minimumBytes: UInt64) -> [URL]? {
+        guard !roots.isEmpty else { return [] }
+        let text = "kMDItemFSSize >= \(minimumBytes)" as CFString
+        guard let query = MDQueryCreate(kCFAllocatorDefault, text, nil, nil) else { return nil }
+        MDQuerySetSearchScope(query, roots.map(\.path) as CFArray, 0)
+        guard MDQueryExecute(query, CFOptionFlags(kMDQuerySynchronous.rawValue)) else { return nil }
+        let count = MDQueryGetResultCount(query)
+        var urls: [URL] = []
+        urls.reserveCapacity(count)
+        for index in 0..<count {
+            guard let raw = MDQueryGetResultAtIndex(query, index) else { continue }
+            let item = Unmanaged<MDItem>.fromOpaque(raw).takeUnretainedValue()
+            if let path = MDItemCopyAttribute(item, kMDItemPath) as? String {
+                urls.append(URL(fileURLWithPath: path))
+            }
+        }
+        return urls
     }
 
     /// One file lands in one group, the most specific that applies.

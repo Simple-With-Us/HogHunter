@@ -63,7 +63,13 @@ struct ICloudCleanerView: View {
         if store.state == .scanning {
             HStack(spacing: 8) {
                 ProgressView().scaleEffect(0.7)
-                Text("Looking through iCloud Drive…").font(.system(size: 12))
+                Text(store.checkedCount > 0
+                     ? "Looking through iCloud Drive… \(store.checkedCount.formatted()) files checked"
+                     : "Looking through iCloud Drive…")
+                    .font(.system(size: 12))
+                Spacer()
+                Button("Stop") { store.cancel() }
+                    .controlSize(.small)
             }
         } else if store.state == .removing {
             HStack(spacing: 8) {
@@ -77,6 +83,10 @@ struct ICloudCleanerView: View {
                 } else {
                     Text("\(HogFormat.memory(report.downloadedBytes)) of downloads can be removed from this Mac.")
                         .font(.system(size: 12, weight: .medium))
+                }
+                if report.source == .spotlight {
+                    Text("Found with Spotlight; files it has not indexed yet are not shown.")
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 if report.isPartial {
                     Text("The scan stopped early; some files were not checked.")

@@ -17,6 +17,8 @@ final class ICloudCleanerStore: ObservableObject {
     @Published private(set) var report: ICloudDriveCleaner.Report?
     @Published var selectedIds: Set<String> = []
     @Published var showConfirmation = false
+    /// Files checked so far in the running scan.
+    @Published private(set) var checkedCount = 0
 
     private let cleaner: ICloudDriveCleaner?
     private var task: Task<Void, Never>?
@@ -40,11 +42,16 @@ final class ICloudCleanerStore: ObservableObject {
     func scan() {
         guard !isBusy, let cleaner else { return }
         state = .scanning
+        checkedCount = 0
         cancelFlag.reset()
         let flag = cancelFlag
         task = Task { [weak self] in
             let report = await Task.detached(priority: .utility) {
-                cleaner.scan(isCancelled: { flag.isSet })
+                cleaner.scan(isCancelled: { flag.isSet }, progress: { count in
+                    Task { @MainActor [weak self] in
+                        if self?.state == .scanning { self?.checkedCount = count }
+                    }
+                })
             }.value
             guard let self, !Task.isCancelled else { return }
             self.report = report

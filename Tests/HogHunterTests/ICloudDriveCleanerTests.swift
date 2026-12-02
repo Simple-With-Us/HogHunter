@@ -43,7 +43,9 @@ final class ICloudDriveCleanerTests: XCTestCase {
         return url
     }
 
-    private func cleaner(entryCap: Int = 10_000, evictError: Error? = nil) -> ICloudDriveCleaner {
+    /// `spotlight` nil forces the folder walk; no test queries the real index.
+    private func cleaner(entryCap: Int = 10_000, evictError: Error? = nil,
+                         spotlight: [URL]? = nil) -> ICloudDriveCleaner {
         ICloudDriveCleaner(
             home: home,
             facts: { [unowned self] url in
@@ -62,7 +64,8 @@ final class ICloudDriveCleanerTests: XCTestCase {
             isKept: { [unowned self] url in self.kept.contains { url.standardizedFileURL.path.hasPrefix($0) } },
             isExcluded: { [unowned self] path in self.excluded.contains { path.hasPrefix($0) } },
             now: { [unowned self] in self.now },
-            entryCap: entryCap)
+            entryCap: entryCap,
+            candidateSearch: { _, _ in spotlight })
     }
 
     private func kinds(_ report: ICloudDriveCleaner.Report) -> [String: ICloudDriveCleaner.Kind] {
@@ -174,6 +177,37 @@ final class ICloudDriveCleanerTests: XCTestCase {
         let report = cleaner().scan()
         XCTAssertTrue(report.iCloudDriveMissing)
         XCTAssertEqual(report.findings, [])
+    }
+
+    // MARK: - Spotlight candidates
+
+    func testSpotlightCandidatesAreReadAndClassifiedLikeTheWalk() throws {
+        let big = try file("Setup.dmg", downloaded: false, size: 600 * mb)
+        let local = try file("Local.mov", size: 200 * mb, ubiquitous: false)
+        let report = cleaner(spotlight: [big, local, big]).scan()
+        XCTAssertEqual(report.source, .spotlight)
+        XCTAssertEqual(kinds(report), ["Setup.dmg": .installer], "duplicates and local files are dropped")
+    }
+
+    func testASpotlightCandidateOutsideTheScopeIsIgnored() throws {
+        let outside = try file("Big.mov", in: home.appendingPathComponent("Movies"), size: 300 * mb)
+        XCTAssertEqual(cleaner(spotlight: [outside]).scan().findings, [])
+    }
+
+    func testAFileInsideAPackageFromSpotlightIsIgnored() throws {
+        let package = drive.appendingPathComponent("Deck.key")
+        try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+        facts[package.path] = Facts(isRegularFile: false, isPackage: true, isUbiquitous: true, isDownloaded: true,
+                                    isUploaded: true, allocatedBytes: 0, logicalBytes: 0, modified: nil)
+        let inner = try file("Deck.key/Data/movie.mov", size: 300 * mb)
+        XCTAssertEqual(cleaner(spotlight: [inner]).scan().findings, [])
+    }
+
+    func testWhenSpotlightCannotAnswerTheFoldersAreWalked() throws {
+        try file("Setup.dmg", downloaded: false, size: 600 * mb)
+        let report = cleaner(spotlight: nil).scan()
+        XCTAssertEqual(report.source, .walk)
+        XCTAssertEqual(kinds(report), ["Setup.dmg": .installer])
     }
 
     // MARK: - Remove Download
