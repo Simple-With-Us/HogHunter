@@ -811,6 +811,21 @@ class CallerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_server_maintenance_result(json.dumps(dict(valid, status="ran")))
 
+    def test_parser_accepts_all_current_strategies_including_new_ids(self):
+        valid = self.response()
+        ids = ("package-cache", "rotated-logs", "docker-images", "docker-build-cache",
+               "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived")
+        strategies = [dict(id=strategy, status="skipped", candidate_count=0, removed_count=0,
+                           attempted_count=0) for strategy in ids]
+        parsed = parse_server_maintenance_result(json.dumps(dict(valid, strategies=strategies, candidate_count=0)))
+        self.assertEqual([item["id"] for item in parsed["strategies"]], list(ids))
+        for strategy in ids[4:]:
+            with self.subTest(strategy=strategy):
+                single = [dict(id=strategy, status="skipped", candidate_count=0, removed_count=0,
+                               attempted_count=0)]
+                parsed = parse_server_maintenance_result(json.dumps(dict(valid, strategies=single, candidate_count=0)))
+                self.assertEqual(parsed["strategies"][0]["id"], strategy)
+
     def test_caller_honors_skip_failure_timeout_and_missing_install(self):
         obj = self.engine()
         for code, raw, expected in [(0, json.dumps(self.response()), StepStatus.SKIPPED),
