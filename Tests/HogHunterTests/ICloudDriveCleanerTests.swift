@@ -293,6 +293,83 @@ final class ICloudDriveCleanerTests: XCTestCase {
         XCTAssertEqual(store.selectedBytes, 80 * mb)
     }
 
+    /// A gate a detached scan or removal can block on until the test opens it.
+    private final class Gate: @unchecked Sendable {
+        private let semaphore = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var entered = 0
+        var entries: Int { lock.lock(); defer { lock.unlock() }; return entered }
+        func pass() { lock.lock(); entered += 1; lock.unlock(); semaphore.wait() }
+        func open(_ times: Int = 1) { for _ in 0..<times { semaphore.signal() } }
+    }
+
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool, timeout: TimeInterval = 5) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
+    }
+
+    /// A Stop followed by Rescan must not un-cancel the first scan, and the
+    /// first scan must not write its result over the second's.
+    @MainActor
+    func testACancelledScanStaysCancelledAndWritesNothing() async throws {
+        let gate = Gate()
+        var calls = 0
+        let first = try file("First.mov", size: 80 * mb)
+        let blocking = ICloudDriveCleaner(
+            home: home,
+            facts: { [unowned self] url in self.facts[url.standardizedFileURL.path] ?? Facts(
+                isRegularFile: false, isPackage: false, isUbiquitous: false, isDownloaded: false,
+                isUploaded: false, allocatedBytes: 0, logicalBytes: 0, modified: nil) },
+            evict: { _ in }, isKept: { _ in false }, isExcluded: { _ in false }, now: { [unowned self] in self.now },
+            candidateSearch: { _, _ in
+                calls += 1
+                if calls == 1 { gate.pass() }   // the first scan blocks here
+                return [first]
+            })
+        let store = ICloudCleanerStore(cleaner: blocking)
+        store.scan()
+        await waitUntil { gate.entries == 1 }
+        store.cancel()
+        XCTAssertEqual(store.state, .idle)
+        store.scan()                               // the second scan runs straight through
+        await waitUntil { store.state == .idle && store.report != nil }
+        let secondReport = try XCTUnwrap(store.report)
+        gate.open()                                // let the first scan finish late
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(store.report, secondReport, "the cancelled scan wrote nothing back")
+        XCTAssertEqual(store.state, .idle)
+    }
+
+    /// A removal cancelled while it runs must not reset the state or start a
+    /// scan nobody asked for once it stops.
+    @MainActor
+    func testACancelledRemovalStartsNoScanAndLeavesStateAlone() async throws {
+        let gate = Gate()
+        var searches = 0
+        try file("Big.mov", size: 80 * mb)
+        let blocking = ICloudDriveCleaner(
+            home: home,
+            facts: { [unowned self] url in self.facts[url.standardizedFileURL.path] ?? Facts(
+                isRegularFile: false, isPackage: false, isUbiquitous: false, isDownloaded: false,
+                isUploaded: false, allocatedBytes: 0, logicalBytes: 0, modified: nil) },
+            evict: { _ in gate.pass() },
+            isKept: { _ in false }, isExcluded: { _ in false }, now: { [unowned self] in self.now },
+            candidateSearch: { _, _ in searches += 1; return nil })
+        let store = ICloudCleanerStore(cleaner: blocking)
+        store.setReportForTest(blocking.scan())
+        let searchesBefore = searches
+        for finding in store.report?.findings ?? [] { store.toggle(finding) }
+        store.removeSelectedDownloads()
+        await waitUntil { gate.entries == 1 }
+        store.cancel()
+        gate.open()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(store.state, .idle)
+        XCTAssertEqual(searches, searchesBefore, "no scan was started after the cancelled removal")
+        XCTAssertNil(store.lastSummary, "a cancelled removal's result is not shown")
+    }
+
     func testTheBadgeNamesTheICloudChoice() {
         XCTAssertEqual(CleanTier.badge(tier: .extreme, iCloud: true), "Stays in iCloud")
         XCTAssertEqual(CleanTier.badge(tier: .extreme, iCloud: false), CleanTier.extreme.badge)

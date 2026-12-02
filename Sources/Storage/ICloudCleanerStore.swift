@@ -1,10 +1,16 @@
 import AppKit
 import Foundation
 
-/// Drives the iCloud Cleaner view (HH-250).  The scan runs off the main
+/// Drives the iCloud Cleaner view (HH-251).  The scan runs off the main
 /// thread and only when the owner turns the iCloud choice on; a test, the UI
 /// smoke run and the screenshot run never read real iCloud unless they
 /// inject a cleaner.
+///
+/// Every scan or removal is one operation with its own cancel flag and a
+/// generation number.  Cancelling sets that operation's flag and moves the
+/// generation on, so a later operation can never un-cancel an earlier one,
+/// and an operation whose generation has moved on writes nothing back:  no
+/// state, no count, no report, no follow-up scan.
 @MainActor
 final class ICloudCleanerStore: ObservableObject {
     enum State: Equatable {
@@ -19,10 +25,13 @@ final class ICloudCleanerStore: ObservableObject {
     @Published var showConfirmation = false
     /// Files checked so far in the running scan.
     @Published private(set) var checkedCount = 0
+    @Published private(set) var lastSummary: String?
 
     private let cleaner: ICloudDriveCleaner?
     private var task: Task<Void, Never>?
-    private let cancelFlag = ICloudCancelFlag()
+    private var flag: ICloudCancelFlag?
+    /// Moves on with every new or cancelled operation.
+    private(set) var generation = 0
 
     /// `cleaner` nil means "the live one, when live probes are allowed".
     init(cleaner: ICloudDriveCleaner? = nil, runMode: ApplicationRunMode = .current) {
@@ -39,21 +48,31 @@ final class ICloudCleanerStore: ObservableObject {
         if case .idle = state { scan() }
     }
 
+    /// Starts a new operation:  a fresh flag and the next generation.
+    private func begin(_ newState: State) -> (flag: ICloudCancelFlag, generation: Int) {
+        let fresh = ICloudCancelFlag()
+        flag = fresh
+        generation += 1
+        state = newState
+        return (fresh, generation)
+    }
+
+    private func isCurrent(_ operation: Int) -> Bool { operation == generation }
+
     func scan() {
         guard !isBusy, let cleaner else { return }
-        state = .scanning
         checkedCount = 0
-        cancelFlag.reset()
-        let flag = cancelFlag
+        let (flag, operation) = begin(.scanning)
         task = Task { [weak self] in
             let report = await Task.detached(priority: .utility) {
                 cleaner.scan(isCancelled: { flag.isSet }, progress: { count in
                     Task { @MainActor [weak self] in
-                        if self?.state == .scanning { self?.checkedCount = count }
+                        guard let self, self.isCurrent(operation), self.state == .scanning else { return }
+                        self.checkedCount = count
                     }
                 })
             }.value
-            guard let self, !Task.isCancelled else { return }
+            guard let self, self.isCurrent(operation) else { return }
             self.report = report
             let valid = Set(report.findings.filter(\.canRemoveDownload).map(\.id))
             self.selectedIds = self.selectedIds.intersection(valid)
@@ -61,10 +80,14 @@ final class ICloudCleanerStore: ObservableObject {
         }
     }
 
+    /// Stops the running scan or removal.  A removal stops between files;
+    /// what it already removed stays removed, and its result is not shown.
     func cancel() {
-        cancelFlag.set()
+        flag?.set()
+        flag = nil
         task?.cancel()
         task = nil
+        generation += 1
         if isBusy { state = .idle }
     }
 
@@ -93,14 +116,12 @@ final class ICloudCleanerStore: ObservableObject {
         guard !isBusy, let cleaner else { return }
         let chosen = selectedFindings
         guard !chosen.isEmpty else { return }
-        state = .removing
-        cancelFlag.reset()
-        let flag = cancelFlag
+        let (flag, operation) = begin(.removing)
         task = Task { [weak self] in
             let result = await Task.detached(priority: .utility) {
                 cleaner.removeDownloads(chosen, isCancelled: { flag.isSet })
             }.value
-            guard let self else { return }
+            guard let self, self.isCurrent(operation) else { return }
             self.selectedIds.subtract(chosen.map(\.id))
             self.lastSummary = Self.summary(result)
             self.state = .idle
@@ -108,8 +129,6 @@ final class ICloudCleanerStore: ObservableObject {
             self.scan()
         }
     }
-
-    @Published private(set) var lastSummary: String?
 
     static func summary(_ result: ICloudDriveCleaner.RemoveResult) -> String {
         var parts: [String] = []
@@ -129,11 +148,12 @@ final class ICloudCleanerStore: ObservableObject {
     }
 }
 
-/// A cancellation flag the detached scan can read without hopping actors.
+/// A cancellation flag the detached work can read without hopping actors.
+/// One per operation and never reset, so a new operation cannot un-cancel an
+/// old one.
 private final class ICloudCancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
     var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
     func set() { lock.lock(); value = true; lock.unlock() }
-    func reset() { lock.lock(); value = false; lock.unlock() }
 }
