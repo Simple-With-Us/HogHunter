@@ -17,7 +17,39 @@ import time
 import uuid
 
 VERSION = 1
-STRATEGIES = ("package-cache", "rotated-logs", "docker-images", "docker-build-cache")
+STRATEGIES = ("package-cache", "rotated-logs", "docker-images", "docker-build-cache",
+              "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived")
+DOCKER_STRATEGIES = ("docker-images", "docker-build-cache")
+# Shallow single-directory file strategies: directory, filename pattern, age
+# floor in seconds, and name fragments that are never eligible.  Age floors
+# for the strategies ported in HH-241 are chosen defaults at least as strict
+# as the pre-existing file strategies (seven days; thirty for archived
+# journals, matching rotated-logs); the orphan host script they replace was
+# not readable from the repo, so its exact thresholds are not claimed here.
+FILE_SPECS = {
+    "package-cache": ("/var/cache/apt/archives", r"[A-Za-z0-9_.+%~-]+\.deb", 7 * 86400, ()),
+    "rotated-logs": ("/var/log/fleet-backup", r"[A-Za-z0-9_.-]+\.log\.[0-9]+\.gz", 30 * 86400,
+                     ("audit", "auth", "security")),
+    "stale-tmp": ("/tmp", r"[A-Za-z0-9_.+%~-]+", 7 * 86400, ()),
+    "apt-crash": ("/var/crash", r"[A-Za-z0-9_.+~-]+\.crash", 7 * 86400, ()),
+}
+# Bounded-walk file strategies: roots, filename pattern, age floor, maximum
+# directory depth below each root.  Walks never follow symlinks, never enter
+# a directory named node_modules, and stop at WALK_LIMIT visited entries.
+# git tmp_pack files are only eligible inside a .git/objects/pack directory;
+# archived journals are only the rotated ``*.journal~`` files, never an
+# active ``*.journal``; node caches are only the fixed cache roots below,
+# which is what makes the sweep cross-filesystem onto the fleet volume.
+WALK_SPECS = {
+    "git-tmp-pack": (("/mnt/fleet-extra/Code", "/root/Code"), r"tmp_pack_[A-Za-z0-9_.-]+", 7 * 86400, 6),
+    "node-package-cache": (("/root/.npm/_cacache", "/root/.cache/pnpm",
+                            "/root/.local/share/pnpm/store", "/root/.pnpm-store",
+                            "/mnt/fleet-extra/.npm/_cacache", "/mnt/fleet-extra/.cache/pnpm",
+                            "/mnt/fleet-extra/.local/share/pnpm/store", "/mnt/fleet-extra/.pnpm-store"),
+                           r"[A-Za-z0-9_.+%~-]+", 7 * 86400, 8),
+    "journal-archived": (("/var/log/journal",), r"[A-Za-z0-9@_.-]+\.journal~", 30 * 86400, 2),
+}
+WALK_LIMIT = 10000
 DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
 BUILD = DOCKER + ["buildx", "--builder", "default"]
 AGE = 7 * 86400
@@ -188,24 +220,78 @@ class Maintenance:
         return found
 
     def files(self, strategy):
-        directory = self.path("/var/cache/apt/archives" if strategy == "package-cache" else "/var/log/fleet-backup")
+        directory_path, pattern, age, excluded = FILE_SPECS[strategy]
+        directory = self.path(directory_path)
         if not directory.exists() or self.protected(directory):
             return []
-        pattern = r"[A-Za-z0-9_.+%~-]+\.deb" if strategy == "package-cache" else r"[A-Za-z0-9_.-]+\.log\.[0-9]+\.gz"
-        age = AGE if strategy == "package-cache" else 30 * 86400
         candidates = []
         with os.scandir(directory) as entries:
             for i, entry in enumerate(entries):
                 self.check()
                 if i >= LIMIT:
                     raise StopWork("directory inventory limit")
-                if strategy == "rotated-logs" and any(word in entry.name.casefold() for word in ("audit", "auth", "security")):
+                if any(word in entry.name.casefold() for word in excluded):
                     continue
                 if not re.fullmatch(pattern, entry.name):
                     continue
                 s = entry.stat(follow_symlinks=False)
                 if stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and self.clock() - max(s.st_mtime, s.st_ctime) >= age:
                     candidates.append((entry.name, s))
+        return candidates
+
+    def walk_files(self, strategy):
+        """Bounded, symlink-free walk for the cross-directory strategies.
+
+        Candidates are (absolute path string, stat) pairs so removal can
+        revalidate each file in its own parent directory.  A protected or
+        symlinked root or parent refuses that root, never the whole run's
+        other roots; an unreadable directory is skipped, matching the
+        shallow strategies' missing-directory behaviour.
+        """
+        roots, pattern, age, max_depth = WALK_SPECS[strategy]
+        candidates = []
+        visited = 0
+        for root_path in roots:
+            root = self.path(root_path)
+            if not root.exists() or root.is_symlink() or self.protected(root):
+                continue
+            stack = [(root, 0)]
+            while stack:
+                self.check()
+                directory, depth = stack.pop()
+                try:
+                    with os.scandir(directory) as entries:
+                        listing = list(entries)
+                except OSError:
+                    continue
+                for entry in listing:
+                    self.check()
+                    visited += 1
+                    if visited > WALK_LIMIT:
+                        raise StopWork("walk inventory limit")
+                    try:
+                        s = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(s.st_mode):
+                        if (depth < max_depth and not entry.is_symlink()
+                                and entry.name != "node_modules"):
+                            stack.append((Path(entry.path), depth + 1))
+                        continue
+                    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
+                        continue
+                    if not re.fullmatch(pattern, entry.name):
+                        continue
+                    if strategy == "git-tmp-pack" and not (
+                            directory.name == "pack" and directory.parent.name == "objects"
+                            and directory.parent.parent.name == ".git"):
+                        continue
+                    if self.clock() - max(s.st_mtime, s.st_ctime) < age:
+                        continue
+                    if self.protected(directory):
+                        continue
+                    candidates.append((entry.path, s))
+        candidates.sort(key=lambda item: item[0])
         return candidates
 
     @staticmethod
@@ -277,7 +363,7 @@ class Maintenance:
         directory listing; image sizes from one inspect of the exact
         identities; build-cache sizes are only reported when every candidate
         carried a parseable buildx Size."""
-        if strategy in STRATEGIES[:2]:
+        if strategy not in DOCKER_STRATEGIES:
             return sum(int(s.st_size) for _, s in candidates)
         if strategy == "docker-images":
             known = getattr(self, "image_sizes", {})
@@ -317,7 +403,7 @@ class Maintenance:
         return eligible, size
 
     def remove_files(self, strategy, candidates, progress=None):
-        directory = self.path("/var/cache/apt/archives" if strategy == "package-cache" else "/var/log/fleet-backup")
+        directory = self.path(FILE_SPECS[strategy][0])
         if self.protected(directory):
             raise ValueError("directory became protected")
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -347,6 +433,43 @@ class Maintenance:
             if lockfd is not None:
                 os.close(lockfd)
             os.close(fd)
+        return removed
+
+    def remove_walk_files(self, candidates, progress=None):
+        """Unlink walk candidates with the same revalidation as remove_files:
+        unchanged stat tuple, single link, regular file, not open, and no
+        keep marker or symlink on the parent at removal time.  Files are
+        handled through a descriptor of their own parent directory, so a
+        swapped parent symlink cannot redirect the unlink."""
+        active = self.active_files()
+        removed = 0
+        for full_path, before in candidates:
+            self.check()
+            path = Path(full_path)
+            parent, name = path.parent, path.name
+            if self.protected(parent):
+                raise ValueError("directory became protected")
+            try:
+                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError:
+                continue
+            try:
+                try:
+                    after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                    continue
+                if (after.st_dev, after.st_ino) in active or not stat.S_ISREG(after.st_mode) or after.st_nlink != 1:
+                    continue
+                os.unlink(name, dir_fd=fd)
+            finally:
+                os.close(fd)
+            removed += 1
+            self.removed_file_bytes += after.st_size
+            if progress is not None:
+                progress(removed)
         return removed
 
     def append_audit(self, record):
@@ -488,7 +611,7 @@ class Maintenance:
         op.unlink()
         self.lock.rmdir()
 
-    def execute(self, mode="scheduled", strategies=("package-cache", "rotated-logs", "docker-build-cache"), confirm=False, dry_run=False, manual=False):
+    def execute(self, mode="scheduled", strategies=("package-cache", "rotated-logs", "docker-build-cache", "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived"), confirm=False, dry_run=False, manual=False):
         started = self.monotonic()
         before = self.disk()
         result = {"schema_version": VERSION, "tool": "hoghunter-server-maintenance", "mode": mode,
@@ -551,7 +674,12 @@ class Maintenance:
                         "candidate_count": 0, "removed_count": 0, "attempted_count": 0, "reason": "no eligible candidates"}
                 result["strategies"].append(item)
                 try:
-                    candidates = self.files(strategy) if strategy in STRATEGIES[:2] else self.docker_candidates(strategy)
+                    if strategy in FILE_SPECS:
+                        candidates = self.files(strategy)
+                    elif strategy in WALK_SPECS:
+                        candidates = self.walk_files(strategy)
+                    else:
+                        candidates = self.docker_candidates(strategy)
                     item["candidate_count"] = len(candidates)
                     item["inventory_complete"] = True
                     result["candidate_count"] += len(candidates)
@@ -563,8 +691,11 @@ class Maintenance:
                     if not mutating:
                         item.update(status="planned", reason="age-qualified candidates; no changes")
                         continue
-                    if strategy in STRATEGIES[:2]:
+                    if strategy in FILE_SPECS:
                         item["removed_count"] = self.remove_files(strategy, candidates,
+                            progress=lambda count: item.update(removed_count=count))
+                    elif strategy in WALK_SPECS:
+                        item["removed_count"] = self.remove_walk_files(candidates,
                             progress=lambda count: item.update(removed_count=count))
                     else:
                         for identity in candidates:
