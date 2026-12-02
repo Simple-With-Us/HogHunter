@@ -1711,8 +1711,7 @@ private struct CompactActivityLists: View {
 
     private var macColumn: some View {
         activityColumn(
-            title: "Mac", symbol: "laptopcomputer", scope: store.window.rawValue,
-            total: store.rows.count
+            title: "Mac", symbol: "laptopcomputer", scope: store.window.rawValue
         ) {
             Picker("Sort Mac Activity By", selection: $store.sort) {
                 ForEach(HogSort.allCases) { sort in
@@ -1750,7 +1749,7 @@ private struct CompactActivityLists: View {
         let processes = serverRank.sorted(vps.snapshot?.processes ?? [])
         let readingIsStale = vps.isStale || vps.lastReadError != nil
             || CompanionServerStatus.readingState(generatedAt: vps.snapshot?.generatedAtDate, now: .now) != .ok
-        return activityColumn(title: "Server", symbol: "server.rack", total: processes.count) {
+        return activityColumn(title: "Server", symbol: "server.rack") {
             Picker("Sort Server Activity By", selection: $serverRank) {
                 Text("CPU").tag(ServerProcessRank.cpu)
                 Text("Memory").tag(ServerProcessRank.memory)
@@ -1802,7 +1801,7 @@ private struct CompactActivityLists: View {
     }
 
     private func activityColumn<SortControl: View, Rows: View>(
-        title: String, symbol: String, scope: String? = nil, total: Int,
+        title: String, symbol: String, scope: String? = nil,
         @ViewBuilder sortControl: () -> SortControl,
         @ViewBuilder rows: () -> Rows
     ) -> some View {
@@ -1814,12 +1813,6 @@ private struct CompactActivityLists: View {
                     Text(scope).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 3)
-                if total > 0 {
-                    Text(isOverview && total > previewLimit ? "\(previewLimit) of \(total)" : "\(total)")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .accessibilityLabel("\(displayedCount(total)) of \(total) results")
-                }
                 sortControl()
                     .pickerStyle(.segmented)
                     .labelsHidden()
