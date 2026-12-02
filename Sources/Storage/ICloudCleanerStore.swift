@@ -140,7 +140,12 @@ final class ICloudCleanerStore: ObservableObject {
             // A cancelled or superseded removal writes nothing else, so it
             // cannot reset a newer operation's state or summary.
             guard self.isCurrent(operation) else { return }
-            self.selectedIds.subtract(chosen.map(\.id))
+            // A removal that ran to the end clears its choice.  One that was
+            // stopped keeps the files it never reached selected, so Remove
+            // picks up where it left off (Kody review on #430).
+            if !result.stopped {
+                self.selectedIds.subtract(chosen.map(\.id))
+            }
             self.lastSummary = Self.summary(result)
             self.state = .idle
         }
