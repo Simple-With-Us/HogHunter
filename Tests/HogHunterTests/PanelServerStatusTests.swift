@@ -164,22 +164,95 @@ final class PanelServerStatusTests: XCTestCase {
                 VPSProcess(pid: 18, name: "Host Supervisor", startTime: 90, owner: "root", container: nil,
                            cpuPercent: 7, memoryBytes: nil, bootID: "fixture",
                            allowedActions: [], protectionReason: "Host infrastructure")
+            ],
+            // The workload rows are the look every row's menu copies, so the
+            // picture has to show them beside the process rows: one that can
+            // be acted on, and one that is protected.
+            coolify: [
+                VPSCoolifyResource(uuid: "fixture-search", name: "Search Service", container: "search-fixture",
+                                   type: "application", status: "running", cpuPercent: 489,
+                                   memoryBytes: 2_400_000_000, image: nil, startedAt: "2026-12-01T10:00:00Z",
+                                   containerID: String(repeating: "ab", count: 32),
+                                   allowedActions: ["stop", "restart"]),
+                VPSCoolifyResource(uuid: "fixture-proxy", name: "Proxy", container: "proxy-fixture",
+                                   type: "service", status: "running", cpuPercent: nil,
+                                   memoryBytes: nil, image: nil, startedAt: "2026-12-01T10:00:00Z",
+                                   containerID: String(repeating: "cd", count: 32),
+                                   allowedActions: [], protectionReason: "Host infrastructure")
             ]
         )
+        XCTAssertTrue(try XCTUnwrap(snapshot.coolify?.first).can(action: "stop"),
+                      "the reference workload menu must be usable, or the picture proves nothing")
         let maintain = store(withSnapshot: snapshot)
         maintain.vpsStore.setHost("fixture")
         maintain.vpsStore.fetch(force: true)
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(maintain.vpsStore.snapshot?.processes?.count, 3)
+        XCTAssertEqual(maintain.vpsStore.snapshot?.coolify?.count, 2)
 
         // The 860-point dashboard leaves about 646 points after the sidebar and content padding.
-        let size = CGSize(width: 646, height: 460)
+        let size = CGSize(width: 646, height: 560)
         let activity = VPSResourceCardView(store: maintain.vpsStore, section: .activity)
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .background(Color(nsColor: .windowBackgroundColor))
         let image = try XCTUnwrap(bitmap(of: activity, size: size))
         XCTAssertGreaterThanOrEqual(image.pixelsWide, Int(size.width))
         try savePNG(image, named: "hh240-server-activity")
+    }
+
+    /// The Mac's dashboard Activity rows, drawn from hand-built rows so the
+    /// picture always holds each kind: an ordinary process, a protected one
+    /// (lock beside the name, menu still usable), a tamed one, and a history
+    /// row with no live process.  Each ends in the same circled-ellipsis menu
+    /// as the server's rows, and none carries a separate Quit button.
+    func testRenderMacActivityRows() throws {
+        let suite = "hh252-mac-activity-rows-\(UUID().uuidString)"
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let hogStore = HogStore(
+            historyURL: URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("hh252-mac-rows-\(UUID().uuidString).sqlite"),
+            defaults: preferences,
+            maintain: store(withSnapshot: nil),
+            startImmediately: false
+        )
+        XCTAssertFalse(hogStore.tick(), "the render must never start the real sampler")
+
+        // This runner's own key: a live process the rows can name without
+        // touching anything else.  Nothing here runs an action.
+        let me = getpid()
+        let liveKey = ProcessKey(pid: me, startTime: ProcessControl.startTime(me) ?? 1)
+        func row(_ id: String, _ name: String, detail: String, cpu: Double, memory: UInt64,
+                 keys: [ProcessKey], canQuit: Bool, blocked: String? = nil,
+                 isTamed: Bool = false, canTame: Bool = false) -> HogRow {
+            HogRow(id: id, keys: keys, name: name, detail: detail, cpuPercent: cpu, memoryBytes: memory,
+                   peakMemoryBytes: nil, presence: nil, icon: nil, path: nil, isApp: false, isGroup: false,
+                   canQuit: canQuit, quitBlockReason: blocked, isTamed: isTamed, canTame: canTame)
+        }
+        let rows = [
+            row("p-fixture-1", "Code Editor", detail: "Developer tool", cpu: 122, memory: 4_800_000_000,
+                keys: [liveKey], canQuit: true, canTame: true),
+            row("p-fixture-2", "WindowServer", detail: "System process", cpu: 38, memory: 1_200_000_000,
+                keys: [liveKey], canQuit: false, blocked: "system process"),
+            row("p-fixture-3", "Backup Helper", detail: "Background helper", cpu: 15, memory: 900_000_000,
+                keys: [liveKey], canQuit: true, isTamed: true, canTame: true),
+            row("h-fixture-4", "Video Call", detail: "Seen earlier this hour", cpu: 24, memory: 1_500_000_000,
+                keys: [], canQuit: false)
+        ]
+
+        let size = CGSize(width: 646, height: 220)
+        let list = VStack(spacing: 4) {
+            ForEach(rows) { row in
+                HogRowView(row: row, scale: .perCore, coreCount: 12, store: hogStore)
+            }
+        }
+        .padding(8)
+        .frame(width: size.width, height: size.height, alignment: .topLeading)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .defaultAppStorage(preferences)
+        let image = try XCTUnwrap(bitmap(of: list, size: size))
+        XCTAssertGreaterThanOrEqual(image.pixelsWide, Int(size.width))
+        try savePNG(image, named: "hh252-mac-activity-rows")
     }
 
     private func bitmap<V: View>(of view: V, size: CGSize) -> NSBitmapImageRep? {

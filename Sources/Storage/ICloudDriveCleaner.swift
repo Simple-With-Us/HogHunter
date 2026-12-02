@@ -109,6 +109,8 @@ final class ICloudDriveCleaner: @unchecked Sendable {
         var errors: [String]
         /// The findings whose download was removed, by id.
         var removedIds: Set<String> = []
+        /// True when Stop ended the removal before every file was tried.
+        var stopped = false
     }
 
     static let installerExtensions: Set<String> = ["dmg", "pkg", "mpkg", "iso", "xip", "msi", "exe"]
@@ -392,7 +394,7 @@ final class ICloudDriveCleaner: @unchecked Sendable {
     func removeDownloads(_ findings: [Finding], isCancelled: () -> Bool = { false }) -> RemoveResult {
         var result = RemoveResult(removed: 0, bytesFreed: 0, skipped: 0, errors: [])
         for finding in findings {
-            if isCancelled() { result.errors.append("Stopped before every download was removed."); break }
+            if isCancelled() { result.stopped = true; break }
             guard isInScope(finding.url), !isKept(finding.url), !isExcluded(finding.url.standardizedFileURL.path) else {
                 result.skipped += 1
                 continue

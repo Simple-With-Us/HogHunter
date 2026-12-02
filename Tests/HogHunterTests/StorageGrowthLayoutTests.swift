@@ -291,6 +291,42 @@ final class StorageGrowthLayoutTests: XCTestCase {
         try render(overview, size: overviewSize, name: "hh174-overview-populated")
     }
 
+    /// HH-252: the drop-down used to draw history bars whatever the CPU
+    /// History Chart setting said.  It now follows the stored style, read
+    /// from an injected suite so the test never writes UserDefaults.standard.
+    func testQuickViewFollowsTheCpuHistoryChartStyle() async throws {
+        let drives = MountedDriveStore(probe: { [] })
+        await drives.refresh()
+        var images: [String: Data] = [:]
+        var heights: [String: CGFloat] = [:]
+        for style in DashboardCpuChartStyle.allCases {
+            let suite = "hh252-quick-chart-\(UUID().uuidString)"
+            let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { preferences.removePersistentDomain(forName: suite) }
+            preferences.set(style.rawValue, forKey: DashboardCpuChartStyle.preferenceKey)
+            let store = populatedStore(preferences)
+            XCTAssertEqual(store.cpuMinuteHistory.bars(at: store.pulse.sampledAt).compactMap { $0 }.count, 30)
+
+            let quick = NSHostingView(rootView: HogHunterPanel(isQuickView: true, mountedDrives: drives)
+                .environmentObject(store).defaultAppStorage(preferences))
+            quick.appearance = NSAppearance(named: .aqua)
+            let size = quick.fittingSize
+            XCTAssertEqual(size.width, HogHunterPanel.panelWidth, accuracy: 1)
+            XCTAssertLessThanOrEqual(size.height, HogHunterPanel.panelHeight)
+            let name = "hh252-quick-chart-\(style == .line ? "line" : "bars")"
+            try render(quick, size: size, name: name)
+            images[style.rawValue] = try Data(contentsOf: URL(fileURLWithPath: renderDirectory)
+                .appendingPathComponent(name + ".png"))
+            heights[style.rawValue] = size.height
+        }
+        XCTAssertEqual(heights[DashboardCpuChartStyle.line.rawValue] ?? 0,
+                       heights[DashboardCpuChartStyle.historyBars.rawValue] ?? -1, accuracy: 1,
+                       "Switching the chart style must not change the drop-down's height")
+        XCTAssertNotEqual(images[DashboardCpuChartStyle.line.rawValue],
+                          images[DashboardCpuChartStyle.historyBars.rawValue],
+                          "The drop-down must draw the chart style Settings chose")
+    }
+
     func testActivityStageRendersAtMinimumAndGrownSizes() throws {
         let suite = "hh174-activity-layout-\(UUID().uuidString)"
         let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -456,6 +492,11 @@ final class StorageGrowthLayoutTests: XCTestCase {
         return store
     }
 
+    private var renderDirectory: String {
+        ProcessInfo.processInfo.environment["HOGHUNTER_RENDER_DIR"]
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("hh165-render").path
+    }
+
     private func render<V: View>(_ host: NSHostingView<V>, size: CGSize, name: String,
                                  scrollToEnd: Bool = false) throws {
         host.frame = CGRect(origin: .zero, size: size)
@@ -480,8 +521,7 @@ final class StorageGrowthLayoutTests: XCTestCase {
         }
         let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: rep)
-        let directory = ProcessInfo.processInfo.environment["HOGHUNTER_RENDER_DIR"]
-            ?? FileManager.default.temporaryDirectory.appendingPathComponent("hh165-render").path
+        let directory = renderDirectory
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         try XCTUnwrap(rep.representation(using: .png, properties: [:]))
             .write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))

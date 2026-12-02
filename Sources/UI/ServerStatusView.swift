@@ -36,21 +36,20 @@ struct VPSStatusStripView: View {
                     headline(snapshot)
                 } else if store.isLoading {
                     ProgressView().controlSize(.small)
-                    Text("Reading the server…")
+                    Text(HHReadingText.reading)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else if let error = store.errorMessage, !error.isEmpty {
-                    Text("Server unreadable")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.orange)
+                    ContrastChip(text: "Server Unreadable", tone: .caution, size: 10)
+                        .fixedSize()
                         .help(error)
                 } else {
                     // Not reading and nothing to show: a different state from
                     // the reading one, so the strip never looks like it is
                     // working when it is not.
-                    Text("No readings yet")
+                    Text(HHReadingText.none)
                         .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
                 }
 
                 Spacer(minLength: 6)
@@ -88,15 +87,18 @@ struct VPSStatusStripView: View {
     private var trailingTime: some View {
         if let snapshot = store.snapshot {
             if store.isStale {
-                Text("Stale · \(snapshot.relativeTimeString())")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.orange)
-                    .help(staleReason)
-                    .accessibilityValue(staleReason)
+                HStack(spacing: 5) {
+                    HHStaleChip(help: staleReason, size: 9)
+                    Text(snapshot.relativeTimeString())
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .help(staleReason)
+                .accessibilityValue(staleReason)
             } else {
                 Text(snapshot.relativeTimeString())
                     .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -107,7 +109,7 @@ struct VPSStatusStripView: View {
     private var staleReason: String {
         if let line = store.errorMessage?.split(whereSeparator: \.isNewline)
             .map({ $0.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty }) {
-            return "Refresh Failed.\u{00A0}\(line)"
+            return "Refresh failed.\u{00A0} \(line)"
         }
         return "Refresh overdue.\u{00A0} Showing the last successful reading."
     }
@@ -148,7 +150,7 @@ struct VPSStatusStripView: View {
         if let headline = snapshot.headline {
             HStack(spacing: 10) {
                 metric("CPU", store.displayCpuWithSource.cpu.map { String(format: "%.0f%%", $0.pct) } ?? headline.cpuText)
-                metric("RAM", headline.memoryText)
+                metric("Memory", headline.memoryText)
                 metric("Disk", headline.diskText)
                 if let extra = headline.extraDiskText {
                     metric("Extra", extra)
@@ -184,13 +186,16 @@ struct ServerStatusView: View {
     /// card's own instances, for callers outside the panel.
     var control: ServerControl? = nil
     var maintenance: ServerMaintenanceControl? = nil
+    /// The CPU Scale setting, forwarded to the card.
+    var cpuScale: CpuScale = .perCore
 
     var body: some View {
+        // No "Remote Server" line: the page title names the host scope, and
+        // a second and third stacked title only pushed the readings down
+        // (HH-252).
         VStack(alignment: .leading, spacing: 8) {
-            Text("Remote Server")
-                .font(.system(size: 13, weight: .semibold))
-
-            VPSResourceCardView(store: store, section: section, control: control, maintenance: maintenance)
+            VPSResourceCardView(store: store, section: section, control: control, maintenance: maintenance,
+                                cpuScale: cpuScale)
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)

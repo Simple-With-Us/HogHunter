@@ -141,7 +141,9 @@ def scene_problem(scene, text):
         "server-maintenance": ("overview", "activity", "include in mac maintenance", "server maintenance", "package cache"),
         # The scan and run buttons sit below the switch, so this frame leaves the switch out.
         "server-scan": ("overview", "maintenance", "server maintenance", "package cache", "scan server", "run server maintenance"),
-        "mac-settings": ("sampling display", "active refresh when open", "background refresh when closed", "menu bar shows", "show percentage in menu bar", "cpu rows show"),
+        # The General tab's top two sections (Refresh, Menu Bar).  CPU Display
+        # sits below them and may be past the fold of the 460-point window.
+        "mac-settings": ("active refresh when open", "background refresh when closed", "menu bar shows", "show percentage in menu bar", "show hog icon in menu bar"),
     }
     if scene not in required:
         raise ValueError("unknown screenshot scene: " + scene)

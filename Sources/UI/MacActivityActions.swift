@@ -64,6 +64,11 @@ struct MacProcessActions<RowContent: View>: View {
     let store: HogStore
     var presentation: Presentation
     var showSample: ((ProcessSampleReport) -> Void)? = nil
+    /// When set, Quit… and Force Quit… hand the row to the owner's own
+    /// confirmation instead of this row's.  A row inside a list rebuilt
+    /// every tick can drop out of it, and a dialog held by the row would
+    /// close with it; a confirmation held above the list stays open.
+    var requestQuit: ((HogRow) -> Void)? = nil
     @ViewBuilder var rowContent: () -> RowContent
     @State private var pending: PendingAction?
     @State private var isSampling = false
@@ -91,18 +96,23 @@ struct MacProcessActions<RowContent: View>: View {
             rowContent()
             HStack(spacing: 3) {
                 if presentation == .quickView {
-                    Button("Stop…") { pending = PendingAction(action: .quit, row: row) }
+                    Button("Quit…") { askToQuit(.quit) }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                         .disabled(!row.canQuit)
                         .help(row.protectionReason ?? "Ask this Mac process to quit after confirmation")
-                        .accessibilityLabel("Stop \(row.name) on Mac")
+                        .accessibilityLabel("Quit \(row.name) on Mac")
                 }
-                actionMenu
-                    .fixedSize()
-                    .disabled(row.keys.isEmpty && presentation == .quickView)
-                    .accessibilityLabel("Actions for \(row.name) on Mac")
-                    .help(row.protectionReason ?? "Actions for \(row.name) on Mac")
+                // A protected row keeps its menu: Sample, Reveal in Finder
+                // and Copy PID still work there, so protection is a note and
+                // never disables the menu.  Only a quick-view history row,
+                // which has nothing to offer, is disabled.
+                RowActionMenu(accessibilityLabel: "Actions for \(row.name) on Mac",
+                              unavailableReason: menuUnavailableReason,
+                              note: row.protectionReason.map { "Quit is unavailable: \($0)." },
+                              size: presentation == .quickView ? .compact : .regular) {
+                    actionItems(actions: row.allowedActions)
+                }
             }
         }
         .contextMenu {
@@ -146,32 +156,18 @@ struct MacProcessActions<RowContent: View>: View {
         }
     }
 
-    @ViewBuilder
-    private var actionMenu: some View {
-        let menu = Menu {
-            actionItems(actions: row.allowedActions)
-        } label: {
-            if presentation == .activity {
-                Text("Actions")
-            } else {
-                Label("Process Actions", systemImage: "ellipsis.circle")
-                    .labelStyle(.iconOnly)
-            }
-        }
-
-        if presentation == .activity {
-            menu.menuStyle(.borderedButton).controlSize(.small)
-        } else {
-            menu.menuStyle(.borderlessButton)
-        }
+    /// A history row in the quick view has no live process and no Open
+    /// Activity Monitor item, so its menu would be empty.
+    private var menuUnavailableReason: String? {
+        row.keys.isEmpty && presentation == .quickView ? "This row has no live process." : nil
     }
 
     @ViewBuilder
     private func actionItems(actions: [String]) -> some View {
         if !row.keys.isEmpty {
-            Button("Quit…") { pending = PendingAction(action: .quit, row: row) }
+            Button("Quit…") { askToQuit(.quit) }
                 .disabled(!actions.contains("quit"))
-            Button("Force Quit…", role: .destructive) { pending = PendingAction(action: .forceQuit, row: row) }
+            Button("Force Quit…", role: .destructive) { askToQuit(.forceQuit) }
                 .disabled(!actions.contains("force-quit"))
             Divider()
             if row.isTamed {
@@ -191,6 +187,16 @@ struct MacProcessActions<RowContent: View>: View {
         if presentation == .activity {
             if !row.keys.isEmpty { Divider() }
             Button("Open Activity Monitor") { HogActions.openActivityMonitor() }
+        }
+    }
+
+    /// Both quit items confirm first: through the owner's confirmation when
+    /// one was given (it offers Quit and Force Quit), otherwise this row's.
+    private func askToQuit(_ action: Action) {
+        if let requestQuit {
+            requestQuit(row)
+        } else {
+            pending = PendingAction(action: action, row: row)
         }
     }
 

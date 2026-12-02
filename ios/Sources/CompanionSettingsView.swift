@@ -130,8 +130,8 @@ struct MacSettingsView: View {
                 get: { settings.menuBarLabelMode },
                 set: { next in Task { await model.updateSettings(CompanionSettingsUpdateRequest(menuBarLabelMode: next)) } }
             )) {
-                ForEach(CompanionSettingsLimits.menuBarLabelModes, id: \.self) { mode in
-                    Text(mode).tag(mode)
+                ForEach(CompanionSettingsLimits.menuBarLabelModeDisplayOrder, id: \.self) { mode in
+                    Text(CompanionSettingsLimits.menuBarLabelModeTitle(mode)).tag(mode)
                 }
             }
             .disabled(!canEdit || model.isApplyingSettings)

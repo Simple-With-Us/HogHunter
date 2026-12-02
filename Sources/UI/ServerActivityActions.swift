@@ -9,9 +9,11 @@ struct ServerProcessActions: View {
     /// server maintenance run holds the server.  Defaults to a fresh one,
     /// which is never working, for previews.
     @ObservedObject var maintenance: ServerMaintenanceControl = ServerMaintenanceControl()
+    /// Whether the row carries its own Quit… button before the menu, as the
+    /// compact activity columns do.
     var showsStopButton = false
     var readingIsStale = false
-    var showsActionTitle = false
+    var menuSize: RowActionMenuSize = .regular
     var didAct: () -> Void = {}
     var showSample: (ProcessSampleReport) -> Void
     @State private var pending: PendingAction?
@@ -53,19 +55,17 @@ struct ServerProcessActions: View {
     var body: some View {
         HStack(spacing: 3) {
             if showsStopButton {
-                Button("Stop…") { prepare(.quit) }
+                Button("Quit…") { prepare(.quit) }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     .disabled(unavailableReason != nil || !process.can(action: Action.quit.rawValue))
                     .help(unavailableReason ?? process.protectionReason ?? "Ask this server process to quit after confirmation")
-                    .accessibilityLabel("Stop \(process.name) on server")
+                    .accessibilityLabel("Quit \(process.name) on server")
             }
-            actionMenu
-                .fixedSize()
-                .accessibilityLabel("Actions for \(process.name) on the server")
-                .accessibilityHint(unavailableReason ?? "")
-                .disabled(unavailableReason != nil)
-                .help(unavailableReason ?? "Actions for \(process.name) on the server")
+            RowActionMenu(accessibilityLabel: "Actions for \(process.name) on the server",
+                          unavailableReason: unavailableReason, size: menuSize) {
+                actionItems
+            }
         }
         .confirmationDialog(
             "\(pending?.action.title ?? "Change") \(pending?.process.name ?? process.name) On Server?",
@@ -108,40 +108,26 @@ struct ServerProcessActions: View {
     }
 
     @ViewBuilder
-    private var actionMenu: some View {
-        let menu = Menu {
-            Button("Quit…") { prepare(.quit) }.disabled(!process.can(action: Action.quit.rawValue))
-            Button("Force Quit…", role: .destructive) { prepare(.forceQuit) }
-                .disabled(!process.can(action: Action.forceQuit.rawValue))
-            Divider()
-            tameButtons
-            Button("Sample for 3 Seconds") {
-                Task {
-                    guard !busy, !readingIsStale, process.can(action: "sample") else { return }
-                    await control.sample(process: process, host: host)
-                    if let text = control.lastSampleText {
-                        showSample(ProcessSampleReport(
-                            title: "Server Process Sample",
-                            detail: "A three-second kernel-counter reading of \(process.name).\u{00A0} It excludes command arguments and environment values.",
-                            text: text
-                        ))
-                    }
+    private var actionItems: some View {
+        Button("Quit…") { prepare(.quit) }.disabled(!process.can(action: Action.quit.rawValue))
+        Button("Force Quit…", role: .destructive) { prepare(.forceQuit) }
+            .disabled(!process.can(action: Action.forceQuit.rawValue))
+        Divider()
+        tameButtons
+        Button("Sample for 3 Seconds") {
+            Task {
+                guard !busy, !readingIsStale, process.can(action: "sample") else { return }
+                await control.sample(process: process, host: host)
+                if let text = control.lastSampleText {
+                    showSample(ProcessSampleReport(
+                        title: "Server Process Sample",
+                        detail: "A three-second kernel-counter reading of \(process.name).\u{00A0} It excludes command arguments and environment values.",
+                        text: text
+                    ))
                 }
             }
-            .disabled(!process.can(action: "sample"))
-        } label: {
-            if showsActionTitle {
-                Label("Actions", systemImage: "ellipsis")
-            } else {
-                Label("Process Actions", systemImage: "ellipsis.circle")
-                    .labelStyle(.iconOnly)
-            }
         }
-        if showsActionTitle {
-            menu.menuStyle(.borderedButton).controlSize(.small)
-        } else {
-            menu.menuStyle(.borderlessButton)
-        }
+        .disabled(!process.can(action: "sample"))
     }
 
     private func prepare(_ action: Action) {
@@ -216,20 +202,13 @@ struct ServerWorkloadActions: View {
     }
 
     var body: some View {
-        Menu {
+        RowActionMenu(accessibilityLabel: "Actions for \(resource.name) on the server",
+                      unavailableReason: unavailableReason) {
             Button("Stop…", role: .destructive) { prepare(.stop) }
                 .disabled(!resource.can(action: Action.stop.permission))
             Button("Restart…") { prepare(.restart) }
                 .disabled(!resource.can(action: Action.restart.permission))
-        } label: {
-            Label("Workload Actions", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .disabled(unavailableReason != nil)
-        .accessibilityLabel("Actions for \(resource.name) on the server")
-        .accessibilityHint(unavailableReason ?? "")
-        .help(unavailableReason ?? "Actions for \(resource.name) on the server")
         .confirmationDialog(
             "\(pending?.action.rawValue ?? "Change") \(pending?.resource.name ?? resource.name) On Server?",
             isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),

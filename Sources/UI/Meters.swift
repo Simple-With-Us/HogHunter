@@ -147,17 +147,21 @@ struct WrappingHStack: Layout {
 /// A short status label.  System orange and green fail WCAG AA as text, so
 /// the ink and the fill are chosen to stay above 4.5:1 in light and dark.
 struct ContrastChip: View {
-    enum Tone { case neutral, caution, notice }
+    enum Tone { case neutral, caution, notice, critical }
 
     let text: String
     var tone: Tone = .neutral
+    /// The text size.  The compact columns and the flagged-issue badges use
+    /// 8 to 9 points; the padding shrinks with it.
+    var size: CGFloat = 11
 
     var body: some View {
         Text(text)
-            .font(.system(size: 11, weight: .semibold))
+            .font(.system(size: size, weight: .semibold))
+            .lineLimit(1)
             .foregroundStyle(Self.ink(tone))
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
+            .padding(.horizontal, size >= 10 ? 6 : 4)
+            .padding(.vertical, size >= 10 ? 2 : 1)
             .background(Capsule().fill(Self.wash(tone)))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(text)
@@ -182,6 +186,8 @@ struct ContrastChip: View {
         case (.caution, false): return ((1.0, 0.93, 0.82), (0.28, 0.18, 0.08))
         case (.notice, true): return ((0.0, 0.36, 0.16), (0.72, 0.94, 0.78))
         case (.notice, false): return ((0.85, 0.95, 0.89), (0.05, 0.16, 0.09))
+        case (.critical, true): return ((0.60, 0.07, 0.07), (1.0, 0.78, 0.78))
+        case (.critical, false): return ((0.99, 0.89, 0.89), (0.30, 0.07, 0.07))
         }
     }
 }

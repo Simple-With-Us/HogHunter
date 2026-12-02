@@ -33,7 +33,10 @@ final class MenuBarAndStorageLayoutTests: XCTestCase {
         case .success:
             XCTFail("Expected failure for invalid mode")
         case .failure(let err):
-            XCTAssertTrue(err.message.contains("History Bars & %"))
+            // The phone shows this message, so it names the modes the way
+            // both pickers do, not by their stored values.
+            XCTAssertTrue(err.message.contains("History Bars, Live Sparkline, Machine CPU % or Top Hog"))
+            XCTAssertFalse(err.message.contains("& %"))
         }
     }
 

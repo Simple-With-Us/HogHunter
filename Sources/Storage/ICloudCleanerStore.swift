@@ -64,6 +64,8 @@ final class ICloudCleanerStore: ObservableObject {
         checkedCount = 0
         let (flag, operation) = begin(.scanning)
         task = Task { [weak self] in
+            // A scan stopped or superseded before it starts never runs.
+            guard self?.isCurrent(operation) == true, !flag.isSet else { return }
             let report = await Task.detached(priority: .utility) {
                 cleaner.scan(isCancelled: { flag.isSet }, progress: { count in
                     Task { @MainActor [weak self] in
@@ -80,11 +82,13 @@ final class ICloudCleanerStore: ObservableObject {
         }
     }
 
-    /// Stops the running scan or removal.  A removal stops between files;
-    /// what it already removed stays removed and leaves the report, but its
-    /// summary is not shown.
+    /// Stops the running scan or removal.  A scan ends at once.  A removal
+    /// stops between files and stays `.removing` until the file in hand is
+    /// done, so nothing can start beside it; then it reports what it removed
+    /// and that it was stopped, and returns the state to idle itself.
     func cancel() {
         flag?.set()
+        if state == .removing { return }
         flag = nil
         task?.cancel()
         task = nil
@@ -136,7 +140,12 @@ final class ICloudCleanerStore: ObservableObject {
             // A cancelled or superseded removal writes nothing else, so it
             // cannot reset a newer operation's state or summary.
             guard self.isCurrent(operation) else { return }
-            self.selectedIds.subtract(chosen.map(\.id))
+            // A removal that ran to the end clears its choice.  One that was
+            // stopped keeps the files it never reached selected, so Remove
+            // picks up where it left off (Kody review on #430).
+            if !result.stopped {
+                self.selectedIds.subtract(chosen.map(\.id))
+            }
             self.lastSummary = Self.summary(result)
             self.state = .idle
         }
@@ -173,6 +182,9 @@ final class ICloudCleanerStore: ObservableObject {
         }
         if !result.errors.isEmpty {
             parts.append("\(result.errors.count) could not be removed.")
+        }
+        if result.stopped {
+            parts.append("Stopped before every download was removed.")
         }
         return parts.joined(separator: "\u{00A0} ")
     }

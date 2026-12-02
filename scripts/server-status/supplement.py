@@ -461,6 +461,38 @@ def _parse_bytes(text):
         return None
 
 
+def _positive_number(value):
+    """An int or float above zero and finite; never a bool or a string."""
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        return None
+    return value
+
+
+def cpu_limit_cores(entry):
+    """The container's CPU limit in cores, or None when it is unlimited.
+
+    Docker's --cpus sets HostConfig.NanoCpus; --cpu-quota and --cpu-period set
+    the older pair, where a period of 0 means Docker's default of 100000.  An
+    entry from a deployed control policy that predates these fields carries
+    none of them and reads as unlimited, so the row simply has no cap.
+    """
+    nano = _positive_number(entry.get('nano_cpus'))
+    if nano is not None:
+        cores = round(nano / 1e9, 2)
+    else:
+        quota = _positive_number(entry.get('cpu_quota'))
+        if quota is None:
+            return None
+        period = entry.get('cpu_period')
+        if period is None or (type(period) is int and period == 0):
+            period = 100000
+        period = _positive_number(period)
+        if period is None:
+            return None
+        cores = round(quota / period, 2)
+    return cores if cores > 0 else None
+
+
 def coolify_resources(run=subprocess.run):
     """Safe container identity/state metadata, plus numeric Docker statistics."""
     if POLICY is None:
@@ -492,11 +524,15 @@ def coolify_resources(run=subprocess.run):
                 memory = _parse_bytes(usage[1].split('/')[0])
         except ValueError:
             pass
-        rows.append(dict(uuid=entry['id'], name=entry['display_name'], container=entry['container'],
-                         container_id=entry['id'], started_at=entry['started_at'],
-                         type=entry.get('type') or 'standalone', status=entry.get('status') or 'unknown',
-                         cpu_percent=cpu, memory_bytes=memory, allowed_actions=entry['allowed_actions'],
-                         protection_reason=entry['protection_reason']))
+        row = dict(uuid=entry['id'], name=entry['display_name'], container=entry['container'],
+                   container_id=entry['id'], started_at=entry['started_at'],
+                   type=entry.get('type') or 'standalone', status=entry.get('status') or 'unknown',
+                   cpu_percent=cpu, memory_bytes=memory, allowed_actions=entry['allowed_actions'],
+                   protection_reason=entry['protection_reason'])
+        limit = cpu_limit_cores(entry)
+        if limit is not None:
+            row['cpu_limit_cores'] = limit
+        rows.append(row)
     return sorted(rows, key=lambda row: (row['type'], row['name']))
 
 

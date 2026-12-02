@@ -453,10 +453,15 @@ struct VPSCoolifyResource: Codable, Equatable, Sendable, Identifiable {
     let containerID: String?
     let allowedActions: [String]?
     let protectionReason: String?
+    /// The container's CPU limit in cores (Docker's NanoCpus, or its quota
+    /// over its period).  Nil when the workload is unlimited, and from a
+    /// server whose collector predates the field.
+    let cpuLimitCores: Double?
 
     init(uuid: String, name: String, container: String?, type: String, status: String,
          cpuPercent: Double?, memoryBytes: Int64?, image: String?, startedAt: String?,
-         containerID: String? = nil, allowedActions: [String]? = nil, protectionReason: String? = nil) {
+         containerID: String? = nil, allowedActions: [String]? = nil, protectionReason: String? = nil,
+         cpuLimitCores: Double? = nil) {
         self.uuid = uuid
         self.name = name
         self.container = container
@@ -469,6 +474,24 @@ struct VPSCoolifyResource: Codable, Equatable, Sendable, Identifiable {
         self.containerID = containerID
         self.allowedActions = allowedActions
         self.protectionReason = protectionReason
+        self.cpuLimitCores = cpuLimitCores
+    }
+
+    /// How much of its CPU cap the workload is using: 1 is the whole cap.
+    /// Nil without a reading or without a cap.
+    var cpuCapFraction: Double? {
+        guard let cpuPercent, cpuPercent.isFinite, cpuPercent >= 0,
+              let cpuLimitCores, cpuLimitCores.isFinite, cpuLimitCores > 0 else { return nil }
+        return cpuPercent / 100 / cpuLimitCores
+    }
+
+    /// At or above this share of its cap, a workload is throttled or close
+    /// to it, and the row says so.
+    static let atCapFraction = 0.9
+
+    /// Whether the workload is using nearly all the CPU its cap allows.
+    var isAtCpuCap: Bool {
+        (cpuCapFraction ?? 0) >= Self.atCapFraction
     }
 
     func can(action: String) -> Bool {
@@ -493,6 +516,7 @@ struct VPSCoolifyResource: Codable, Equatable, Sendable, Identifiable {
         case containerID = "container_id"
         case allowedActions = "allowed_actions"
         case protectionReason = "protection_reason"
+        case cpuLimitCores = "cpu_limit_cores"
     }
 
     /// Whether the workload is the one thing that is wrong.

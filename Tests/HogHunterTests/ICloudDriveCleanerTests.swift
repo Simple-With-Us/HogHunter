@@ -354,13 +354,17 @@ final class ICloudDriveCleanerTests: XCTestCase {
         XCTAssertEqual(store.state, .idle)
     }
 
-    /// A removal cancelled while it runs must not reset the state or start a
-    /// scan nobody asked for once it stops.
+    /// Stop during a removal ends it between files.  It stays `.removing`
+    /// until the file in hand is done, so nothing can start beside it, then
+    /// says it was stopped, starts no scan, and leaves the evicted file
+    /// cloud-only and the untried one still offered and selected (Kody
+    /// review on #430).
     @MainActor
     func testACancelledRemovalStartsNoScanAndLeavesStateAlone() async throws {
         let gate = Gate()
         var searches = 0
         try file("Big.mov", size: 80 * mb)
+        try file("Setup.dmg", size: 600 * mb)
         let blocking = ICloudDriveCleaner(
             home: home,
             facts: { [unowned self] url in self.facts[url.standardizedFileURL.path] ?? Facts(
@@ -376,16 +380,45 @@ final class ICloudDriveCleanerTests: XCTestCase {
         store.removeSelectedDownloads()
         await waitUntil { gate.entries == 1 }
         store.cancel()
-        gate.open()
+        XCTAssertEqual(store.state, .removing, "a file is still being removed, so nothing else may start")
+        store.scan()
+        XCTAssertEqual(searches, searchesBefore, "no scan starts beside a removal that is stopping")
+        gate.open(2)
+        await waitUntil { store.state == .idle }
+        XCTAssertEqual(gate.entries, 1, "the second file was never tried")
+        XCTAssertEqual(searches, searchesBefore, "no scan was started after the stopped removal")
+        let summary = try XCTUnwrap(store.lastSummary)
+        XCTAssertTrue(summary.hasPrefix("Removed 1 download"), summary)
+        XCTAssertTrue(summary.contains("Stopped before every download was removed."), summary)
+        XCTAssertFalse(summary.contains("could not be removed"), "a stop is not a failure:  \(summary)")
+        // The evicted file is cloud-only now and out of the selection; the
+        // file the stop never reached is still offered and still selected,
+        // so Remove picks up where it left off.
+        let offered = (store.report?.findings ?? []).filter(\.canRemoveDownload)
+        XCTAssertEqual(offered.count, 1, "only the untried file is still offered")
+        XCTAssertEqual(store.selectedIds, Set(offered.map(\.id)), "the untried file stays selected")
+    }
+
+    /// A scan stopped before its task starts never runs (Kody review on #430).
+    @MainActor
+    func testAScanStoppedBeforeItStartsNeverRuns() async throws {
+        var searches = 0
+        try file("Big.mov", size: 80 * mb)
+        let counting = ICloudDriveCleaner(
+            home: home,
+            facts: { [unowned self] url in self.facts[url.standardizedFileURL.path] ?? Facts(
+                isRegularFile: false, isPackage: false, isUbiquitous: false, isDownloaded: false,
+                isUploaded: false, allocatedBytes: 0, logicalBytes: 0, modified: nil) },
+            evict: { _ in },
+            isKept: { _ in false }, isExcluded: { _ in false }, now: { [unowned self] in self.now },
+            candidateSearch: { _, _ in searches += 1; return nil })
+        let store = ICloudCleanerStore(cleaner: counting)
+        store.scan()
+        store.cancel()                           // same main-actor turn:  the task has not started
         try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(searches, 0, "the stopped scan never asked for candidates")
+        XCTAssertNil(store.report)
         XCTAssertEqual(store.state, .idle)
-        XCTAssertEqual(searches, searchesBefore, "no scan was started after the cancelled removal")
-        XCTAssertNil(store.lastSummary, "a cancelled removal's result is not shown")
-        // The file whose download was already removed before the stop is
-        // cloud-only now:  the report and the selection say so.
-        XCTAssertTrue(store.selectedIds.isEmpty, "an evicted file stays out of the selection")
-        XCTAssertFalse((store.report?.findings ?? []).contains { $0.canRemoveDownload },
-                       "an evicted file is no longer offered for removal")
     }
 
     /// Leaving the view stops a scan, never a confirmed removal:  the removal

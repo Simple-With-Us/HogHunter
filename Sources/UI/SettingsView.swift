@@ -158,11 +158,11 @@ private struct GeneralSettingsTab: View {
     @AppStorage(HogStore.Key.showMenuBarIcon) private var showMenuBarIcon: Bool = false
     @AppStorage(HogStore.Key.showMenuBarPercent) private var showMenuBarPercent: Bool = true
     @AppStorage(HogStore.Key.cpuScale) private var cpuScale = CpuScale.perCore.rawValue
-    @AppStorage(DashboardCpuChartStyle.preferenceKey) private var dashboardCpuChartStyle = DashboardCpuChartStyle.line.rawValue
+    @AppStorage(DashboardCpuChartStyle.preferenceKey) private var dashboardCpuChartStyle = DashboardCpuChartStyle.defaultStyle.rawValue
 
     var body: some View {
         Form {
-            Section("Sampling & Display") {
+            Section("Refresh") {
                 Picker("Active Refresh (When Open)", selection: $refreshInterval) {
                     Text("2 Seconds").tag(2.0)
                     Text("3 Seconds").tag(3.0)
@@ -180,25 +180,30 @@ private struct GeneralSettingsTab: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
 
+            Section("Menu Bar") {
                 Picker("Menu Bar Shows", selection: $menuBarLabelMode) {
-                    ForEach(MenuBarLabelMode.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    ForEach(MenuBarLabelMode.pickerOrder) { Text($0.displayLabel).tag($0.rawValue) }
                 }
 
                 Toggle("Show Percentage in Menu Bar", isOn: $showMenuBarPercent)
                 Toggle("Show Hog Icon in Menu Bar", isOn: $showMenuBarIcon)
-                Text("Turn off percentage and icon to show just the sparkline or history bars in the menu bar.\u{00A0} When the icon is off, extra space is saved in crowded menu bars.")
+                Text("Turn off percentage and icon to show just the history bars or live sparkline in the menu bar.\u{00A0} When the icon is off, extra space is saved in crowded menu bars.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
 
-                Picker("Dashboard CPU Chart", selection: $dashboardCpuChartStyle) {
-                    ForEach(DashboardCpuChartStyle.allCases) { Text($0.rawValue).tag($0.rawValue) }
+            Section("CPU Display") {
+                Picker("CPU History Chart", selection: $dashboardCpuChartStyle) {
+                    ForEach(DashboardCpuChartStyle.allCases) { Text($0.displayLabel).tag($0.rawValue) }
                 }
+                .help("How the 30-minute CPU history draws in the drop-down, the dashboard and the server card.\u{00A0} The menu bar has its own setting.")
 
-                Picker("CPU Rows Show", selection: $cpuScale) {
+                Picker("CPU Scale", selection: $cpuScale) {
                     ForEach(CpuScale.allCases) {
-                        Text($0.displayLabel(coreCount: store.pulse.coreCount)).tag($0.rawValue)
+                        Text($0.pickerLabel).tag($0.rawValue)
                     }
                 }
                 Text(scaleExplanation)
@@ -212,13 +217,14 @@ private struct GeneralSettingsTab: View {
     }
 
     private var scaleExplanation: String {
-        let cores = max(1, store.pulse.coreCount)
-        switch CpuScale(rawValue: cpuScale) ?? .perCore {
-        case .perCore:
-            return "Per Core matches Activity Monitor: 100% is one core fully busy, so one row can read \(100 * cores)%."
-        case .machineShare:
-            return "Per Machine divides every row by all \(cores) cores, so 100% means the whole machine and one row never exceeds 100%."
-        }
+        let vps = store.maintain.vpsStore
+        let serverCores = vps.snapshot?.cpu?.cores ?? 0
+        return CpuScale.explanation(
+            CpuScale(rawValue: cpuScale) ?? .perCore,
+            macCores: store.pulse.coreCount,
+            serverCores: serverCores > 0 ? serverCores : nil,
+            hasServer: !vps.configuredHost.isEmpty
+        )
     }
 }
 
@@ -474,7 +480,7 @@ private struct AutomaticCleanupSettingsSection: View {
     }
 
     private func hourLabel(_ hours: Double) -> String {
-        hours == 1 ? "1 hour" : "\(hours.formatted()) hours"
+        hours == 1 ? "1 Hour" : "\(hours.formatted()) Hours"
     }
 
     var body: some View {
@@ -501,7 +507,7 @@ private struct AutomaticCleanupSettingsSection: View {
                     set: { value in edit { $0.requireIdleMinutes = value } }
                 )) {
                     ForEach(Array(Set([0.0, 5, 15, 30, 60, regimen.requireIdleMinutes])).sorted(), id: \.self) {
-                        Text($0 == 0 ? "No minimum" : "\($0.formatted()) minutes").tag($0)
+                        Text($0 == 0 ? "No Minimum" : "\($0.formatted()) Minutes").tag($0)
                     }
                 }
                 Toggle("Skip During Builds", isOn: Binding(
@@ -522,12 +528,12 @@ private struct AutomaticCleanupSettingsSection: View {
                         set: { value in edit { $0.emptyTrashBelowGB = value } }
                     )) {
                         ForEach(Array(Set([15.0, 25, 40, 60, 80, threshold])).sorted(), id: \.self) {
-                            Text("\($0.formatted()) GB free").tag($0)
+                            Text("\($0.formatted()) GB Free").tag($0)
                         }
                     }
                     Text(trashExcluded
                          ? "Trash is excluded in Settings → Cleaner, so scheduled cleanup will skip it."
-                         : "Only a scheduled cleanup can empty the Trash. When its conditions are met, items are permanently deleted. Run Now does not empty it.")
+                         : "Only a scheduled cleanup can empty the Trash.\u{00A0} When its conditions are met, items are permanently deleted.\u{00A0} Run Now does not empty it.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
@@ -1132,7 +1138,7 @@ private struct PairingCodeField: View {
 // MARK: - About Tab
 
 private struct AboutSettingsTab: View {
-    // Sparkle self-update state.  Observing keeps "Automatic updates" and the
+    // Sparkle self-update state.  Observing keeps "Automatic Updates" and the
     // check button in step with the updater without touching HogStore.
     @ObservedObject private var updater = AppUpdater.shared
 
@@ -1156,11 +1162,12 @@ private struct AboutSettingsTab: View {
                 }
                 .padding(.vertical, 4)
 
-                // Storage and Network are tabs of the menu bar panel now, not
-                // windows of their own, so there is nothing to link to.
+                // Storage, Network and Maintenance are pages of the Dashboard
+                // window (its sidebar), not windows of their own; the menu bar
+                // drop-down has no tabs.
                 Button("Open Activity Monitor") { HogActions.openActivityMonitor() }
                     .buttonStyle(.link)
-                Text("Storage and Network are tabs in the menu bar panel.")
+                Text("Storage, Network and Maintenance are pages in the Dashboard window.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -1171,12 +1178,12 @@ private struct AboutSettingsTab: View {
             // Off and explains why.
             Section("Software Update") {
                 HStack {
-                    Text("Automatic updates")
+                    Text("Automatic Updates")
                     Spacer(minLength: 0)
                     Text(updater.availability.summary)
                         .foregroundStyle(.secondary)
                 }
-                Button("Check For Updates…") { updater.checkForUpdates() }
+                Button("Check for Updates…") { updater.checkForUpdates() }
                     .disabled(!updater.canCheckForUpdates)
             }
         }
@@ -1215,7 +1222,7 @@ private struct AlertsSection: View {
             .disabled(!enabled)
 
             Stepper(value: $sustainedMinutes, in: 1...30) {
-                Text("For \(sustainedMinutes) \(sustainedMinutes == 1 ? "minute" : "minutes")")
+                Text("For \(sustainedMinutes) \(sustainedMinutes == 1 ? "Minute" : "Minutes")")
             }
             .disabled(!enabled)
 

@@ -742,12 +742,31 @@ struct DashboardView: View {
         return max(1, digits ?? 1)
     }
 
-    /// The same words Settings > General shows on the Mac.
+    /// Written in the spirit of the Mac's `CpuScale.explanation`, which
+    /// this target does not compile: each row divides by its own machine's
+    /// cores, so Mac rows use this Mac's count and server rows the server's.
+    /// The server's count is left out while it is unknown, and then server
+    /// rows stay per core, which Per Machine says when a server is set up.
     private var scaleExplanation: String {
-        if isMachineScale {
-            return "Per Machine divides every row by all \(coreCount) cores, so 100% means the whole machine and one row never exceeds 100%."
+        var serverCores: Int? = nil
+        if let cores = snapshot.server?.cpu?.cores, cores > 0 {
+            serverCores = cores
         }
-        return "Per Core matches Activity Monitor: 100% is one core fully busy, so one row can read \(100 * coreCount)%."
+        var hasServer = false
+        if let server = snapshot.server, server.resolvedState() != .notConfigured {
+            hasServer = true
+        }
+        let macText = coreCount == 1 ? "1 core" : "\(coreCount) cores"
+        var counts = "this Mac: \(macText)"
+        if let serverCores {
+            counts += serverCores == 1 ? ", server: 1 core" : ", server: \(serverCores) cores"
+        }
+        if isMachineScale {
+            let unknownServer = hasServer && serverCores == nil
+                ? "\u{00A0} Server rows stay per core until the server reports its core count." : ""
+            return "Per Machine divides each row by its own machine’s cores, so 100% means that whole machine (\(counts))." + unknownServer
+        }
+        return "Per Core matches Activity Monitor: 100% is one core fully busy, so one row can read more than 100% (\(counts))."
     }
 
     private static let editOffNote = "Changing exclusions and the Mac's view from iPhone is off.\u{00A0} Turn on Allow iPhone to Change Exclusions & View in Hog Hunter Settings > iPhone on your Mac."

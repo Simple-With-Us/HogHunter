@@ -365,6 +365,25 @@ enum CompanionSettingsLimits {
     static let appearances: [String] = ["System", "Light", "Dark"]
     /// The Mac's menu bar label choices, in the names the Mac uses.
     static let menuBarLabelModes: [String] = ["History Bars & %", "Machine CPU", "Top Hog", "Live Sparkline"]
+    /// The same modes in the order the Mac's Settings picker lists them
+    /// (`MenuBarLabelMode.pickerOrder`), the two charts first.  Display only:
+    /// the route still matches against `menuBarLabelModes`.
+    static let menuBarLabelModeDisplayOrder: [String] = ["History Bars & %", "Live Sparkline", "Machine CPU", "Top Hog"]
+
+    /// What a menu bar mode is called on screen, on the Mac and the iPhone
+    /// alike.  The raw values are stored and travel over the route, so they
+    /// never change; only this label does.  The percentage has its own
+    /// toggle, so "History Bars" no longer says "& %".  A value this build
+    /// does not know is shown as it came.
+    static func menuBarLabelModeTitle(_ raw: String) -> String {
+        switch raw {
+        case "History Bars & %": return "History Bars"
+        case "Live Sparkline": return "Live Sparkline"
+        case "Machine CPU": return "Machine CPU %"
+        case "Top Hog": return "Top Hog"
+        default: return raw
+        }
+    }
     /// Per-core percent, the scale the alert compares against.
     static let alertThresholdRange: ClosedRange<Double> = 100...1000
     static let alertThresholdStep: Double = 50

@@ -180,12 +180,12 @@ struct HogHunterApp: App {
         .defaultSize(width: 540, height: 560)
     }
 
-    /// "Check For Updates…" sits after About in the app menu.  It is greyed
+    /// "Check for Updates…" sits after About in the app menu.  It is greyed
     /// out while Sparkle is busy, and on a build that cannot update itself
     /// (Settings ▸ About says why).
     var commands: some Commands {
         CommandGroup(after: .appInfo) {
-            Button("Check For Updates…") { updater.checkForUpdates() }
+            Button("Check for Updates…") { updater.checkForUpdates() }
                 .disabled(!updater.canCheckForUpdates)
         }
     }

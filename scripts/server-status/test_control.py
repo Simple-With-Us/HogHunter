@@ -189,6 +189,9 @@ class ControlTests(unittest.TestCase):
         self.assertNotIn('Config.Cmd', template)
         self.assertNotIn('.Args', template)
         self.assertNotIn('json .}}', template)
+        # HostConfig is read for the CPU limit only, never wholesale.
+        self.assertNotIn('json .HostConfig}}', template)
+        self.assertEqual(template.count('.HostConfig.'), 3)
 
     def test_unknown_docker_inventory_and_non_coolify_containers_refused(self):
         self.assertIsNone(module.coolify_containers(lambda a, **_: subprocess.CompletedProcess(a, 1, '', '')))
