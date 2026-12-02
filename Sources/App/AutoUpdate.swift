@@ -100,7 +100,7 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
         }
     }
 
-    /// The "Check For Updates…" command.  An accessory app is never frontmost
+    /// The "Check for Updates…" command.  An accessory app is never frontmost
     /// on its own, so it is activated first or Sparkle's window opens behind
     /// whatever the owner is looking at.
     func checkForUpdates() {

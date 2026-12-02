@@ -420,7 +420,7 @@ struct DiskCleanerView: View {
             Text(volumeCaption)
                 .font(.system(size: 13, weight: .semibold).monospacedDigit())
             ProgressView(value: min(max(volumeUsedFraction, 0), 1))
-                .tint(Severity.forDisk(volumeUsedFraction).color)
+                .tint(HHDiskTint.color(usedFraction: volumeUsedFraction))
             Text(volumeDetail)
                 .font(.system(size: 10).monospacedDigit())
                 .foregroundStyle(.tertiary)

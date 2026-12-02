@@ -1138,7 +1138,7 @@ private struct PairingCodeField: View {
 // MARK: - About Tab
 
 private struct AboutSettingsTab: View {
-    // Sparkle self-update state.  Observing keeps "Automatic updates" and the
+    // Sparkle self-update state.  Observing keeps "Automatic Updates" and the
     // check button in step with the updater without touching HogStore.
     @ObservedObject private var updater = AppUpdater.shared
 
@@ -1162,11 +1162,12 @@ private struct AboutSettingsTab: View {
                 }
                 .padding(.vertical, 4)
 
-                // Storage and Network are tabs of the menu bar panel now, not
-                // windows of their own, so there is nothing to link to.
+                // Storage, Network and Maintenance are pages of the Dashboard
+                // window (its sidebar), not windows of their own; the menu bar
+                // drop-down has no tabs.
                 Button("Open Activity Monitor") { HogActions.openActivityMonitor() }
                     .buttonStyle(.link)
-                Text("Storage and Network are tabs in the menu bar panel.")
+                Text("Storage, Network and Maintenance are pages in the Dashboard window.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -1177,12 +1178,12 @@ private struct AboutSettingsTab: View {
             // Off and explains why.
             Section("Software Update") {
                 HStack {
-                    Text("Automatic updates")
+                    Text("Automatic Updates")
                     Spacer(minLength: 0)
                     Text(updater.availability.summary)
                         .foregroundStyle(.secondary)
                 }
-                Button("Check For Updates…") { updater.checkForUpdates() }
+                Button("Check for Updates…") { updater.checkForUpdates() }
                     .disabled(!updater.canCheckForUpdates)
             }
         }

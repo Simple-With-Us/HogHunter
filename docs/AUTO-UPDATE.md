@@ -10,7 +10,7 @@ Owner ruling, Tue, Sep 29, 2026: every fleet Mac app updates itself seamlessly, 
 4. Every installed copy checks `https://github.com/Simple-With-Us/HogHunter/releases/latest/download/appcast.xml` once an hour, downloads the new ZIP in the background, verifies its EdDSA signature before unpacking it, and checks that it is signed by the same Developer ID team.
 5. As soon as Hog Hunter is not the frontmost app (for a menu-bar app, nearly always), `AppUpdater` installs the update and relaunches.  If the owner is using Hog Hunter at that moment, the install waits until they switch away.
 
-Settings ▸ About shows "Automatic updates: On" and a **Check For Updates…** button.  The same command is in the app menu.
+Settings ▸ About shows "Automatic Updates: On" and a **Check for Updates…** button.  The same command is in the app menu.
 
 The iOS companion ships on the same trigger: `.github/workflows/ios-testflight.yml` archives and uploads to TestFlight on every merge to `main` that touches the iOS native tree (`ios/**`, `project.yml`, and the shared Mac files the iPhone targets compile), through the fleet ship script.  See `docs/rollouts/2026-10-17-ios-auto-ship.md`.
 
@@ -26,8 +26,8 @@ Sparkle orders updates using `CFBundleVersion` through `<sparkle:version>`; the 
 |---|---|
 | `project.yml` | Sparkle 2 (`https://github.com/sparkle-project/Sparkle`, from 2.10.0) as an xcodegen package dependency of the `HogHunter` Mac target only. |
 | `Sources/App/AutoUpdate.swift` | `AutoUpdateAvailability` (should this build run Sparkle at all) and `AppUpdater` (owns `SPUStandardUpdaterController`, installs as soon as the app is idle). |
-| `Sources/App/HogHunterApp.swift` | Starts the updater first thing at launch, adds **Check For Updates…** to the app menu. |
-| `Sources/UI/SettingsView.swift` | Settings ▸ About shows "Automatic updates: On/Off · reason" and the check button. |
+| `Sources/App/HogHunterApp.swift` | Starts the updater first thing at launch, adds **Check for Updates…** to the app menu. |
+| `Sources/UI/SettingsView.swift` | Settings ▸ About shows "Automatic Updates: On/Off · reason" and the check button. |
 | `Tests/HogHunterTests/AutoUpdateTests.swift` | The availability gate. |
 | `scripts/mac-release-build.sh` | xcodegen + xcodebuild an Apple Silicon Release, embed and assert `Sparkle.framework`, write the Sparkle Info.plist keys, sign inside-out, run `codesign --verify --deep --strict`, notarize with an App Store Connect API key when `NOTARY_KEY_*` are set, and run `spctl --assess` on the stapled app and DMG. |
 | `scripts/make_appcast.sh` | Runs Sparkle's `generate_appcast` over one archive and checks the result: one item, EdDSA-signed, pointing at the right URL. |

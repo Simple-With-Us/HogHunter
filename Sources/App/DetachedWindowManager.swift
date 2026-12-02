@@ -11,7 +11,7 @@ final class DetachedWindowManager {
 
     private init() {}
 
-    enum Destination { case activity, cleaner }
+    enum Destination { case activity, cleaner, drives }
     @Published private(set) var destination: Destination?
 
     /// Opens or brings forward the dashboard without resetting the current page.
@@ -25,6 +25,11 @@ final class DetachedWindowManager {
 
     func openCleaner(store: HogStore) {
         show(store: store, destination: .cleaner)
+    }
+
+    /// Storage › Drives & Folders, for an issue about an external drive.
+    func openDrives(store: HogStore) {
+        show(store: store, destination: .drives)
     }
 
     private func show(store: HogStore, destination: Destination? = nil) {
