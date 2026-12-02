@@ -414,6 +414,17 @@ final class DiskCleanerStore: ObservableObject {
         selectedItemIds.count
     }
 
+    /// True when the selection holds an iCloud file whose clean removes only
+    /// the download (HH-250), so the confirmation can say so.
+    func selectionIncludesICloudDownloads() -> Bool {
+        guard let report else { return false }
+        return report.categories.contains { category in
+            category.items.contains { $0.keepsInCloud && selectedItemIds.contains($0.id) }
+        }
+    }
+
+    static let iCloudConfirmationNote = "iCloud files keep their iCloud copy; only their download is removed from this Mac."
+
     /// True when any selected item's size walk hit its file cap, so the
     /// selected total is a lower bound, not an exact size.
     func selectionIsApproximate() -> Bool { selectionTotals().approximate }

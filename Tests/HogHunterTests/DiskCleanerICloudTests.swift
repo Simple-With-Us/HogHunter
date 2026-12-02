@@ -148,6 +148,25 @@ final class DiskCleanerICloudTests: XCTestCase {
         XCTAssertFalse(result.errors.isEmpty)
     }
 
+    /// The scan never offers a link here, so a link at clean time is a stale
+    /// item.  Its target's children could be iCloud files in Documents; the
+    /// clean must not trash them without asking iCloud.
+    func testAnItemThatBecameALinkIsRefusedAndNothingIsTrashed() async throws {
+        let folder = documents.appendingPathComponent("Project", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 1024).write(to: folder.appendingPathComponent("inside.dat"))
+        let link = documents.appendingPathComponent("survey-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder)
+        var stale = CleanItem(category: .largeAndOldFiles, title: "survey-link", subtitle: "~/Documents/survey-link",
+                              url: link, bytes: 30 << 20, fileCount: 1, lastModified: nil, isSelected: true)
+        stale.keepsInCloud = false
+        let result = await clean(stale, state(ubiquitous: false))
+        XCTAssertEqual(trashed, [])
+        XCTAssertEqual(evicted, [])
+        XCTAssertEqual(result.itemsRemoved, 0)
+        XCTAssertFalse(result.errors.isEmpty)
+    }
+
     func testALocalOnlyFileStillGoesToTheTrash() async {
         let result = await clean(item(keepsInCloud: false), state(ubiquitous: false))
         XCTAssertEqual(trashed, [file])

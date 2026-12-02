@@ -2745,7 +2745,16 @@ final class DiskCleaner: @unchecked Sendable {
             }
 
             do {
-                if item.category == .largeAndOldFiles, !itemIsLink {
+                // The scan never offers a link in this category, so a link at
+                // clean time means the item changed since the scan.  The link
+                // branch below would trash its target's children, which can
+                // be iCloud files in Desktop or Documents, without asking
+                // iCloud; refuse it instead (HH-250 review).
+                if item.category == .largeAndOldFiles, itemIsLink {
+                    errors.append("Skipped \(item.title): it changed into a link since the scan, so it was left in place")
+                    continue
+                }
+                if item.category == .largeAndOldFiles {
                     // Read iCloud again now:  a phone's clean, or a report
                     // older than an iCloud change, reaches this point too.
                     // An iCloud file never goes to the Trash (HH-250).

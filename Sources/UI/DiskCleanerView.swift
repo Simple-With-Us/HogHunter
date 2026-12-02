@@ -127,7 +127,8 @@ struct DiskCleanerView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text(CleanerCopy.confirmationMessage(sizeText: "\(store.selectionIsApproximate() ? "at least " : "")\(HogFormat.memory(store.totalSelectedBytes()))", itemCount: store.totalSelectedItemsCount()))
+            let base = CleanerCopy.confirmationMessage(sizeText: "\(store.selectionIsApproximate() ? "at least " : "")\(HogFormat.memory(store.totalSelectedBytes()))", itemCount: store.totalSelectedItemsCount())
+            Text(store.selectionIncludesICloudDownloads() ? base + "\u{00A0} " + DiskCleanerStore.iCloudConfirmationNote : base)
         }
     }
 
