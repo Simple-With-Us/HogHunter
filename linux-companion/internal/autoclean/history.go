@@ -40,6 +40,15 @@ type CleanupHistoryRecord struct {
 	// raised an alert is recorded even when it reclaimed nothing, so
 	// the alert is visible in the history surface.
 	Alerts []VolumeFinding `json:"alerts,omitempty"`
+	// LiveDatabases carries the watch's live-database exclusions for
+	// this run: large, new volume files classified as live
+	// application databases and NOT alerted on (see IsLiveDatabase).
+	// Recorded so an exclusion is auditable, never silent.  Unlike
+	// Alerts, an exclusion alone never forces a history row — a live
+	// database is large and fresh on every run, so forcing a row
+	// would write one every run; the exclusions ride along on rows
+	// written for other reasons.
+	LiveDatabases []VolumeFinding `json:"live_databases,omitempty"`
 	// BackupsRetentionBytes is the total size of the local backup
 	// roots at this run — the structural-creep line, recorded so the
 	// retention total's growth is visible across runs.

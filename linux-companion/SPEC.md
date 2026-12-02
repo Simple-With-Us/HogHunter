@@ -535,7 +535,24 @@ Design, implemented in `internal/autoclean`:
   over 5 GiB modified in the last 24 hours and surfaces them in the
   run summary, the audit log, and the history record — a file like the
   21.3 GB repair snapshot gets a human decision instead of being
-  discovered at 93% used.  The backups-retention line states each
+  discovered at 93% used.  A candidate the probes prove is a live
+  database does not alert: for candidate files only, the scan reads
+  the first 16 bytes for the SQLite magic and checks for live WAL
+  sidecars (a -shm with a fresh mtime, or a non-empty -wal with a
+  fresh mtime) or an open handle held by any process (host paths
+  through /proc/*/fd, so container processes count).  A repair
+  snapshot is also a SQLite file, but it has no live sidecars and no
+  open handle once the repair exits, so it keeps alerting — the
+  header alone never excludes.  Exclusions are recorded in the run
+  summary and history (`live_databases`) and audit-logged, never
+  silent; they never force a history row on their own, because a
+  live database is large and fresh on every run.  Failure modes: a
+  copy made together with the live sidecars, or a stray SQLite file
+  a human has open in a viewer during the scan, is wrongly excluded
+  for that run (it alerts again once closed); a live SQLite database
+  in rollback-journal mode with no connection open at the scan
+  instant, and any live non-SQLite monolith, keep alerting.
+  Ambiguity always resolves to alerting.  The backups-retention line states each
   backup root's total size in every run's output, so the structural
   growth of the local retention copies (52 GB on 2026-11-21) is
   visible instead of silent.

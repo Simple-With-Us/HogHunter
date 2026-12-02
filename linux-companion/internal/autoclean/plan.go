@@ -389,6 +389,23 @@ type VolumeFileEntry struct {
 	ModTime time.Time
 	Regular bool
 	Symlink bool
+
+	// Live-database probe fields, filled by the runner's probe pass
+	// for alert candidates only (regular files over the threshold
+	// with an in-window mtime); every other entry leaves them zero.
+	// SQLiteHeader is true when the file's first 16 bytes are the
+	// SQLite magic.  Wal* and Shm* describe the file's own -wal and
+	// -shm sidecars.  OpenByProcess is true when some process on the
+	// host held the file open at scan time.  IsLiveDatabase combines
+	// them; the zero value means "no evidence of a live database",
+	// which is the alerting side of every ambiguity.
+	SQLiteHeader  bool
+	WalPresent    bool
+	WalSize       int64
+	WalModTime    time.Time
+	ShmPresent    bool
+	ShmModTime    time.Time
+	OpenByProcess bool
 }
 
 // VolumeFinding is one large, new file inside a Docker volume.  A
@@ -402,13 +419,80 @@ type VolumeFinding struct {
 	AgeSeconds int64 `json:"age_seconds"`
 }
 
-// FindLargeNewFiles filters the watch inventory to findings: regular
-// files (never symlinks) larger than thresholdBytes whose mtime is
-// inside the window before now.  A future mtime (clock skew on the
-// writer) counts as new.  Findings sort largest first and are capped,
-// so one runaway volume cannot flood the report.
-func FindLargeNewFiles(entries []VolumeFileEntry, thresholdBytes uint64, window time.Duration, now time.Time, maxFindings int) []VolumeFinding {
-	var out []VolumeFinding
+// IsLiveDatabase reports whether a watch candidate is a live
+// application database rather than a stray large file.  The watch's
+// noise problem is a live SQLite database (Socratic Trade's app.db,
+// Usage Monitor's prod.db): the app writes constantly, so its mtime
+// is always seconds old and the size+freshness rule alone alerts on
+// it in every run, drowning the signal the watch exists for — the
+// stray repair snapshot.
+//
+// A candidate is a live database when its content proves it is a
+// SQLite database (the 16-byte "SQLite format 3" header — a name
+// proves nothing) AND it shows a sign of live use:
+//
+//   - WAL sidecars in active use: the -shm file exists with an
+//     in-window mtime (SQLite maintains it only while a WAL-mode
+//     database is open), or the -wal file exists, is non-empty, and
+//     has an in-window mtime; or
+//   - a process on the host held the file open at scan time (the
+//     scan matches host paths through /proc/*/fd — the same
+//     mechanism the stale-temp sweep uses; Docker volume files are
+//     host files, and a container process's descriptor for its
+//     database renders to the host path, verified live against
+//     both databases named above).
+//
+// The header alone never suffices: a repair snapshot or a plain copy
+// of a database is also a SQLite file, and it must keep alerting —
+// it has no live sidecars and, once the copying process exits, no
+// open handle.
+//
+// Failure modes, stated plainly.  Wrongly excluded (a stray goes
+// quiet): a copy made together with the live sidecars (cp of the
+// database, its -wal, and its -shm without -p gives the copies
+// fresh mtimes), or a stray SQLite file a human happens to have
+// open in a viewer during the scan — it alerts again on the next
+// run after they close it.  If a future container runtime renders
+// descriptor paths container-privately, the open-handle signal
+// silently stops firing and the sidecar signal carries the
+// exclusion alone — the composite degrades, it does not invert.
+// Wrongly alerted (noise, never silence):
+// a live SQLite database in rollback-journal mode with no
+// connection open at the scan instant, and any live non-SQLite
+// monolith file.  The asymmetry is deliberate: when the evidence is
+// ambiguous, the watch alerts.  And no exclusion is silent — each
+// one is recorded in the run summary and history (see
+// RunSummary.LiveDatabases), so it stays auditable.
+func IsLiveDatabase(e VolumeFileEntry, window time.Duration, now time.Time) bool {
+	if !e.Regular || e.Symlink || !e.SQLiteHeader {
+		return false
+	}
+	if e.ShmPresent && withinWindow(e.ShmModTime, window, now) {
+		return true
+	}
+	if e.WalPresent && e.WalSize > 0 && withinWindow(e.WalModTime, window, now) {
+		return true
+	}
+	return e.OpenByProcess
+}
+
+// withinWindow reports whether t is inside the window before now.
+// A future t (clock skew on the writer) counts as inside, matching
+// the watch's treatment of a future file mtime.
+func withinWindow(t time.Time, window time.Duration, now time.Time) bool {
+	return now.Sub(t) <= window
+}
+
+// ClassifyLargeNewFiles partitions the watch inventory into alerts
+// and excluded live databases.  A candidate is a regular file
+// (never a symlink) larger than thresholdBytes whose mtime is
+// inside the window before now; a future mtime (clock skew on the
+// writer) counts as new.  A candidate that IsLiveDatabase
+// classifies as a live database goes to liveDatabases instead of
+// alerts.  Both lists sort largest
+// first and are capped, so one runaway volume cannot flood the
+// report.
+func ClassifyLargeNewFiles(entries []VolumeFileEntry, thresholdBytes uint64, window time.Duration, now time.Time, maxFindings int) (alerts, liveDatabases []VolumeFinding) {
 	for _, e := range entries {
 		if !e.Regular || e.Symlink {
 			continue
@@ -426,23 +510,45 @@ func FindLargeNewFiles(entries []VolumeFileEntry, thresholdBytes uint64, window 
 			// value persists into history JSON and CLI output.
 			age = 0
 		}
-		out = append(out, VolumeFinding{
+		f := VolumeFinding{
 			Volume:     e.Volume,
 			Path:       e.Path,
 			Size:       e.Size,
 			AgeSeconds: int64(age.Seconds()),
-		})
+		}
+		if IsLiveDatabase(e, window, now) {
+			liveDatabases = append(liveDatabases, f)
+		} else {
+			alerts = append(alerts, f)
+		}
 	}
+	sortFindings(alerts)
+	sortFindings(liveDatabases)
+	if maxFindings > 0 {
+		if len(alerts) > maxFindings {
+			alerts = alerts[:maxFindings]
+		}
+		if len(liveDatabases) > maxFindings {
+			liveDatabases = liveDatabases[:maxFindings]
+		}
+	}
+	return alerts, liveDatabases
+}
+
+func sortFindings(out []VolumeFinding) {
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Size != out[j].Size {
 			return out[i].Size > out[j].Size
 		}
 		return out[i].Path < out[j].Path
 	})
-	if maxFindings > 0 && len(out) > maxFindings {
-		out = out[:maxFindings]
-	}
-	return out
+}
+
+// FindLargeNewFiles filters the watch inventory to alert findings
+// only — ClassifyLargeNewFiles without the live-database partition.
+func FindLargeNewFiles(entries []VolumeFileEntry, thresholdBytes uint64, window time.Duration, now time.Time, maxFindings int) []VolumeFinding {
+	alerts, _ := ClassifyLargeNewFiles(entries, thresholdBytes, window, now, maxFindings)
+	return alerts
 }
 
 // --- Journal vacuum -------------------------------------------------------
