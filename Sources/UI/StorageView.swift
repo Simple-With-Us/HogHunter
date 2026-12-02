@@ -183,11 +183,6 @@ struct StorageView: View {
             // December 2):  a flexible gap before it and a real inset after.
             Spacer(minLength: 16)
 
-            // The badge belongs to the window's trailing edge, on the
-            // picker's line, not pressed against the picker (owner,
-            // December 2):  a flexible gap before it and a real inset after.
-            Spacer(minLength: 16)
-
             ContrastChip(
                 text: CleanTier.badge(tier: cleanerStore.selectedTier, iCloud: cleanerStore.showsICloud),
                 tone: cleanerStore.selectedTier == .extreme && !cleanerStore.showsICloud ? .caution : .neutral
