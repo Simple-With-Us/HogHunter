@@ -108,6 +108,29 @@ final class StorageCleanerLayoutTests: XCTestCase {
         try savePNG(rep, named: "hh236-storage-cleaner-tab")
     }
 
+    /// HH-250:  the tier badge sits at the trailing edge, and the iCloud
+    /// choice stands apart from the Standard / Extreme picker.  Drawn at the
+    /// panel's content width, Extreme with iCloud off and then iCloud on, plus
+    /// the panel's own Storage header, so the spacing can be checked in the
+    /// runner's screenshots.
+    func testTheCleanerHeaderRendersForTheRunner() throws {
+        let width = HogHunterPanel.contentWidth
+        for (name, tier, iCloud) in [("hh250-cleaner-header-extreme", CleanTier.extreme, false),
+                                     ("hh250-cleaner-header-icloud", CleanTier.standard, true)] {
+            let cleaner = store()
+            cleaner.selectedTier = tier
+            cleaner.showsICloud = iCloud
+            let view = DiskCleanerView(store: cleaner, autoScanOnAppear: false, showInlineTierSelector: true)
+                .frame(width: width, height: 420)
+            try savePNG(bitmap(of: view, size: CGSize(width: width, height: 420)), named: name)
+        }
+        let panel = StorageView(runningBundleIds: { [] }, maintainStore: MaintainStore(), embeddedInPanel: true,
+                                initialTab: .diskCleaner, includesMaintenance: false, autoScanCleaner: false,
+                                showModePicker: false)
+            .frame(width: width, height: 420)
+        try savePNG(bitmap(of: panel, size: CGSize(width: width, height: 420)), named: "hh250-panel-storage-header")
+    }
+
     private func bitmap<V: View>(of view: V, size: CGSize) -> NSBitmapImageRep? {
         let host = NSHostingView(rootView: view)
         host.frame = CGRect(origin: .zero, size: size)

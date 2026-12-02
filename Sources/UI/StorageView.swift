@@ -171,7 +171,12 @@ struct StorageView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 215)
-            .disabled(cleanerStore.isBusy)
+            .disabled(cleanerStore.isBusy || cleanerStore.showsICloud)
+
+            // The iCloud Cleaner is a separate kind of choice, so it stands
+            // apart from the tier picker instead of joining it (HH-250).
+            Spacer().frame(width: ICloudCleanerToggle.gapFromTierPicker)
+            ICloudCleanerToggle(isOn: $cleanerStore.showsICloud, isDisabled: cleanerStore.isBusy)
 
             // The badge belongs to the window's trailing edge, on the
             // picker's line, not pressed against the picker (owner,
@@ -179,8 +184,8 @@ struct StorageView: View {
             Spacer(minLength: 16)
 
             ContrastChip(
-                text: cleanerStore.selectedTier.badge,
-                tone: cleanerStore.selectedTier == .extreme ? .caution : .neutral
+                text: CleanTier.badge(tier: cleanerStore.selectedTier, iCloud: cleanerStore.showsICloud),
+                tone: cleanerStore.selectedTier == .extreme && !cleanerStore.showsICloud ? .caution : .neutral
             )
             .fixedSize()
             .padding(.trailing, Self.badgeTrailingInset)
