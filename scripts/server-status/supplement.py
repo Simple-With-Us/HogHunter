@@ -749,20 +749,21 @@ def supplement(snapshot, home, measure=directory_bytes, inventory=None, services
             pass
     result['devices'] = devices
     directories = {row['path']: row for row in snapshot.get('largest_dirs', [])}
-    measured = set()
+    attempted = set()
     for relative in DIRECTORIES:
         path = home / relative
         directories.pop(str(path), None)
+        attempted.add(str(path))
         size = measure(path)
         if size is not None:
             directories[str(path)] = dict(path=str(path), bytes=size)
-            measured.add(str(path))
     # One row per top-level child of the apps root (lanes, runtime,
     # cli-state, cli, scratch, and any tree added later), so the storage
     # view shows where the apps root's space actually sits instead of only
-    # the lanes.  A child already measured above is not measured twice.
+    # the lanes.  A child already attempted above is not measured twice,
+    # even when that measurement failed.
     for path in apps_root_children(home / 'apps'):
-        if str(path) in measured:
+        if str(path) in attempted:
             continue
         directories.pop(str(path), None)
         size = measure(path)
