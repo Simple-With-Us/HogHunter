@@ -49,6 +49,16 @@ struct HogHunterPanel: View {
         var id: String { rawValue }
     }
 
+    /// The Storage sub-tab after something asks to open Drives.  Leaving
+    /// the cleaner sub-tab mid-clean would destroy its store and cancel the
+    /// clean (see the Storage picker), so only that case keeps its sub-tab
+    /// and the page alone changes.  Any other sub-tab switches: a clean the
+    /// iPhone started runs without the embedded cleaner, and Apps and Drives
+    /// share one Storage view, so neither unmounts a running clean.
+    nonisolated static func subTabOpeningDrives(from current: StorageSubTab, isCleaning: Bool) -> StorageSubTab {
+        current == .clean && isCleaning ? .clean : .drives
+    }
+
     @ObservedObject private var mountedDrives: MountedDriveStore
     @State private var driveReadAttempted = false
     @State private var mountedDrivePage = 0
@@ -227,10 +237,8 @@ struct HogHunterPanel: View {
                 storageSubTab = .clean
                 selectedTab = .storage
             case .drives:
-                // Leaving the cleaner sub-tab mid-clean would destroy its
-                // store and cancel the clean (see the Storage picker), so a
-                // running clean keeps its sub-tab and only the page changes.
-                if store.activeCleanProgress?.isCleaning != true { storageSubTab = .drives }
+                storageSubTab = Self.subTabOpeningDrives(
+                    from: storageSubTab, isCleaning: store.activeCleanProgress?.isCleaning == true)
                 selectedTab = .storage
             }
         }
@@ -447,7 +455,10 @@ struct HogHunterPanel: View {
             .accessibilityLabel("\(scope.title) Activity")
             Button("Storage") {
                 hostScope = scope
-                if scope == .mac, store.activeCleanProgress?.isCleaning != true { storageSubTab = .drives }
+                if scope == .mac {
+                    storageSubTab = Self.subTabOpeningDrives(
+                        from: storageSubTab, isCleaning: store.activeCleanProgress?.isCleaning == true)
+                }
                 selectedTab = .storage
             }
             .accessibilityLabel("\(scope.title) Storage")
@@ -977,7 +988,8 @@ struct HogHunterPanel: View {
                     freeBytes: UInt64(exactly: root.freeBytes),
                     totalBytes: root.estimatedTotalBytes.flatMap { UInt64(exactly: $0) },
                     estimatedTotal: true,
-                    usedFraction: root.freeBytes >= 0 ? root.usedFraction : nil
+                    usedFraction: root.freeBytes >= 0 ? root.usedFraction : nil,
+                    host: .server
                 )
             }
 
@@ -990,7 +1002,8 @@ struct HogHunterPanel: View {
                     freeBytes: UInt64(exactly: extra.freeBytes),
                     totalBytes: extra.estimatedTotalBytes.flatMap { UInt64(exactly: $0) },
                     estimatedTotal: true,
-                    usedFraction: extra.freeBytes >= 0 ? extra.usedFraction : nil
+                    usedFraction: extra.freeBytes >= 0 ? extra.usedFraction : nil,
+                    host: .server
                 )
             }
 
@@ -1006,7 +1019,7 @@ struct HogHunterPanel: View {
 
     private func quickStorageRow(name: String, help: String, icon: String, freeBytes: UInt64?,
                                  totalBytes: UInt64? = nil, estimatedTotal: Bool = false,
-                                 usedFraction: Double?) -> some View {
+                                 usedFraction: Double?, host: HHDiskTint.Host = .mac) -> some View {
         let capacity = capacityAmountsText(freeBytes: freeBytes, totalBytes: totalBytes)
         let amounts = estimatedTotal && totalBytes != nil ? "\(capacity) est." : capacity
         let detail = usedFraction.map { "\(amounts) · \(HogFormat.percent($0)) used" } ?? amounts
@@ -1028,7 +1041,7 @@ struct HogHunterPanel: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
             compactBar(fraction: usedFraction ?? 0,
-                       tint: usedFraction.map { HHDiskTint.color(usedFraction: $0) } ?? .clear, height: 3.5)
+                       tint: usedFraction.map { HHDiskTint.color(usedFraction: $0, host: host) } ?? .clear, height: 3.5)
         }
     }
 
@@ -1609,7 +1622,8 @@ struct HogHunterPanel: View {
                         scale: store.cpuScale,
                         coreCount: store.pulse.coreCount,
                         store: store,
-                        sort: store.sort
+                        sort: store.sort,
+                        requestQuit: { pendingQuit = $0 }
                     )
                 }
             }

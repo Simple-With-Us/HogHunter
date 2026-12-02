@@ -430,7 +430,7 @@ struct VPSResourceCardView: View {
     private func cpuTile(_ cpu: VPSCPU) -> some View {
         HHMetricTile(title: "CPU",
                      value: cpu.pct.isFinite && cpu.pct >= 0 ? String(format: "%.0f%%", cpu.pct) : nil,
-                     caption: "\(cpu.cores) cores · Load \(String(format: "%.2f", cpu.load1))",
+                     caption: "\(HogFormat.coreCount(cpu.cores)) · Load \(String(format: "%.2f", cpu.load1))",
                      help: "Whole-server CPU.\u{00A0} Load is the one-minute load average.") {
             CpuHistoryChartView(history: store.cpuHistory, height: 30)
         }
@@ -471,7 +471,7 @@ struct VPSResourceCardView: View {
                             accessibilityValue: [fraction.map { String(format: "%.0f%% used", $0 * 100) }, caption]
                                 .compactMap { $0 }.joined(separator: ", ")) {
             if let fraction {
-                HHBar(fraction: fraction, tint: HHDiskTint.color(usedFraction: fraction))
+                HHBar(fraction: fraction, tint: HHDiskTint.color(usedFraction: fraction, host: .server))
             }
         }
     }
@@ -596,9 +596,7 @@ struct VPSResourceCardView: View {
     /// A small caution chip for a workload using nearly all the CPU its cap
     /// allows.  Sized to the row's own text, so the row does not grow.
     private func atCapChip(_ resource: VPSCoolifyResource) -> some View {
-        let used = resource.cpuPercent.map { HogFormat.coreAmount($0 / 100) } ?? "—"
-        let cap = resource.cpuLimitCores.map(HogFormat.coreAmount) ?? "—"
-        let detail = "Using about \(used) of the \(cap) cores its limit allows."
+        let detail = HogFormat.atCapDetail(cpuPercent: resource.cpuPercent, limitCores: resource.cpuLimitCores)
         // The shared caution chip: system orange on an orange wash fails
         // AA as text in Light.
         return ContrastChip(text: "At Cap", tone: .caution, size: 9)

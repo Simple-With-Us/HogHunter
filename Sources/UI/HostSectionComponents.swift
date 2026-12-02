@@ -233,19 +233,33 @@ enum HHReadingText {
     static let none = "No reading yet"
 }
 
-/// One disk severity scheme for every disk bar: the thresholds the mounted
-/// drive list, the flagged issues and the phone use (85% and 95%), on the
-/// dashboard's own calm / elevated / hot palette.  Used only on bars and
-/// fills, never on numbers (NumbersStayBlackTests).
+/// One colour palette for every disk bar, the dashboard's calm / elevated /
+/// hot, with each host's own thresholds.  A Mac disk uses the mounted drive
+/// list's and the Mac's flagged issues' 85% and 95%; a server disk uses
+/// `Severity.forDisk`'s 75% and 90%, the thresholds the server's flagged
+/// issues and the phone's server device bars use, so one server disk reads
+/// the same colour on the Mac and the phone.  No alert threshold changes
+/// here.  Used only on bars and fills, never on numbers
+/// (NumbersStayBlackTests).
 enum HHDiskTint {
-    static func severity(usedFraction: Double) -> Severity {
-        guard usedFraction.isFinite else { return .calm }
-        if usedFraction >= 0.95 { return .hot }
-        if usedFraction >= 0.85 { return .elevated }
-        return .calm
+    enum Host {
+        case mac
+        case server
     }
 
-    static func color(usedFraction: Double) -> Color {
-        severity(usedFraction: usedFraction).color
+    static func severity(usedFraction: Double, host: Host = .mac) -> Severity {
+        guard usedFraction.isFinite else { return .calm }
+        switch host {
+        case .server:
+            return Severity.forDisk(usedFraction)
+        case .mac:
+            if usedFraction >= 0.95 { return .hot }
+            if usedFraction >= 0.85 { return .elevated }
+            return .calm
+        }
+    }
+
+    static func color(usedFraction: Double, host: Host = .mac) -> Color {
+        severity(usedFraction: usedFraction, host: host).color
     }
 }

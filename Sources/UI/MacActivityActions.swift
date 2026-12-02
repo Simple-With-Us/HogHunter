@@ -64,6 +64,11 @@ struct MacProcessActions<RowContent: View>: View {
     let store: HogStore
     var presentation: Presentation
     var showSample: ((ProcessSampleReport) -> Void)? = nil
+    /// When set, Quit… and Force Quit… hand the row to the owner's own
+    /// confirmation instead of this row's.  A row inside a list rebuilt
+    /// every tick can drop out of it, and a dialog held by the row would
+    /// close with it; a confirmation held above the list stays open.
+    var requestQuit: ((HogRow) -> Void)? = nil
     @ViewBuilder var rowContent: () -> RowContent
     @State private var pending: PendingAction?
     @State private var isSampling = false
@@ -91,7 +96,7 @@ struct MacProcessActions<RowContent: View>: View {
             rowContent()
             HStack(spacing: 3) {
                 if presentation == .quickView {
-                    Button("Quit…") { pending = PendingAction(action: .quit, row: row) }
+                    Button("Quit…") { askToQuit(.quit) }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                         .disabled(!row.canQuit)
@@ -160,9 +165,9 @@ struct MacProcessActions<RowContent: View>: View {
     @ViewBuilder
     private func actionItems(actions: [String]) -> some View {
         if !row.keys.isEmpty {
-            Button("Quit…") { pending = PendingAction(action: .quit, row: row) }
+            Button("Quit…") { askToQuit(.quit) }
                 .disabled(!actions.contains("quit"))
-            Button("Force Quit…", role: .destructive) { pending = PendingAction(action: .forceQuit, row: row) }
+            Button("Force Quit…", role: .destructive) { askToQuit(.forceQuit) }
                 .disabled(!actions.contains("force-quit"))
             Divider()
             if row.isTamed {
@@ -182,6 +187,16 @@ struct MacProcessActions<RowContent: View>: View {
         if presentation == .activity {
             if !row.keys.isEmpty { Divider() }
             Button("Open Activity Monitor") { HogActions.openActivityMonitor() }
+        }
+    }
+
+    /// Both quit items confirm first: through the owner's confirmation when
+    /// one was given (it offers Quit and Force Quit), otherwise this row's.
+    private func askToQuit(_ action: Action) {
+        if let requestQuit {
+            requestQuit(row)
+        } else {
+            pending = PendingAction(action: action, row: row)
         }
     }
 

@@ -8,8 +8,25 @@ import XCTest
 /// waiting words, and tiles that render on either host.
 final class HostSectionComponentsTests: XCTestCase {
 
-    /// Every disk bar uses the mounted-drive thresholds (85% and 95%), the
-    /// ones the flagged issues and the phone use, on the dashboard palette.
+    /// A server disk bar uses `Severity.forDisk` (75% and 90%), the
+    /// thresholds the server's flagged issues and the phone's server device
+    /// bars use, so a 77% server disk is amber on the Mac as on the phone.
+    func testServerDiskTintUsesTheServersOwnThresholds() {
+        XCTAssertEqual(HHDiskTint.severity(usedFraction: 0.77, host: .server), .elevated,
+                       "a 77% server disk was blue on the Mac and amber on the phone")
+        XCTAssertEqual(HHDiskTint.severity(usedFraction: 0.77, host: .mac), .calm,
+                       "a Mac disk keeps its 85% threshold")
+        for fraction in [0.0, 0.74, 0.75, 0.77, 0.89, 0.9, 0.97, 1.2] {
+            XCTAssertEqual(HHDiskTint.severity(usedFraction: fraction, host: .server), Severity.forDisk(fraction),
+                           "server bars follow Severity.forDisk at \(fraction)")
+        }
+        XCTAssertEqual(HHDiskTint.severity(usedFraction: .nan, host: .server), .calm)
+        XCTAssertEqual(HHDiskTint.color(usedFraction: 0.77, host: .server), Severity.elevated.color,
+                       "one palette on both hosts")
+    }
+
+    /// Every Mac disk bar uses the mounted-drive thresholds (85% and 95%),
+    /// the ones the Mac's flagged issues use, on the dashboard palette.
     func testDiskTintUsesTheMountedDriveThresholds() {
         XCTAssertEqual(HHDiskTint.severity(usedFraction: 0.0), .calm)
         XCTAssertEqual(HHDiskTint.severity(usedFraction: 0.80), .calm,
@@ -22,6 +39,19 @@ final class HostSectionComponentsTests: XCTestCase {
         XCTAssertEqual(MountedDriveUsage(name: "D", path: "/Volumes/D", totalBytes: 100,
                                          availableBytes: 10).severity, .warning,
                        "the drive list's own threshold must stay the one the bars use")
+    }
+
+    /// Opening Drives keeps only a running clean's own cleaner sub-tab.  A
+    /// clean the iPhone started sets the same progress, but Apps and Drives
+    /// share one Storage view, so switching between them never unmounts it.
+    func testOpeningDrivesKeepsOnlyARunningCleansOwnSubTab() {
+        typealias Tab = HogHunterPanel.StorageSubTab
+        XCTAssertEqual(HogHunterPanel.subTabOpeningDrives(from: .clean, isCleaning: true), Tab.clean)
+        XCTAssertEqual(HogHunterPanel.subTabOpeningDrives(from: .clean, isCleaning: false), Tab.drives)
+        XCTAssertEqual(HogHunterPanel.subTabOpeningDrives(from: .apps, isCleaning: true), Tab.drives,
+                       "a phone-started clean must not block Drives from Installed Apps")
+        XCTAssertEqual(HogHunterPanel.subTabOpeningDrives(from: .apps, isCleaning: false), Tab.drives)
+        XCTAssertEqual(HogHunterPanel.subTabOpeningDrives(from: .drives, isCleaning: true), Tab.drives)
     }
 
     /// One set of waiting words on both hosts.

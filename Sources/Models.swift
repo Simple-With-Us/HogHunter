@@ -72,7 +72,8 @@ enum CpuScale: String, CaseIterable, Identifiable {
     /// core, which the sentence says when a server is set up.
     static func explanation(_ scale: CpuScale, macCores: Int, serverCores: Int?, hasServer: Bool) -> String {
         let mac = max(1, macCores)
-        let counts = serverCores.map { "this Mac: \(mac) cores, server: \($0) cores" } ?? "this Mac: \(mac) cores"
+        let counts = serverCores.map { "this Mac: \(HogFormat.coreCount(mac)), server: \(HogFormat.coreCount($0))" }
+            ?? "this Mac: \(HogFormat.coreCount(mac))"
         let unknownServer = hasServer && serverCores == nil
             ? "\u{00A0} Server rows stay per core until the server reports its core count." : ""
         switch scale {
@@ -97,16 +98,12 @@ enum MenuBarLabelMode: String, CaseIterable, Identifiable {
     /// because the companion settings route matches against it.
     static let pickerOrder: [MenuBarLabelMode] = [.historyBars, .sparkline, .machinePercent, .topHogName]
 
-    /// What Settings shows.  The raw values are stored and sent to the
-    /// iPhone, so they never change; only this label does.  The percentage
-    /// has its own toggle, so "History Bars" no longer says "& %".
+    /// What Settings shows, the same words the iPhone's Menu Bar Shows
+    /// picker uses (`CompanionSettingsLimits.menuBarLabelModeTitle`).  The
+    /// raw values are stored and sent to the iPhone, so they never change;
+    /// only this label does.
     var displayLabel: String {
-        switch self {
-        case .historyBars: return "History Bars"
-        case .sparkline: return "Live Sparkline"
-        case .machinePercent: return "Machine CPU %"
-        case .topHogName: return "Top Hog"
-        }
+        CompanionSettingsLimits.menuBarLabelModeTitle(rawValue)
     }
 }
 
@@ -462,7 +459,7 @@ enum HogFormat {
     /// The caption over a list of server CPU numbers.
     static func serverCpuCaption(scale: CpuScale, cores: Int?) -> String {
         guard serverCpuScale(scale, cores: cores) == .machineShare, let cores else { return "CPU per core" }
-        return "CPU share of \(cores) cores"
+        return "CPU share of \(coreCount(cores))"
     }
 
     /// What VoiceOver says for a server CPU number already formatted by
@@ -470,7 +467,7 @@ enum HogFormat {
     /// spoken.
     static func serverCpuSpoken(_ shown: String, scale: CpuScale, cores: Int?) -> String {
         guard serverCpuScale(scale, cores: cores) == .machineShare, let cores else { return "\(shown) of one CPU core" }
-        return "\(shown) of the server’s \(cores) cores"
+        return "\(shown) of the server’s \(coreCount(cores))"
     }
 
     /// The help line on a server CPU number.  It always gives the reading as
@@ -479,12 +476,14 @@ enum HogFormat {
     /// workload's CPU limit, when it has one.
     static func serverCpuHelp(_ perCore: Double?, scale: CpuScale, cores: Int?, limitCores: Double? = nil) -> String? {
         guard let perCore, let shown = serverCpu(perCore, scale: scale, cores: cores) else { return nil }
-        // Below 0.05 cores the rounded count would read "about 0".
+        // Below 0.05 cores the reading says "under 0.1" rather than a
+        // two-decimal figure for a near-idle row; from 0.05 to 0.1 it gives
+        // two decimals ("about 0.07"), and from there one ("about 4.9").
         let busy = perCore < 5 ? "under 0.1" : "about \(coreAmount(perCore / 100))"
         let lead = serverCpuScale(scale, cores: cores) == .machineShare ? "\(shown) of the server" : "\(shown) of one core"
         var detail: String
         if let cores, cores > 0 {
-            detail = "\(busy) of \(cores) cores"
+            detail = "\(busy) of \(coreCount(cores))"
         } else {
             detail = "\(busy) \(busy == "about 1" ? "core" : "cores") busy"
         }
@@ -495,9 +494,32 @@ enum HogFormat {
     }
 
     /// A count of cores to one decimal, without a trailing ".0": "4.9", "6".
+    /// Below 0.1 it keeps two decimals with trailing zeros trimmed ("0.02",
+    /// "0.05"), so a tiny workload cap never prints as "0".
     static func coreAmount(_ cores: Double) -> String {
-        let text = String(format: "%.1f", cores.isFinite ? max(0, cores) : 0)
+        let value = cores.isFinite ? max(0, cores) : 0
+        if value > 0, value < 0.1 {
+            var text = String(format: "%.2f", value)
+            while text.hasSuffix("0") { text.removeLast() }
+            if text.hasSuffix(".") { text.removeLast() }
+            return text
+        }
+        let text = String(format: "%.1f", value)
         return text.hasSuffix(".0") ? String(text.dropLast(2)) : text
+    }
+
+    /// A whole number of cores with its noun: "1 core", "16 cores".
+    static func coreCount(_ count: Int) -> String {
+        count == 1 ? "1 core" : "\(count) cores"
+    }
+
+    /// The help on a workload's At Cap chip: "Using about 0.9 of the 1 core
+    /// its limit allows."  The noun follows the formatted cap, so a cap that
+    /// prints as "1" reads "core".
+    static func atCapDetail(cpuPercent: Double?, limitCores: Double?) -> String {
+        let used = cpuPercent.map { coreAmount($0 / 100) } ?? "—"
+        let cap = limitCores.map(coreAmount) ?? "—"
+        return "Using about \(used) of the \(cap) \(cap == "1" ? "core" : "cores") its limit allows."
     }
 
     /// Binary units labeled GB and MB, like Activity Monitor.  Integer MB

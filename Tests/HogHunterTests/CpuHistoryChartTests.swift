@@ -32,6 +32,23 @@ final class CpuHistoryChartTests: XCTestCase {
                        ["History Bars", "Live Sparkline", "Machine CPU %", "Top Hog"])
     }
 
+    func testTheIPhoneShowsTheMenuBarModesInTheMacsWordsAndOrder() {
+        // The phone's picker lists the Mac's picker order, in the Mac's words,
+        // while the route keeps matching the stored values.
+        XCTAssertEqual(CompanionSettingsLimits.menuBarLabelModeDisplayOrder,
+                       MenuBarLabelMode.pickerOrder.map(\.rawValue))
+        XCTAssertEqual(Set(CompanionSettingsLimits.menuBarLabelModeDisplayOrder),
+                       Set(CompanionSettingsLimits.menuBarLabelModes))
+        XCTAssertEqual(CompanionSettingsLimits.menuBarLabelModes, MenuBarLabelMode.allCases.map(\.rawValue))
+        for mode in MenuBarLabelMode.allCases {
+            XCTAssertEqual(CompanionSettingsLimits.menuBarLabelModeTitle(mode.rawValue), mode.displayLabel)
+        }
+        XCTAssertEqual(CompanionSettingsLimits.menuBarLabelModeTitle("History Bars & %"), "History Bars")
+        XCTAssertEqual(CompanionSettingsLimits.menuBarLabelModeTitle("Machine CPU"), "Machine CPU %")
+        XCTAssertEqual(CompanionSettingsLimits.menuBarLabelModeTitle("Something Newer"), "Something Newer",
+                       "A mode this build does not know is shown as it came")
+    }
+
     func testBothStylesSpeakTheLatestReading() {
         XCTAssertEqual(CpuHistoryChartCopy.accessibilityValue([nil, 12, 47.6, nil]), "Last reading 48%")
         XCTAssertEqual(CpuHistoryChartCopy.accessibilityValue([nil, nil]), "No readings")

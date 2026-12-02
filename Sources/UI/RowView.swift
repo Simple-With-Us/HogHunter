@@ -12,6 +12,9 @@ struct HogRowView: View {
     let coreCount: Int
     let store: HogStore
     var sort: HogSort = .cpu
+    /// Hands Quit… and Force Quit… to the list's owner, whose confirmation
+    /// outlives this row when a refresh drops it from the list.
+    var requestQuit: ((HogRow) -> Void)? = nil
     /// History rows describe a key that may be long gone, so they offer none
     /// of the actions that need a live pid.
     private var isLive: Bool { !row.keys.isEmpty }
@@ -28,7 +31,8 @@ struct HogRowView: View {
     }
 
     var body: some View {
-        MacProcessActions(row: row, store: store, presentation: .activity) {
+        MacProcessActions(row: row, store: store, presentation: .activity,
+                          requestQuit: requestQuit) {
             summary
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(accessibilityLabel)

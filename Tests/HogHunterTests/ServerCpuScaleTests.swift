@@ -56,6 +56,40 @@ final class ServerCpuScaleTests: XCTestCase {
         XCTAssertEqual(HogFormat.coreAmount(4.89), "4.9")
     }
 
+    func testATinyCapNeverPrintsAsZero() {
+        XCTAssertEqual(HogFormat.coreAmount(0.02), "0.02")
+        XCTAssertEqual(HogFormat.coreAmount(0.05), "0.05")
+        XCTAssertEqual(HogFormat.coreAmount(0.0999), "0.1", "rounds up to the one-decimal form, trimmed")
+        XCTAssertEqual(HogFormat.coreAmount(0.1), "0.1")
+        XCTAssertEqual(HogFormat.coreAmount(0.5), "0.5")
+        XCTAssertEqual(HogFormat.coreAmount(0), "0")
+        XCTAssertEqual(HogFormat.coreAmount(.nan), "0")
+        XCTAssertEqual(HogFormat.serverCpuHelp(1, scale: .perCore, cores: 16, limitCores: 0.02),
+                       "1% of one core: under 0.1 of 16 cores, capped at 0.02",
+                       "the busy figure keeps its under 0.1 wording")
+        XCTAssertEqual(HogFormat.serverCpuHelp(7, scale: .perCore, cores: 16),
+                       "7% of one core: about 0.07 of 16 cores")
+        XCTAssertEqual(HogFormat.atCapDetail(cpuPercent: 2, limitCores: 0.02),
+                       "Using about 0.02 of the 0.02 cores its limit allows.")
+    }
+
+    func testOneCoreIsSingular() {
+        XCTAssertEqual(HogFormat.coreCount(1), "1 core")
+        XCTAssertEqual(HogFormat.coreCount(16), "16 cores")
+        XCTAssertEqual(HogFormat.serverCpuCaption(scale: .machineShare, cores: 1), "CPU share of 1 core")
+        XCTAssertEqual(HogFormat.serverCpuSpoken("50%", scale: .machineShare, cores: 1), "50% of the server’s 1 core")
+        XCTAssertEqual(HogFormat.serverCpuHelp(50, scale: .perCore, cores: 1),
+                       "50% of one core: about 0.5 of 1 core")
+        XCTAssertEqual(HogFormat.atCapDetail(cpuPercent: 100, limitCores: 1),
+                       "Using about 1 of the 1 core its limit allows.")
+        XCTAssertEqual(HogFormat.atCapDetail(cpuPercent: 100, limitCores: 1.04),
+                       "Using about 1 of the 1 core its limit allows.", "the noun follows the printed cap")
+        XCTAssertEqual(HogFormat.atCapDetail(cpuPercent: 580, limitCores: 6),
+                       "Using about 5.8 of the 6 cores its limit allows.")
+        XCTAssertEqual(HogFormat.atCapDetail(cpuPercent: nil, limitCores: nil),
+                       "Using about — of the — cores its limit allows.")
+    }
+
     // MARK: - Workload cap
 
     func testTheWorkloadCapDecodesAndAnOlderSnapshotStillDoes() throws {
@@ -108,6 +142,8 @@ final class ServerCpuScaleTests: XCTestCase {
         XCTAssertTrue(unknown.contains(".\u{00A0} Server rows stay per core"))
         let noServer = CpuScale.explanation(.machineShare, macCores: 10, serverCores: nil, hasServer: false)
         XCTAssertFalse(noServer.contains("Server rows"))
+        let oneCore = CpuScale.explanation(.machineShare, macCores: 10, serverCores: 1, hasServer: true)
+        XCTAssertTrue(oneCore.contains("this Mac: 10 cores, server: 1 core)"))
     }
 
     // MARK: - The phone's server rows
