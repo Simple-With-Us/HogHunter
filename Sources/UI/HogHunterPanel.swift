@@ -751,11 +751,9 @@ struct HogHunterPanel: View {
                     .foregroundStyle(.primary)
             }
 
-            if isQuickView {
-                CpuHistoryBarsView(history: store.cpuMinuteHistory, height: 26)
-            } else {
-                DashboardCpuHistoryView(history: store.cpuMinuteHistory, height: 30)
-            }
+            // The drop-down follows the CPU History Chart setting too; it
+            // used to draw bars whatever the setting said (HH-252).
+            CpuHistoryChartView(history: store.cpuMinuteHistory, height: isQuickView ? 26 : 30)
 
             Text(store.hasBaseline
                  ? "\(store.pulse.coreCount) cores · \(HogFormat.percent(store.pulse.cpuPercent / 100)) total"
@@ -806,11 +804,7 @@ struct HogHunterPanel: View {
                 }
             }
 
-            if isQuickView {
-                CpuHistoryBarsView(history: store.maintain.vpsStore.cpuHistory, height: 26)
-            } else {
-                DashboardCpuHistoryView(history: store.maintain.vpsStore.cpuHistory, height: 30)
-            }
+            CpuHistoryChartView(history: store.maintain.vpsStore.cpuHistory, height: isQuickView ? 26 : 30)
 
             if let cpu {
                 Text("\(cpu.cores) cores · Load \(String(format: "%.2f", cpu.load1))")
@@ -1417,7 +1411,7 @@ struct HogHunterPanel: View {
                     .monospacedDigit()
             }
             .font(.system(size: 11))
-            DashboardCpuHistoryView(history: store.cpuMinuteHistory, height: 30)
+            CpuHistoryChartView(history: store.cpuMinuteHistory, height: 30)
             Text("30 min")
                 .font(.system(size: 8))
                 .foregroundStyle(.secondary)

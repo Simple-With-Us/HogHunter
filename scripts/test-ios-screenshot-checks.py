@@ -199,9 +199,9 @@ class SceneChecks(unittest.TestCase):
         self.assertIn("missing intended text", checks.scene_problem("issue-actions", frame.replace("Retry", "")))
 
     def test_clipped_mac_labels_do_not_pass(self):
-        full = "Sampling & Display Active Refresh (When Open) Background Refresh (When Closed) Menu Bar Shows Show Percentage in Menu Bar CPU Scale"
+        full = "Refresh Active Refresh (When Open) Background Refresh (When Closed) Menu Bar Menu Bar Shows Show Percentage in Menu Bar Show Hog Icon in Menu Bar"
         self.assertIsNone(checks.scene_problem("mac-settings", full))
-        clipped = full.replace("Sampling & Display", "g & Display").replace("Active Refresh", "efresh")
+        clipped = full.replace("Show Hog Icon", "w Hog Icon").replace("Active Refresh", "efresh")
         self.assertIn("missing intended text", checks.scene_problem("mac-settings", clipped))
 
     def run_capture(self, root, route_text, failure=None, command_failure=None, blank_frame=False, scene_failures=None, commands_sink=None):

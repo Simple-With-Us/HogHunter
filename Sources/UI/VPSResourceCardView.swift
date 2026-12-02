@@ -374,7 +374,7 @@ struct VPSResourceCardView: View {
                     .font(.system(size: 11, weight: .bold, design: .rounded))
                     .foregroundStyle(.primary)
             }
-            DashboardCpuHistoryView(history: store.cpuHistory, height: 26)
+            CpuHistoryChartView(history: store.cpuHistory, height: 26)
             Text("\(cpu.cores) cores • 1m load: \(String(format: "%.2f", cpu.load1))")
                 .font(.system(size: 10).monospacedDigit())
                 .foregroundStyle(.secondary)
@@ -622,11 +622,11 @@ struct VPSResourceCardView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
-                Text("Rank by")
+                Text("Sort by")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                Picker("Rank Server Processes By", selection: $processRank) {
+                Picker("Sort Server Processes By", selection: $processRank) {
                     Text("CPU").tag(ServerProcessRank.cpu)
                     Text("Memory").tag(ServerProcessRank.memory)
                 }

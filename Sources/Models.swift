@@ -91,6 +91,23 @@ enum MenuBarLabelMode: String, CaseIterable, Identifiable {
     case sparkline = "Live Sparkline"
 
     var id: String { rawValue }
+
+    /// The order the Settings picker lists the modes in: the two charts
+    /// first, as in the CPU History Chart picker.  allCases keeps its order,
+    /// because the companion settings route matches against it.
+    static let pickerOrder: [MenuBarLabelMode] = [.historyBars, .sparkline, .machinePercent, .topHogName]
+
+    /// What Settings shows.  The raw values are stored and sent to the
+    /// iPhone, so they never change; only this label does.  The percentage
+    /// has its own toggle, so "History Bars" no longer says "& %".
+    var displayLabel: String {
+        switch self {
+        case .historyBars: return "History Bars"
+        case .sparkline: return "Live Sparkline"
+        case .machinePercent: return "Machine CPU %"
+        case .topHogName: return "Top Hog"
+        }
+    }
 }
 
 enum AppearanceChoice: String, CaseIterable, Identifiable {
