@@ -22,6 +22,9 @@ struct DiskCleanerView: View {
     var autoScanOnAppear: Bool = true
     var showInlineTierSelector: Bool = false
     @State private var showExclusionsSheet = false
+    /// The iCloud Cleaner's own store (HH-250).  It scans only when the
+    /// iCloud choice is turned on, and never in tests or UI harnesses.
+    @StateObject private var iCloudStore = ICloudCleanerStore()
     /// Startup-volume space, refreshed off the main actor.  Reading
     /// `DiskSpace.current()` in `body` re-ran CacheDelete purgeable
     /// accounting on every redraw and hung the panel on a full disk
@@ -52,6 +55,21 @@ struct DiskCleanerView: View {
     @State private var regimen = CleanRegimen.load().sanitized()
 
     var body: some View {
+        VStack(spacing: 10) {
+            if store.showsICloud {
+                if showInlineTierSelector {
+                    tierSelector
+                }
+                ICloudCleanerView(store: iCloudStore, autoScanOnAppear: autoScanOnAppear && isTabActive)
+            } else {
+                cleanerContent
+            }
+        }
+    }
+
+    /// The Standard / Extreme cleaner:  everything the tab showed before the
+    /// iCloud choice existed.
+    private var cleanerContent: some View {
         VStack(spacing: 10) {
             // One scroll region for the whole tab.  The category list used to
             // live in a ScrollView of its own below the header and the regimen
@@ -171,13 +189,16 @@ struct DiskCleanerView: View {
             }
             .pickerStyle(.segmented)
             .frame(maxWidth: 240)
-            .disabled(isBusy)
+            .disabled(isBusy || store.showsICloud)
+
+            Spacer().frame(width: ICloudCleanerToggle.gapFromTierPicker)
+            ICloudCleanerToggle(isOn: $store.showsICloud, isDisabled: isBusy)
 
             Spacer(minLength: 16)
 
             ContrastChip(
-                text: store.selectedTier.badge,
-                tone: store.selectedTier == .extreme ? .caution : .neutral
+                text: CleanTier.badge(tier: store.selectedTier, iCloud: store.showsICloud),
+                tone: store.selectedTier == .extreme && !store.showsICloud ? .caution : .neutral
             )
             .fixedSize()
             .padding(.trailing, StorageView.badgeTrailingInset)

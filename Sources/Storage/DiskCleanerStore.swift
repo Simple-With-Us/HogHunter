@@ -35,6 +35,10 @@ final class DiskCleanerStore: ObservableObject {
     @Published var showConfirmation: Bool = false
     @Published var selectedTier: CleanTier = .standard
     @Published var acknowledgedExtremeDisclaimer: Bool = false
+    /// The iCloud Cleaner choice beside the tier picker (HH-250).  While it
+    /// is on, the cleaner view shows the iCloud Cleaner instead of the
+    /// category list; the tier and its scan are untouched.
+    @Published var showsICloud: Bool = false
     @Published var exclusions: CleanerExclusions
     /// Where exclusions live.  Tests pass a throwaway suite.
     private let exclusionsDefaults: UserDefaults
