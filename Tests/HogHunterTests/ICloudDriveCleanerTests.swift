@@ -357,7 +357,8 @@ final class ICloudDriveCleanerTests: XCTestCase {
     /// Stop during a removal ends it between files.  It stays `.removing`
     /// until the file in hand is done, so nothing can start beside it, then
     /// says it was stopped, starts no scan, and leaves the evicted file
-    /// cloud-only and the untried one still offered (Kody review on #430).
+    /// cloud-only and the untried one still offered, unselected (Kody review
+    /// on #430).
     @MainActor
     func testACancelledRemovalStartsNoScanAndLeavesStateAlone() async throws {
         let gate = Gate()
@@ -390,11 +391,12 @@ final class ICloudDriveCleanerTests: XCTestCase {
         XCTAssertTrue(summary.hasPrefix("Removed 1 download"), summary)
         XCTAssertTrue(summary.contains("Stopped before every download was removed."), summary)
         XCTAssertFalse(summary.contains("could not be removed"), "a stop is not a failure:  \(summary)")
-        // The evicted file is cloud-only now and out of the selection; the
-        // file the stop skipped is still offered.
+        // The evicted file is cloud-only now; the file the stop skipped is
+        // still offered.  A finished removal clears the selection, stopped
+        // or not, so nothing is removed later without a fresh choice.
         let offered = (store.report?.findings ?? []).filter(\.canRemoveDownload)
         XCTAssertEqual(offered.count, 1, "only the untried file is still offered")
-        XCTAssertEqual(store.selectedIds, Set(offered.map(\.id)), "the untried file stays selected")
+        XCTAssertTrue(store.selectedIds.isEmpty, "a finished removal leaves nothing selected")
     }
 
     /// A scan stopped before its task starts never runs (Kody review on #430).
