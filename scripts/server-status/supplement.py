@@ -80,6 +80,22 @@ INTERPRETED_TOOLS = {'claude', 'muse', 'minimax', 'fleet-cli', 'fleet-listener',
 
 DIRECTORIES = ('Code', 'apps/lanes', '.claude', '.codex', '.config/muse', '.minimax', '.minimax-code', '.npm', '.cache')
 
+
+def apps_root_children(apps_root):
+    """The apps root's top-level child directories, sorted by name.
+
+    The children are enumerated at runtime, not listed, so a new top-level
+    tree under the apps root is measured without a code edit.  A missing or
+    unreadable apps root yields no children: the measurement degrades the
+    way a missing DIRECTORIES entry does, by omitting rows rather than
+    inventing a zero size.
+    """
+    try:
+        return sorted((child for child in apps_root.iterdir() if child.is_dir()),
+                      key=lambda child: child.name)
+    except OSError:
+        return []
+
 # How many processes the snapshot carries, and how many of each owner group.
 PROCESS_LIMIT = 30
 OWNER_GROUPS = ('root', 'jay', 'container')
@@ -733,8 +749,21 @@ def supplement(snapshot, home, measure=directory_bytes, inventory=None, services
             pass
     result['devices'] = devices
     directories = {row['path']: row for row in snapshot.get('largest_dirs', [])}
+    measured = set()
     for relative in DIRECTORIES:
         path = home / relative
+        directories.pop(str(path), None)
+        size = measure(path)
+        if size is not None:
+            directories[str(path)] = dict(path=str(path), bytes=size)
+            measured.add(str(path))
+    # One row per top-level child of the apps root (lanes, runtime,
+    # cli-state, cli, scratch, and any tree added later), so the storage
+    # view shows where the apps root's space actually sits instead of only
+    # the lanes.  A child already measured above is not measured twice.
+    for path in apps_root_children(home / 'apps'):
+        if str(path) in measured:
+            continue
         directories.pop(str(path), None)
         size = measure(path)
         if size is not None:
