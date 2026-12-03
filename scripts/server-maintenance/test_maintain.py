@@ -418,6 +418,8 @@ class MaintenanceTests(unittest.TestCase):
         calls = []
         def runner(argv):
             calls.append(argv)
+            if 'ps' in argv:
+                return 0, ''
             if 'ls' in argv:
                 return 0, '\n'.join(identities)
             if 'inspect' in argv:
@@ -442,6 +444,8 @@ class MaintenanceTests(unittest.TestCase):
             with self.subTest(tags=tags, labels=labels):
                 inspects = []
                 def runner(argv):
+                    if 'ps' in argv:
+                        return 0, ''
                     if 'ls' in argv:
                         return 0, identity
                     self.assertIn('inspect', argv, 'changed image was removed')
@@ -451,7 +455,11 @@ class MaintenanceTests(unittest.TestCase):
                 self.tool.runner = runner
                 result = self.tool.execute('run', ['docker-images'], True)
                 self.assertEqual(result['status'], 'skipped')
-                self.assertEqual(inspects, [identity, identity])
+                # Every inspection named only the exact identity, at scan and
+                # at the removal-time revalidation; a gained tag also makes
+                # the image the retained newest generation of its repository.
+                self.assertGreaterEqual(len(inspects), 2)
+                self.assertEqual(set(inspects), {identity})
     def test_scan_reports_reclaimable_bytes_and_thresholds(self):
         first = self.cache("old.deb")
         second = self.cache("older.deb")
@@ -471,6 +479,8 @@ class MaintenanceTests(unittest.TestCase):
         identities = ['sha256:' + letter * 64 for letter in ('a', 'b')]
         sizes = dict(zip(identities, (2048, 4096)))
         def runner(argv):
+            if 'ps' in argv:
+                return 0, ''
             if 'ls' in argv:
                 return 0, '\n'.join(identities)
             template = argv[argv.index('--format') + 1]
@@ -482,6 +492,82 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(item['candidate_count'], 2)
         self.assertEqual(item['reclaimable_bytes'], 6144)
         self.assertTrue(result['reclaimable_complete'])
+
+    def image_fixture(self, images, containers=()):
+        """A runner serving a fixed image/container inventory.
+
+        images maps an identity letter to (created, tags); containers is a
+        list of identity letters referenced by (stopped or running)
+        containers.  Returns (runner, removed list)."""
+        identities = {letter: 'sha256:' + letter * 64 for letter in images}
+        container_ids = ['%064x' % (index + 1) for index in range(len(containers))]
+        container_images = {container_ids[index]: identities[letter]
+                            for index, letter in enumerate(containers)}
+        removed = []
+        def runner(argv):
+            if 'ps' in argv:
+                return 0, '\n'.join(container_ids)
+            if 'container' in argv:
+                return 0, '\n'.join(json.dumps(container_images[identity]) for identity in argv[argv.index('{{json .Image}}') + 1:])
+            if 'ls' in argv:
+                return 0, '\n'.join(identities.values())
+            if 'rm' in argv:
+                removed.append(argv[-1])
+                return 0, ''
+            created, tags = images[argv[-1].split(':')[1][0]]
+            return 0, json.dumps(dict(created=created, size=1024, tags=tags, labels={}))
+        return runner, removed
+
+    def test_tagged_unused_old_generation_is_selected_and_removed(self):
+        # HH-242: the reclaimable bytes measured on the fleet server were
+        # tagged generations left behind by earlier deployments.
+        runner, removed = self.image_fixture({
+            'a': ('2020-01-01T00:00:00Z', ['app:v1']),
+            'b': ('2020-06-01T00:00:00Z', ['app:v2']),
+        })
+        self.tool.runner = runner
+        result = self.tool.execute('run', ['docker-images'], True)
+        self.assertEqual(result['status'], 'ran')
+        self.assertEqual(removed, ['sha256:' + 'a' * 64])
+        self.assertEqual(result['strategies'][0]['attempted_count'], 1)
+
+    def test_image_referenced_by_any_container_is_never_selected(self):
+        # Both a superseded tagged generation and a dangling image stay
+        # when any container, running or stopped, still references them.
+        runner, removed = self.image_fixture({
+            'a': ('2020-01-01T00:00:00Z', ['app:v1']),
+            'b': ('2020-06-01T00:00:00Z', ['app:v2']),
+            'c': ('2020-01-01T00:00:00Z', []),
+        }, containers=('a', 'c'))
+        self.tool.runner = runner
+        result = self.tool.execute('run', ['docker-images'], True)
+        self.assertEqual(result['status'], 'skipped')
+        self.assertEqual(removed, [])
+        self.assertEqual(result['strategies'][0]['candidate_count'], 0)
+
+    def test_newest_tagged_generation_of_a_repository_is_retained(self):
+        # A lone tagged generation is its repository's newest, so it is
+        # retained however old it is; retention follows creation time, not
+        # the tag name, so a recent generation is retained as the newest
+        # even under an older-looking tag.
+        runner, removed = self.image_fixture({
+            'a': ('2020-01-01T00:00:00Z', ['app:v1']),
+            'b': ('2020-06-01T00:00:00Z', ['solo:latest']),
+        })
+        self.tool.runner = runner
+        result = self.tool.execute('scan', ['docker-images'], manual=True)
+        self.assertEqual(result['strategies'][0]['candidate_count'], 0)
+        recent = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now - 86400))
+        runner, removed = self.image_fixture({
+            'a': (recent, ['app:v1']),
+            'b': ('2020-06-01T00:00:00Z', ['app:v2']),
+        })
+        self.tool.runner = runner
+        result = self.tool.execute('run', ['docker-images'], True)
+        # The recent generation is the retained newest; only the superseded
+        # 2020 generation is removed, and the recent one is never selected
+        # despite being the older tag name.
+        self.assertEqual(removed, ['sha256:' + 'b' * 64])
 
     def test_build_cache_bytes_report_only_when_every_size_parses(self):
         ids = ['abcdef0123', 'fedcba0123']
