@@ -569,6 +569,20 @@ class MaintenanceTests(unittest.TestCase):
         # despite being the older tag name.
         self.assertEqual(removed, ['sha256:' + 'b' * 64])
 
+    def test_multi_tagged_image_is_never_selected(self):
+        # Docker refuses a by-ID removal without force when an image
+        # carries more than one tag reference, so a superseded generation
+        # that also carries a second tag stays, however old it is.
+        runner, removed = self.image_fixture({
+            'a': ('2020-01-01T00:00:00Z', ['app:v1', 'app:old']),
+            'b': ('2020-06-01T00:00:00Z', ['app:v2']),
+        })
+        self.tool.runner = runner
+        result = self.tool.execute('run', ['docker-images'], True)
+        self.assertEqual(result['status'], 'skipped')
+        self.assertEqual(removed, [])
+        self.assertEqual(result['strategies'][0]['candidate_count'], 0)
+
     def test_build_cache_bytes_report_only_when_every_size_parses(self):
         ids = ['abcdef0123', 'fedcba0123']
         records = [dict(ID=i, Reclaimable=True, Mutable=False, Shared=False, Type='regular',
