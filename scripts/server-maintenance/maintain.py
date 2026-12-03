@@ -319,17 +319,18 @@ class Maintenance:
         if self.protected(self.path("/var/lib/docker")):
             return []
         if strategy == "docker-images":
-            code, out = self.runner(DOCKER + ["image", "ls", "--filter", "dangling=true", "--no-trunc", "--quiet"])
-            if code:
-                raise ValueError("Docker image inventory unavailable")
-            ids = list(dict.fromkeys(out.split()))
-            if len(ids) > 100:
-                raise StopWork("image inventory limit")
+            ids = self.image_ids()
+            used = self.container_image_ids()
+            records = {}
+            for image in ids:
+                self.check()
+                records[image] = self.image_metadata(image)
+            retained = self.retained_image_ids(records)
             result = []
             self.image_sizes = {}
             for image in ids:
                 self.check()
-                eligible, size = self.image_eligible(image)
+                eligible, size = self.image_eligible(image, records[image], used, retained)
                 if eligible:
                     result.append(image)
                     self.image_sizes[image] = size
@@ -380,7 +381,70 @@ class Maintenance:
             sizes[identity] = value
         return sum(sizes.values())
 
-    def image_eligible(self, identity):
+    def image_ids(self):
+        """Every local image identity, tagged or dangling, capped as before."""
+        code, out = self.runner(DOCKER + ["image", "ls", "--no-trunc", "--quiet"])
+        if code:
+            raise ValueError("Docker image inventory unavailable")
+        ids = list(dict.fromkeys(out.split()))
+        if len(ids) > 100:
+            raise StopWork("image inventory limit")
+        return ids
+
+    def container_image_ids(self):
+        """Image identities referenced by any container, running or stopped.
+
+        An image a container still names is never reclaimable, however old
+        or superseded it is: removing it would break that container's next
+        start and any rollback that goes through it."""
+        code, out = self.runner(DOCKER + ["ps", "-a", "--no-trunc", "--quiet"])
+        if code:
+            raise ValueError("Docker container inventory unavailable")
+        ids = list(dict.fromkeys(out.split()))
+        if len(ids) > LIMIT:
+            raise StopWork("container inventory limit")
+        for identity in ids:
+            if not re.fullmatch(r"[a-f0-9]{64}", identity):
+                raise ValueError("malformed container identity")
+        if not ids:
+            return set()
+        code, out = self.runner(DOCKER + ["container", "inspect", "--format", "{{json .Image}}"] + ids)
+        if code:
+            raise ValueError("Docker container inventory unavailable")
+        lines = out.splitlines()
+        if len(lines) != len(ids):
+            raise ValueError("malformed container inventory")
+        used = set()
+        for line in lines:
+            value = json.loads(line)
+            if not isinstance(value, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", value):
+                raise ValueError("malformed container image identity")
+            used.add(value)
+        return used
+
+    @staticmethod
+    def image_tags(record):
+        """Real repository tags of an inspected image; the ``<none>:<none>``
+        placeholder Docker reports for untagged images is not a tag."""
+        return [tag for tag in (record["tags"] or []) if tag != "<none>:<none>"]
+
+    def retained_image_ids(self, records):
+        """The newest tagged generation of each repository, by creation time.
+
+        That generation is the one a current deployment most plausibly
+        rolls back to, so it is always retained; older generations of the
+        same repository are the reclaimable ones (HH-242)."""
+        newest = {}
+        for identity, record in records.items():
+            created = self.timestamp(record["created"])
+            for tag in self.image_tags(record):
+                repository = tag.rsplit(":", 1)[0] if ":" in tag else tag
+                current = newest.get(repository)
+                if current is None or (created, identity) > current:
+                    newest[repository] = (created, identity)
+        return {identity for _, identity in newest.values()}
+
+    def image_metadata(self, identity):
         """Inspect only one exact image using one selected-field JSON object."""
         self.check()
         if not isinstance(identity, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", identity):
@@ -397,10 +461,36 @@ class Maintenance:
                 or (tags is not None and (not isinstance(tags, list) or any(not isinstance(t, str) for t in tags)))
                 or (size is not None and (not isinstance(size, int) or isinstance(size, bool) or size < 0))):
             raise ValueError("malformed image tags, labels or size")
-        eligible = (tags in (None, [])
-                and not any(str(k).casefold() in ("janitor-keep", "hoghunter.keep") for k in (labels or {}))
+        return record
+
+    def image_eligible(self, identity, record=None, used=None, retained=None):
+        """Eligibility for one exact image, dangling or tagged (HH-242).
+
+        An image is eligible only when it is at least AGE old, carries no
+        keep label, is referenced by no container (running or stopped),
+        and — when tagged — is not the newest generation of any repository
+        it tags.  Called without inventory context (the removal-time
+        revalidation in execute), every fact is read fresh, so a container
+        reference or a newer retention set that appeared after the scan
+        still prevents removal."""
+        if record is None:
+            record = self.image_metadata(identity)
+        labels, size = record["labels"], record["size"]
+        eligible = (not any(str(k).casefold() in ("janitor-keep", "hoghunter.keep") for k in (labels or {}))
                 and self.clock() - self.timestamp(record["created"]) >= AGE)
-        return eligible, size
+        if not eligible:
+            return False, size
+        if used is None:
+            used = self.container_image_ids()
+        if identity in used:
+            return False, size
+        if self.image_tags(record):
+            if retained is None:
+                retained = self.retained_image_ids(
+                    {image: self.image_metadata(image) for image in self.image_ids()})
+            if identity in retained:
+                return False, size
+        return True, size
 
     def remove_files(self, strategy, candidates, progress=None):
         directory = self.path(FILE_SPECS[strategy][0])
