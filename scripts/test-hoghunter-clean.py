@@ -6314,9 +6314,11 @@ def age_link(link, days):
     os.utime(link, (when, when), follow_symlinks=False)
 
 
-def swiftpm_scratch(home, path, layout="swift-build"):
-    """A SwiftPM scratch path: the cache tag, the workspace state, a clean clone
-    in checkouts, its mirror in repositories, and build output.
+def swiftpm_scratch(home, path, layout="swift-build", clone=False):
+    """A SwiftPM scratch path: the cache tag, the workspace state, its two
+    stores and build output.  The stores are empty; `clone` puts a clean clone
+    in checkouts and its mirror in repositories, either of which keeps a
+    nested cache (HH-258).
 
     `layout` is the build output and the link SwiftPM keeps at the top for it:
     "swift-build" is the shape measured on the owner's Mac 2026-12-03
@@ -6327,11 +6329,14 @@ def swiftpm_scratch(home, path, layout="swift-build"):
     (path / "CACHEDIR.TAG").write_text(CACHEDIR_TAG, encoding="utf-8")
     (path / "workspace-state.json").write_text(WORKSPACE_STATE, encoding="utf-8")
     (path / ".lock").write_text("", encoding="utf-8")
-    upstream_clone(home, path / "checkouts" / "swift-argument-parser")
-    mirror = path / "repositories" / "swift-argument-parser-1a2b3c4d"
-    (mirror / "objects").mkdir(parents=True)
-    (mirror / "refs").mkdir()
-    (mirror / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (path / "checkouts").mkdir()
+    (path / "repositories").mkdir()
+    if clone:
+        upstream_clone(home, path / "checkouts" / "swift-argument-parser")
+        mirror = path / "repositories" / "swift-argument-parser-1a2b3c4d"
+        (mirror / "objects").mkdir(parents=True)
+        (mirror / "refs").mkdir()
+        (mirror / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
     blob(path / "arm64-apple-macosx" / "debug" / "App", 3)
     links = {}
     if layout == "swift-build":
@@ -6347,12 +6352,16 @@ def swiftpm_scratch(home, path, layout="swift-build"):
     return path
 
 
-def package_clones(home, path):
-    """What -clonedSourcePackagesDirPath leaves: SwiftPM's stores and nothing else."""
+def package_clones(home, path, clone=False):
+    """What -clonedSourcePackagesDirPath leaves: SwiftPM's stores and nothing
+    else.  The stores are empty; `clone` puts a clean clone in checkouts and
+    a mirror folder in repositories, either of which keeps it (HH-258)."""
     path.mkdir(parents=True)
     (path / "workspace-state.json").write_text(WORKSPACE_STATE, encoding="utf-8")
-    upstream_clone(home, path / "checkouts" / "swift-collections")
-    (path / "repositories" / "swift-collections-0f9e8d7c").mkdir(parents=True)
+    (path / "checkouts").mkdir()
+    if clone:
+        upstream_clone(home, path / "checkouts" / "swift-collections")
+        (path / "repositories" / "swift-collections-0f9e8d7c").mkdir(parents=True)
     blob(path / "artifacts" / "swift-collections" / "Collections.xcframework" / "Collections.bin", 3)
     return path
 
@@ -6520,17 +6529,34 @@ def test_hh258_a_checkout_with_unsaved_work_keeps_its_nested_caches(hh):
         assert report["applied_count"] == 0 and spm.is_dir() and spm2.is_dir(), report
 
 
-def test_hh258_a_dirty_clone_in_checkouts_keeps_the_cache(hh):
+def test_hh258_any_repository_or_mirror_keeps_a_nested_cache(hh):
+    """Three adversarial reviews broke every proof that a clone inside a cache
+    holds nothing a rebuild cannot bring back (a push to the in-cache mirror
+    and `git gc`, push URLs, insteadOf rules, stale remote-tracking refs,
+    loopback spellings, transport helpers), so a nested cache with any git
+    repository inside, clean or not, or anything in a `repositories/` store
+    stays a report row, and no git command is run to decide it."""
     with fake_home(hh) as home, gates_open(hh):
         holder, caches = nested_caches(home)
-        for key, dep in (("swiftpm-scratch", "swift-argument-parser"), ("source-packages", "swift-collections")):
-            clone = caches[key] / "checkouts" / dep
-            (clone / "edit.swift").write_text("x", encoding="utf-8")
-            settle(holder, 3)
-            assert "local changes" in str(hh._nested_cache_refusal(caches[key], key)), key
+        spm, pkgs = caches["swiftpm-scratch"], caches["source-packages"]
+        upstream_clone(home, spm / "checkouts" / "swift-argument-parser")
+        (pkgs / "repositories" / "swift-collections-0f9e8d7c" / "objects").mkdir(parents=True)
+        settle(holder, 3)
+        assert hh._nested_cache_refusal(spm, "swiftpm-scratch") == \
+            "holds a git repository at checkouts/swift-argument-parser/.git"
+        assert hh._nested_cache_refusal(pkgs, "source-packages") == "holds a mirror in repositories/"
+        # A DerivedData root's SourcePackages, in a verify folder of its own.
+        dd = xcode_tree(home, "XcodeSP", root=home / "private-tmp" / "bf2799-sp.Xq3Lp9")
+        swiftpm_shared_checkout(home, dd / "SourcePackages")
+        assert hh._nested_repository_refusal(dd) == "holds a git repository at SourcePackages/checkouts/Foo/.git"
+        shutil.rmtree(dd / "SourcePackages" / "checkouts")
+        assert hh._nested_repository_refusal(dd) == "holds a mirror in SourcePackages/repositories/"
+        with mock.patch.object(hh, "_git", side_effect=AssertionError("a git command was run")):
+            assert hh._nested_repository_refusal(spm) is not None
+            assert hh._nested_repository_refusal(dd) is not None
         report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
         assert report["applied_count"] == 2, "the two DerivedData roots still go"
-        assert caches["swiftpm-scratch"].is_dir() and caches["source-packages"].is_dir()
+        assert spm.is_dir() and pkgs.is_dir()
 
 
 def test_hh258_only_the_exact_shapes_are_identified(hh):
@@ -7090,6 +7116,198 @@ def test_hh258_a_folder_swapped_for_a_link_cannot_carry_the_delete_out_of_privat
         assert swapped and not c.applied and "not the one the scan saw" in c.error, (c.refused, c.error)
         assert (holder / ".build" / "mine" / "work.swift").is_file(), "the folder put in its place keeps its work"
         assert (holder.with_name(holder.name + ".real") / ".build").is_dir()
+
+
+def test_hh258_a_pinned_delete_never_reads_the_path_by_name(hh):
+    """Independent review of the pinned delete: apply_delete decided by name
+    whether the tree was a folder.  A holding folder swapped for a link after
+    the recheck, to a folder where the cache's name is a file or a link, sent
+    `p.unlink()` through the link and removed that entry outside
+    /private/tmp, and a tree moved away read as already deleted and was
+    counted freed.  A pinned delete now asks the pin and refuses."""
+    with fake_home(hh) as home, gates_open(hh):
+        keep = hh.MarkerVerdict(False, True)
+        for index, shape in enumerate(("file", "link to a folder", "gone")):
+            holder = verify_folder(home, f"bf2799-byname-{index}.Xq3Lp9")
+            cache = swiftpm_scratch(home, holder / ".build")
+            settle(holder, 3)
+            pin = hh.pin_path(hh.XCODE_SCRATCH_ROOT, cache)
+            outside = home / "apps" / "lanes" / "App" / f"claude-byname-{index}"
+            kept = outside / "kept"
+            kept.mkdir(parents=True)
+            (kept / "work.swift").write_text("mine\n", encoding="utf-8")
+            os.rename(holder, holder.with_name(holder.name + ".real"))
+            if shape == "file":
+                (outside / ".build").write_text("mine\n", encoding="utf-8")
+                holder.symlink_to(outside)
+            elif shape == "link to a folder":
+                (outside / ".build").symlink_to(kept)
+                holder.symlink_to(outside)
+            freed, error = hh.apply_delete(str(cache), known_bytes=123, keep_verdict=keep, pinned=pin)
+            assert freed == 0 and "nothing was deleted" in error, (shape, freed, error)
+            if shape != "gone":
+                assert os.path.lexists(outside / ".build"), f"{shape}: the entry outside /private/tmp stays"
+            assert (kept / "work.swift").is_file(), shape
+            assert (holder.with_name(holder.name + ".real") / ".build" / "CACHEDIR.TAG").is_file(), shape
+
+
+def test_hh258_a_folder_renamed_into_the_caches_place_during_the_delete_is_not_walked(hh):
+    """Independent review: the pinned delete checked the cache by name, then
+    let find walk `./<name>` by name again, so a folder renamed into its
+    place in that window was deleted instead of it.  find now runs inside the
+    cache's own descriptor, and the emptied cache is removed only while its
+    name still holds it."""
+    with fake_home(hh) as home, gates_open(hh):
+        holder = verify_folder(home, "bf2799-leafswap.Xq3Lp9")
+        cache = swiftpm_scratch(home, holder / ".build")
+        settle(holder, 3)
+        pin = hh.pin_path(hh.XCODE_SCRATCH_ROOT, cache)
+        aside = holder / ".build.judged"
+        real_run = subprocess.run
+        swapped = []
+
+        def swap_then_run(argv, *args, **kwargs):
+            if hh._FCHDIR_EXEC in argv and not swapped:
+                os.rename(cache, aside)
+                (cache / "mine").mkdir(parents=True)
+                (cache / "mine" / "work.swift").write_text("mine\n", encoding="utf-8")
+                swapped.append(argv)
+            return real_run(argv, *args, **kwargs)
+
+        with mock.patch.object(hh.subprocess, "run", side_effect=swap_then_run):
+            freed, error = hh.apply_delete(str(cache), known_bytes=123,
+                                           keep_verdict=hh.MarkerVerdict(False, True), pinned=pin)
+        assert swapped, "the swap landed between the check and find"
+        assert freed == 0 and "moved while it was deleted" in error, (freed, error)
+        assert (cache / "mine" / "work.swift").is_file(), "the folder renamed into its place keeps its work"
+        assert aside.is_dir() and not any(aside.iterdir()), "the judged cache was emptied, and only it"
+        assert all(f.is_file() for f in agent_files(holder))
+
+
+def test_hh258_a_holder_replaced_while_the_scan_gates_run_is_not_offered(hh):
+    """Independent review: the pin was taken after the scan's slow gates, and
+    the recheck does not ask the holding folder's arrival again, so a holder
+    replaced while those gates ran was pinned as it then stood, and its cache
+    was deleted without that gate.  The pin is now taken as the cache is
+    found, and the scan asks it once its gates are done."""
+    with fake_home(hh) as home, gates_open(hh):
+        holder = verify_folder(home, "bf2799-arrive.Xq3Lp9")
+        swiftpm_scratch(home, holder / ".build")
+        settle(holder, 3)
+        staged = verify_folder(home, "bf2799-staged.Xq3Lp9")
+        swiftpm_scratch(home, staged / ".build")
+        settle(staged, 3)
+        real_walk = hh.holds_keep_sentinel
+        swapped = []
+
+        def walk_after_a_swap(path, *a, **kw):
+            if not swapped and str(path).startswith(str(holder) + os.sep):
+                os.rename(holder, holder.with_name(holder.name + ".old"))
+                os.rename(staged, holder)
+                swapped.append(path)
+            return real_walk(path, *a, **kw)
+
+        with mock.patch.object(hh, "holds_keep_sentinel", side_effect=walk_after_a_swap):
+            found = [c for c in hh.rule_xcode_scratch() if c.path == str(holder / ".build")]
+        assert swapped, "the holder was replaced while the scan's gates ran"
+        assert len(found) == 1 and found[0].op == "report", [(c.op, c.reason) for c in found]
+        assert "not the one the scan saw" in found[0].reason, found[0].reason
+
+
+def swiftpm_shared_checkout(home, cache, name="Foo"):
+    """A checkout the way SwiftPM makes one (read on the owner's Mac
+    2026-12-03): a --mirror of the upstream in repositories/, and
+    `git clone --shared --no-checkout` from it in checkouts/, left on a
+    detached HEAD, so origin is the mirror inside the cache."""
+    up = home / "upstream" / name
+    if not up.exists():
+        git_repo(up, ignore="")
+    mirror = cache / "repositories" / f"{name}-1a2b3c4d"
+    mirror.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["/usr/bin/git", "clone", "-q", "--mirror", str(up), str(mirror)],
+                   check=True, capture_output=True)
+    checkout = cache / "checkouts" / name
+    checkout.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["/usr/bin/git", "clone", "-q", "--shared", "--no-checkout", str(mirror), str(checkout)],
+                   check=True, capture_output=True)
+    head = subprocess.run(["/usr/bin/git", "-C", str(mirror), "rev-parse", "HEAD"],
+                          check=True, capture_output=True, text=True).stdout.strip()
+    run_git(checkout, "checkout", "-q", "--detach", head)
+    return checkout, head
+
+
+def test_hh258_a_pinned_delete_that_left_something_is_never_a_success(hh):
+    """Second review: the last rmdir asks the cache's name and then removes it
+    by name, so an empty folder swapped in between them was removed instead,
+    and when find had stopped partway the run counted the whole cache as
+    freed.  The judged folder is now read through its own descriptor first,
+    and anything left in it is an error, whatever happens to the name."""
+    with fake_home(hh) as home, gates_open(hh):
+        holder = verify_folder(home, "bf2799-partial.Xq3Lp9")
+        cache = swiftpm_scratch(home, holder / ".build")
+        locked = cache / "out" / "locked"
+        locked.mkdir(parents=True)
+        (locked / "stuck.o").write_text("x", encoding="utf-8")
+        settle(holder, 3)
+        pin = hh.pin_path(hh.XCODE_SCRATCH_ROOT, cache)
+        real_stat = os.stat
+        swapped = []
+
+        def swap_after_the_name_check(path, *args, **kwargs):
+            st = real_stat(path, *args, **kwargs)
+            if kwargs.get("dir_fd") is not None and path == ".build" and not swapped:
+                os.rename(cache, holder / ".build.judged")
+                cache.mkdir()
+                swapped.append(path)
+            return st
+
+        locked.chmod(0o500)
+        try:
+            with mock.patch.object(hh.os, "stat", side_effect=swap_after_the_name_check):
+                freed, error = hh.apply_delete(str(cache), known_bytes=123,
+                                               keep_verdict=hh.MarkerVerdict(False, True), pinned=pin)
+        finally:
+            for where in (locked, holder / ".build.judged" / "out" / "locked"):
+                if where.is_dir():
+                    where.chmod(0o700)
+        assert freed == 0 and error == "the tree is still there after the delete", (freed, error, swapped)
+        assert not swapped, "the name is never asked once the judged folder is known not to be empty"
+        assert (locked / "stuck.o").is_file()
+
+
+def test_hh258_the_descriptor_walk_alone_refuses_a_swapped_path(hh):
+    """Second review: once apply_delete asked the pin first, every late-swap
+    test stopped there, and nothing tested _delete_pinned's own walk.  Here a
+    folder on the path is swapped after every check but the walk's own, and
+    the walk alone must delete nothing outside the judged cache."""
+    with fake_home(hh) as home, gates_open(hh):
+        for index, (label, between) in enumerate((("holder to a link", ""),
+                                                   ("folder between to a link", "final-preview-5f2a"),
+                                                   ("holder replaced", ""))):
+            holder = verify_folder(home, f"bf2799-walk-{index}.Xq3Lp9")
+            if between:
+                cache = xcode_tree(home, "DerivedData", root=holder / between)
+            else:
+                cache = swiftpm_scratch(home, holder / ".build")
+            settle(holder, 3)
+            pin = hh.pin_path(hh.XCODE_SCRATCH_ROOT, cache)
+            moved = holder / between if between else holder
+            outside = home / "apps" / "lanes" / "App" / f"claude-walk-{index}"
+            (outside / cache.name / "mine").mkdir(parents=True)
+            (outside / cache.name / "mine" / "work.swift").write_text("mine\n", encoding="utf-8")
+            os.rename(moved, moved.with_name(moved.name + ".real"))
+            if label == "holder replaced":
+                (moved / cache.name / "mine").mkdir(parents=True)
+                (moved / cache.name / "mine" / "work.swift").write_text("mine\n", encoding="utf-8")
+                kept = moved / cache.name / "mine" / "work.swift"
+            else:
+                moved.symlink_to(outside)
+                kept = outside / cache.name / "mine" / "work.swift"
+            error = hh._delete_pinned(pin)
+            assert "nothing was deleted" in error, (label, error)
+            assert kept.is_file(), label
+            real = moved.with_name(moved.name + ".real")
+            assert (real / cache.relative_to(moved)).is_dir(), (label, "the judged cache is left too")
 
 
 def test_hh258_a_marker_walk_that_fails_keeps_every_nested_cache(hh):

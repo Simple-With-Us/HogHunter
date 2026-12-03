@@ -1461,51 +1461,86 @@ def pinned_path_refusal(pin: PinnedPath) -> str | None:
     return None
 
 
-# Run with the pinned parent's descriptor: change into it and become find.
+# Run with the pinned tree's own descriptor: change into it and become find.
 # A thread-safe stand-in for preexec_fn, which can deadlock a child forked
 # while another thread (an abandoned lsof's) holds a lock.
 _FCHDIR_EXEC = "import os, sys; os.fchdir(int(sys.argv[1])); os.execv(sys.argv[2], sys.argv[2:])"
 
 
 def _delete_pinned(pin: PinnedPath) -> str:
-    """Delete the pinned tree relative to its parent's descriptor.  Returns an
-    error, or "" once find ran.
+    """Delete the pinned tree through descriptors.  Returns an error, or ""
+    once the tree is gone.
 
-    Each folder from the root down is opened by name with O_NOFOLLOW and must
-    be the one the scan saw, so no link on the path, and nothing put in a
-    folder's place after the gates, can lead the delete anywhere else.  find
-    then starts from `./<name>` inside that descriptor, and find follows no
-    link, so a link in the tree's own place would only be unlinked."""
+    Each folder from the root down, the tree itself included, is opened by
+    name with O_NOFOLLOW and must be the one the scan saw, so no link on the
+    path, and nothing put in a folder's place after the gates, can lead the
+    delete anywhere else.  find then runs inside the tree's own descriptor
+    (`find . -mindepth 1`), so a folder renamed into the tree's place after
+    that check is never what it walks, and find follows no link.  Last, the
+    judged tree, read through its own descriptor, must be empty, and is then
+    removed by name from its parent's descriptor right after a check that the
+    name still holds it.  Nothing ties those two calls together (there is no
+    rmdir by descriptor), but rmdir removes only an empty folder, so a folder
+    swapped in between them costs at most that empty folder, and a reported
+    success always means the judged tree was emptied (Known Limits in the
+    HH-258 rollout)."""
     if not sys.executable:
         return "no interpreter to run the pinned delete; nothing was deleted"
+    if (os.open not in os.supports_dir_fd or os.rmdir not in os.supports_dir_fd
+            or os.listdir not in os.supports_fd):
+        return "this Python cannot delete through descriptors; nothing was deleted"
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
-    fd = -1
+    fd = leaf_fd = -1
     try:
-        fd = os.open(pin.root[0], flags)
-        st = os.fstat(fd)
-        if (st.st_dev, st.st_ino) != pin.root[1:]:
-            return "its root is not the folder the scan saw; nothing was deleted"
-        for name, dev, ino in pin.parts[:-1]:
-            nxt = os.open(name, flags, dir_fd=fd)
-            os.close(fd)
-            fd = nxt
+        try:
+            fd = os.open(pin.root[0], flags)
             st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != pin.root[1:]:
+                return "its root is not the folder the scan saw; nothing was deleted"
+            for name, dev, ino in pin.parts[:-1]:
+                nxt = os.open(name, flags, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) != (dev, ino):
+                    return f"the folder {name} is not the one the scan saw; nothing was deleted"
+            leaf, dev, ino = pin.parts[-1]
+            leaf_fd = os.open(leaf, flags, dir_fd=fd)
+            st = os.fstat(leaf_fd)
             if (st.st_dev, st.st_ino) != (dev, ino):
-                return f"the folder {name} is not the one the scan saw; nothing was deleted"
-        leaf, dev, ino = pin.parts[-1]
-        st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
-        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (dev, ino):
-            return "it is not the folder the scan saw; nothing was deleted"
+                return "it is not the folder the scan saw; nothing was deleted"
+        except OSError as exc:
+            return f"could not open the path the scan saw ({type(exc).__name__}); nothing was deleted"
+        # -depth so children go before parents; -delete removes empty dirs.
+        # Do NOT use `rm -rf` -- mavis-trash swallows it.
         subprocess.run(
-            [sys.executable, "-I", "-S", "-c", _FCHDIR_EXEC, str(fd),
-             "/usr/bin/find", "./" + leaf, "-xdev", "-depth", "-delete"],
-            pass_fds=(fd,), capture_output=True, timeout=op_timeout(600),
+            [sys.executable, "-I", "-S", "-c", _FCHDIR_EXEC, str(leaf_fd),
+             "/usr/bin/find", ".", "-xdev", "-mindepth", "1", "-depth", "-delete"],
+            pass_fds=(leaf_fd,), capture_output=True, timeout=op_timeout(600),
         )
-    except OSError as exc:
-        return f"could not open the path the scan saw ({type(exc).__name__}); nothing was deleted"
+        # Read through the judged folder's own descriptor, not its name: if
+        # anything is left in it, the delete did not finish, whatever happens
+        # to the name next.
+        try:
+            left = os.listdir(leaf_fd)
+        except OSError as exc:
+            return f"could not read the tree after the delete ({type(exc).__name__})"
+        if left:
+            return "the tree is still there after the delete"
+        try:
+            st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        except OSError as exc:
+            return f"the tree was moved while it was deleted ({type(exc).__name__}); what was in it is gone"
+        if (st.st_dev, st.st_ino) != (dev, ino):
+            return "the tree was moved while it was deleted; what was in it is gone"
+        try:
+            os.rmdir(leaf, dir_fd=fd)
+        except OSError as exc:
+            return f"the tree is still there after the delete ({type(exc).__name__})"
     finally:
-        if fd >= 0:
-            os.close(fd)
+        for open_fd in (leaf_fd, fd):
+            if open_fd >= 0:
+                os.close(open_fd)
     return ""
 
 
@@ -1533,21 +1568,33 @@ def apply_delete(path: str, known_bytes: int | None = None,
     (`-xdev`), so a disk image or share mounted inside is never emptied.
 
     pinned (a PinnedPath) is what the scan saw of every folder from the
-    tree's root down to it.  The delete then runs from a descriptor of the
-    tree's parent, reached without following a link and checked folder by
-    folder, rather than from the path as a string (_delete_pinned)."""
+    tree's root down to it.  The delete then runs through descriptors, each
+    folder reached without following a link and checked against the pin,
+    rather than from the path as a string (_delete_pinned).  For a pinned
+    delete the path read by name decides only refusals (is_forbidden and the
+    keep marker): the pin says whether the tree is still there, and a tree
+    that is not a folder any more is refused, never unlinked; the refusal is
+    returned as the error, so the run counts the item as not removed, never
+    as freed.  unlock does not apply to a pinned delete."""
     p = Path(path)
     if is_forbidden(path):
         return 0, "forbidden path"
     if has_keep_sentinel(path):
         return 0, f"{KEEP_SENTINEL} sentinel present"
-    if not p.exists():
+    if pinned is not None:
+        # By name, a folder on the path swapped for a link after the recheck
+        # would send exists(), is_dir() and unlink() through the link, and a
+        # tree moved away would read as already deleted and be counted freed.
+        moved = pinned_path_refusal(pinned)
+        if moved:
+            return 0, f"{moved}; nothing was deleted"
+    elif not p.exists():
         return 0, ""
     # A marker inside the tree protects the tree.  Deleting the tree would
     # take the marker with it, and the policy says a marked path is
     # ask-first.  This is the choke point every delete passes through, so
     # the check lands here and covers every rule, not only the new ones.
-    if p.is_dir() and not p.is_symlink():
+    if pinned is not None or (p.is_dir() and not p.is_symlink()):
         verdict = keep_verdict
         if verdict is None:
             verdict = holds_keep_sentinel(path, apply_probe_timeout())
@@ -1560,6 +1607,14 @@ def apply_delete(path: str, known_bytes: int | None = None,
             return 0, f"{KEEP_SENTINEL} probe failed: {verdict.reason}"
     before = known_bytes if known_bytes is not None else dir_bytes(path, deadline_cap=_DEADLINE)
     try:
+        if pinned is not None:
+            pinned_error = _delete_pinned(pinned)
+            if pinned_error:
+                return 0, pinned_error
+            # The name held the folder the scan saw right before rmdir, so
+            # it is gone; the name is not asked again, since something new
+            # may already sit there.
+            return before, ""
         if p.is_dir() and not p.is_symlink():
             if unlock:
                 # Directories only: unlinking needs write on the folder, not
@@ -1570,16 +1625,11 @@ def apply_delete(path: str, known_bytes: int | None = None,
                                 "-exec", "/bin/chmod", "u+w", "{}", "+"],
                                capture_output=True, timeout=op_timeout(120))
             # -depth so children go before parents; -delete removes empty
-            # dirs.  Do NOT use `rm -rf` -- mavis-trash swallows it.
-            if pinned is not None:
-                pinned_error = _delete_pinned(pinned)
-                if pinned_error:
-                    return 0, pinned_error
-            else:
-                subprocess.run(
-                    ["/usr/bin/find", str(p), "-xdev", "-depth", "-delete"],
-                    capture_output=True, timeout=op_timeout(600),
-                )
+            # dirs.  Do NOT use `rm -rf` -- mavis-trash swallows it.
+            subprocess.run(
+                ["/usr/bin/find", str(p), "-xdev", "-depth", "-delete"],
+                capture_output=True, timeout=op_timeout(600),
+            )
         else:
             p.unlink()
     except (OSError, subprocess.SubprocessError) as exc:
@@ -3509,7 +3559,7 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess | None:
         return None
 
 
-def regenerable_clones_only(target: Path, top_stores: bool = False) -> str | None:
+def regenerable_clones_only(target: Path) -> str | None:
     """Why a nested git entry keeps this tree, or None when none does.
 
     Playbook rule 3: git never looks inside an ignored folder, so a clone there
@@ -3521,11 +3571,6 @@ def regenerable_clones_only(target: Path, top_stores: bool = False) -> str | Non
     them) reachable from a remote-tracking ref.  A tag is no proof, because a
     local one is never pushed.  So a clone with upstream tags that no fetched
     branch reaches stays too.
-
-    `top_stores` says the target is itself a SwiftPM store root, positively
-    identified by the caller (HH-258: a SwiftPM scratch path or an Xcode
-    package clone folder, whatever it is named), so `checkouts/<name>/.git`
-    at its top is SwiftPM's path too.  A `.build` folder has always counted.
     """
     try:
         gits = find_paths([str(target), "-iname", ".git", "-prune"], probe_timeout(60.0))
@@ -3538,7 +3583,7 @@ def regenerable_clones_only(target: Path, top_stores: bool = False) -> str | Non
             return "ran out of time proving its clones"
         rel = os.path.relpath(found, target)
         swiftpm = _SOURCEPACKAGES_CLONE_RE.fullmatch(rel) or (
-            (target.name == ".build" or top_stores) and _DOT_BUILD_CLONE_RE.fullmatch(rel))
+            target.name == ".build" and _DOT_BUILD_CLONE_RE.fullmatch(rel))
         if not swiftpm:
             return f"holds a nested repository at {rel}"
         try:
@@ -3614,8 +3659,8 @@ def _precious_entry(path: str, name: str, is_dir: bool) -> str | None:
 
 def _swiftpm_store(rel: str, tree_name: str, top_stores: bool = False) -> str:
     """Which SwiftPM store this folder is, or "": its contents get their own proof.
-    `top_stores` is regenerable_clones_only's flag: the tree is itself a
-    positively identified SwiftPM store root, whatever its name."""
+    `top_stores` says the tree is itself a positively identified SwiftPM
+    store root (HH-258's nested kinds), whatever its name."""
     parts = rel.split("/")
     if parts[-1] not in ("checkouts", "repositories"):
         return ""
@@ -3643,10 +3688,11 @@ def tree_content_refusal(tree: Path, entry_refusal: Callable[[str, str, str, boo
     SwiftPM's own stores are judged as stores: a `checkouts` or
     `repositories` folder at the top of a `.build`, or under `SourcePackages`,
     may hold only clones and `<name>-<8 hex>` mirrors, and what is inside
-    those is not judged here.  regenerable_clones_only, a separate gate the
-    caller also asks, proves each clone in `checkouts` clean and held in full
-    by a remote; a mirror in `repositories` has no `.git` entry, so neither
-    gate looks inside it.  `top_stores` says the tree is itself a positively
+    those is not judged here.  A separate gate the caller also asks rules on
+    them: regenerable_clones_only proves each clone in `checkouts` clean and
+    held by a remote for the older rules, and for the HH-258 nested caches
+    _nested_repository_refusal keeps the cache when any repository is inside
+    or anything is in `repositories`.  `top_stores` says the tree is itself a positively
     identified SwiftPM store root, whatever its name, so `checkouts` and
     `repositories` at its top are SwiftPM's stores too.
     """
@@ -4681,7 +4727,7 @@ def _nested_cache_refusal(tree: Path, kind: str, rechecking: bool = False) -> st
     marker = holds_keep_sentinel(s, probe_timeout(60.0))
     if marker.found or not marker.known:
         return "holds a keep marker, or the look failed"
-    nested = regenerable_clones_only(tree, top_stores=top_stores)
+    nested = _nested_repository_refusal(tree)
     if nested:
         return nested
     if tree_in_use(s):
@@ -4695,6 +4741,36 @@ def _nested_cache_refusal(tree: Path, kind: str, rechecking: bool = False) -> st
         return "a running process names it"
     if process_names_path(str(holder)) or process_names_path(holder.name):
         return "a running process names the folder that holds it"
+    return None
+
+
+def _nested_repository_refusal(tree: Path) -> str | None:
+    """Why a git repository inside a nested cache keeps it, or None.
+
+    HH-258.  A clone inside a cache may hold the only copy of a commit, and
+    nothing on this disk proves it does not: SwiftPM clones each checkout
+    from its mirror inside the same cache, so origin goes with the delete,
+    and three adversarial reviews broke every narrower proof (a push to the
+    mirror and `git gc`, push URLs, insteadOf rules, stale remote-tracking
+    refs, loopback spellings, transport helpers).  So for the nested caches
+    any repository keeps the cache, and no git command is run: a `.git`
+    anywhere inside, or anything in a `repositories/` store, where SwiftPM
+    keeps its bare mirrors, which have no `.git` to find."""
+    try:
+        gits = find_paths([str(tree), "-iname", ".git", "-prune"], probe_timeout(60.0))
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        return f"could not walk it for repositories ({type(exc).__name__})"
+    if gits:
+        return f"holds a git repository at {os.path.relpath(sorted(gits)[0], tree)}"
+    for store in (tree / "repositories", tree / "SourcePackages" / "repositories"):
+        try:
+            with os.scandir(store) as entries:
+                if any(entries):
+                    return f"holds a mirror in {os.path.relpath(store, tree)}/"
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            return f"could not read {os.path.relpath(store, tree)}/ ({type(exc).__name__})"
     return None
 
 
@@ -4910,6 +4986,12 @@ def rule_xcode_scratch() -> list[Candidate]:
         for nested, kind in _nested_cache_dirs(holder, deadline):
             if rule_out_of_time(deadline):
                 return cands
+            # Pinned as found, before any gate reads the path by name, so a
+            # folder on it replaced while the slow gates run fails the pin
+            # rather than having been judged part old and part new.  The
+            # arrival gate on the holding folder runs at the scan only.
+            pin = pin_path(XCODE_SCRATCH_ROOT, nested)
+            identity = path_identity(str(nested))
             if _nested_shape_refusal(nested, kind) is not None:
                 continue
             size = dir_bytes(str(nested))
@@ -4917,12 +4999,12 @@ def rule_xcode_scratch() -> list[Candidate]:
                 continue
             label = _NESTED_CACHE_LABELS[kind]
             refusal = _nested_cache_refusal(nested, kind)
-            pin = pin_path(XCODE_SCRATCH_ROOT, nested)
-            if refusal is None and pin is None:
-                refusal = "a folder on its path is not a real directory"
+            if refusal is None:
+                refusal = ("a folder on its path is not a real directory" if pin is None
+                           else pinned_path_refusal(pin))
             if refusal is None:
                 def recheck(nested: Path = nested, kind: str = kind, pin: PinnedPath = pin,
-                            identity=path_identity(str(nested))) -> str | None:
+                            identity=identity) -> str | None:
                     if path_identity(str(nested)) != identity:
                         return "the path now holds something else"
                     if _nested_cache_kind(nested) != kind:
