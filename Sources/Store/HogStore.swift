@@ -471,6 +471,8 @@ final class HogStore: ObservableObject {
     /// than a human watches a disk fill up.
     private static let diskRefreshEvery = 20
     private static let rowLimit = 25
+    /// How many runaway-CPU candidates Flagged Issues considers per sample.
+    private static let runawayHogLimit = 3
 
     /// Default arguments are nonisolated.  `InfisicalSettings.shared` is
     /// main-actor isolated, so resolve it in this body.
@@ -883,11 +885,18 @@ final class HogStore: ObservableObject {
 
     // MARK: - Live rows
 
-    private func buildLiveRows(_ processes: [ProcessSample], groups: [Grouping.Group]) -> [HogRow] {
+    private func buildLiveRows(_ processes: [ProcessSample], groups: [Grouping.Group], cpuRanked: Bool = false) -> [HogRow] {
         if grouping == .processes {
             // Sorted before truncation, so the top 25 really are the top 25.
-            let top = processes.sorted(by: processOrderDescending).prefix(Self.rowLimit)
-            let ranked = sortAscending ? Array(top.reversed()) : Array(top)
+            // A CPU-ranked build ignores the panel's Sort and direction and
+            // keeps only the heaviest few: it answers "who is burning the
+            // most CPU in this sample", a question about the sample, not
+            // about the display.
+            let ordered = cpuRanked
+                ? processes.sorted { $0.cpuPercent > $1.cpuPercent }
+                : processes.sorted(by: processOrderDescending)
+            let top = ordered.prefix(cpuRanked ? Self.runawayHogLimit : Self.rowLimit)
+            let ranked = !cpuRanked && sortAscending ? Array(top.reversed()) : Array(top)
             let metadata = resolver.resolve(ranked.map(\.key), samples: samples)
             return ranked.map { process in
                 let reason = ProcessControl.blockReason(for: process)
@@ -913,8 +922,11 @@ final class HogStore: ObservableObject {
             }
         }
 
-        let top = groups.sorted(by: groupOrderDescending).prefix(Self.rowLimit)
-        let ranked = sortAscending ? Array(top.reversed()) : Array(top)
+        let orderedGroups = cpuRanked
+            ? groups.sorted { $0.cpuPercent > $1.cpuPercent }
+            : groups.sorted(by: groupOrderDescending)
+        let top = orderedGroups.prefix(cpuRanked ? Self.runawayHogLimit : Self.rowLimit)
+        let ranked = !cpuRanked && sortAscending ? Array(top.reversed()) : Array(top)
         let anchors = ranked.map(Self.anchorKey)
         let metadata = resolver.resolve(anchors, samples: samples)
 
@@ -1101,6 +1113,20 @@ final class HogStore: ObservableObject {
 
     var cpuCaption: String {
         "\(HogFormat.percent(pulse.cpuPercent / 100)) of all \(pulse.coreCount) cores"
+    }
+
+    /// The heaviest CPU users in the last FULL live sample, ranked by CPU.
+    ///
+    /// Built from `lastProcesses` / `lastGroups`, never from `rows`: `rows`
+    /// is the panel's display list — the top 25 by the user's chosen Sort,
+    /// or history aggregates while a time window is selected — so a process
+    /// burning several cores while holding little memory can sit outside it
+    /// entirely, and a history window's rows are not live at all.  Flagged
+    /// Issues evaluate runaway CPU from this list instead (HH-256), the same
+    /// full-sample rule the menu bar's top hog and the alert candidates
+    /// already follow.
+    var runawayCPUHogRows: [HogRow] {
+        buildLiveRows(lastProcesses, groups: lastGroups, cpuRanked: true)
     }
 
     /// Current prioritized health and resource issues across Mac and configured remote server.
