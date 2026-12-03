@@ -2613,8 +2613,12 @@ def split_find_output(raw: bytes) -> list[str]:
     return [os.fsdecode(part) for part in raw.split(b"\0") if part]
 
 
-def find_paths(args: list[str], timeout: float) -> list[str]:
-    """Run find and return each path whole, including paths that contain newlines."""
+def find_paths(args: list[str], timeout: float, fail_closed: bool = False) -> list[str]:
+    """Run find and return each path whole, including paths that contain newlines.
+
+    fail_closed raises OSError when find exits non-zero, for a caller whose
+    answer is only safe from a complete walk: an unreadable folder can hide
+    what it looks for."""
     res = subprocess.run(
         ["/usr/bin/find", *args, "-print0"],
         capture_output=True,
@@ -2626,6 +2630,8 @@ def find_paths(args: list[str], timeout: float) -> list[str]:
         # not look like an empty tree.
         err = res.stderr.decode("utf-8", "replace").strip().replace("\n", " ")[:200]
         log(f"find exited {res.returncode}: {err}")
+        if fail_closed:
+            raise OSError(f"find exited {res.returncode}")
     return split_find_output(res.stdout)
 
 
@@ -4760,8 +4766,10 @@ def _nested_repository_refusal(tree: Path) -> str | None:
     mirrors."""
     try:
         found = find_paths([str(tree), "(", "-iname", ".git", "-prune", "-o", "-type", "f", "-name", "HEAD", ")"],
-                           probe_timeout(60.0))
+                           probe_timeout(60.0), fail_closed=True)
     except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        # An unreadable folder can hide a repository: a walk that did not
+        # finish keeps the cache.
         return f"could not walk it for repositories ({type(exc).__name__})"
     for path in sorted(found):
         if os.path.basename(path).lower() == ".git":

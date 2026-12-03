@@ -6564,6 +6564,19 @@ def test_hh258_any_repository_or_mirror_keeps_a_nested_cache(hh):
         (bare_cache / "out" / "notes" / "HEAD").write_text("not a repository\n", encoding="utf-8")
         shutil.rmtree(bare_cache / "checkouts" / "Bar")
         assert hh._nested_repository_refusal(bare_cache) is None, "a file named HEAD alone is not a repository"
+        # Kody on feb4bb6: a folder find cannot read can hide a repository, so
+        # a walk that did not finish keeps the cache.  (Run as root, the walk
+        # reads it anyway and finds the repository.)
+        hidden = swiftpm_scratch(home, home / "private-tmp" / "bf2799-hidden.Xq3Lp9" / ".build")
+        sealed = hidden / "out" / "sealed"
+        (sealed / "dep" / ".git").mkdir(parents=True)
+        sealed.chmod(0)
+        try:
+            refusal = hh._nested_repository_refusal(hidden)
+        finally:
+            sealed.chmod(0o700)
+        assert refusal in ("could not walk it for repositories (OSError)",
+                           "holds a git repository at out/sealed/dep/.git"), refusal
         with mock.patch.object(hh, "_git", side_effect=AssertionError("a git command was run")):
             assert hh._nested_repository_refusal(spm) is not None
             assert hh._nested_repository_refusal(dd) is not None
