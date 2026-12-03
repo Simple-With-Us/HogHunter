@@ -160,6 +160,18 @@ final class CompanionServerStatusBuilderTests: XCTestCase {
         XCTAssertEqual(newest?.candidateCount, 2)
     }
 
+    func testLatestScheduledRecordIgnoresManualRunsAndUsesTheRecordedDate() {
+        let now = Date(timeIntervalSinceReferenceDate: 824_000_000)
+        let latest = CompanionServerMaintenanceRun(finishedAt: now.addingTimeInterval(-300), mode: "scheduled", status: "partial")
+        let older = CompanionServerMaintenanceRun(finishedAt: now.addingTimeInterval(-600), mode: "scheduled", status: "ran")
+        let manual = CompanionServerMaintenanceRun(finishedAt: now, mode: "run", status: "ran")
+        let report = CompanionServerMaintenance(history: [older, manual, latest])
+        XCTAssertEqual(report.lastScheduledRun, latest)
+        XCTAssertEqual(report.lastScheduledRun?.outcomeTitle, "Partial")
+        XCTAssertNil(CompanionServerMaintenance(history: [manual]).lastScheduledRun)
+        XCTAssertNil(CompanionServerMaintenance().lastScheduledRun)
+    }
+
     func testAReadingWithoutAMaintenanceRecordCarriesNone() {
         let status = build(reading: fullReading())
         XCTAssertNil(status.maintenance, "older servers keep working")
@@ -208,7 +220,8 @@ final class CompanionServerStatusBuilderTests: XCTestCase {
         XCTAssertEqual(reading.maintenance?.thresholds?.usedPercentAtOrAbove, 80)
         XCTAssertNil(reading.maintenance?.history)
         let status = build(reading: reading)
-        XCTAssertEqual(status.maintenance?.history?.count, 0, "an absent history becomes empty, not a lost reading")
+        XCTAssertNotNil(status.maintenance, "an absent history must not discard the reading")
+        XCTAssertNil(status.maintenance?.history, "unpublished history is distinct from an empty audit")
     }
 
     func testAnUnreadableTimeOrAClockFarAheadIsNotCurrent() {
