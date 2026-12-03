@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -74,6 +75,13 @@ from vacuum.models import RunOutcome, RunRecord, StepResult, StepStatus, Trigger
 from vacuum.pressure import evaluate_hits, janitor_pressure_mode, sample_mac  # noqa: E402
 from vacuum.scheduler import build_status, should_run  # noqa: E402
 from vacuum.store import VacuumStore  # noqa: E402
+from vacuum import budget as _vacuum_budget  # noqa: E402
+
+# The lane check asks ps once per process whether the host already has stuck lsof
+# processes (HH-258).  This pins that probe's answer to "none", so its ps never runs
+# here and stuck lsof on the host cannot change what the probe says; the probe's own
+# tests replace this answer.  It pins only the probe, not any lsof a test starts.
+_vacuum_budget._stuck_on_host["lsof"] = 0
 
 
 def install_notify_leak_guard() -> None:
@@ -261,6 +269,237 @@ class TestLaunchdAlertOnlyAfterInstall(_TempHomeCase):
         with patch.object(alerts.sys, "platform", "linux"):
             found = evaluate_alerts(self.store, self.cfg, now=NOW)
         self.assertNotIn("launchd_missing", [d.kind for d in found if d.should_notify])
+
+
+class TestReclaimStalledAlerts(_TempHomeCase):
+    """HH-258.  2026-12-03 the Mac sat at 99% full, reclaim did nothing for 14
+    hours, and nobody was told: a peer held the lock for hours, the tick wedged
+    for 13, and no run failed, so no banner had anything to say."""
+
+    HOUR = 3600.0
+
+    def notified(self, now: float = NOW):
+        with patch("vacuum.alerts.launchd_loaded", return_value=True):
+            found = evaluate_alerts(self.store, self.cfg, now=now)
+        return {d.kind: d for d in found if d.should_notify}
+
+    def add_run(self, trigger: str, ended: float, *steps: StepResult) -> None:
+        record = RunRecord(f"r{len(self.store.load_history())}", TriggerKind(trigger), started_at=ended - 30)
+        record.steps += list(steps)
+        record.finish()
+        record.ended_at = ended
+        self.store.append_run(record)
+
+    def cleaned(self, ended: float, **step_fields) -> None:
+        self.add_run("full", ended, StepResult("resource_sample", "Check", StepStatus.RAN),
+                     StepResult("hoghunter_reclaim", "Reclaim", StepStatus.RAN, **step_fields))
+
+    def checked(self, ended: float) -> None:
+        self.add_run("watch", ended, StepResult("resource_sample", "Check", StepStatus.RAN))
+
+    def lock_skipped(self, ended: float) -> None:
+        self.add_run("full", ended, StepResult("housekeeper_lock", "Lock", StepStatus.SKIPPED, reason="held"))
+
+    def free(self, gb) -> None:
+        self.store.merge_scheduler_state({"prev_disk_free_gb": gb})
+
+    def test_low_disk_and_no_cleaning_run_for_six_hours_alerts(self) -> None:
+        self.free(6.7)
+        self.cleaned(NOW - 7 * self.HOUR)
+        for hours_ago in (5, 3, 1):          # the quiet watch and a peer's lock do not count
+            self.checked(NOW - hours_ago * self.HOUR)
+            self.lock_skipped(NOW - hours_ago * self.HOUR + 60)
+        alert = self.notified().get("reclaim_stalled")
+        self.assertIsNotNone(alert)
+        self.assertIn("7 GB free", alert.message)
+        self.assertIn("in 7 hours", alert.message)
+        self.assertIn("\u00a0 ", alert.message, "sentences are set apart with a no-break space")
+
+    def test_a_cleaning_run_inside_the_window_keeps_it_quiet(self) -> None:
+        self.free(6.7)
+        self.cleaned(NOW - 5 * self.HOUR)
+        self.checked(NOW - 60)
+        self.assertNotIn("reclaim_stalled", self.notified())
+
+    def test_a_disk_above_the_pressure_line_or_unknown_keeps_it_quiet(self) -> None:
+        self.cleaned(NOW - 30 * self.HOUR)
+        self.assertNotIn("reclaim_stalled", self.notified(), "no disk reading is not a full disk")
+        for value in ("unknown", None, float("nan")):
+            self.free(value)
+            self.assertNotIn("reclaim_stalled", self.notified(), value)
+        self.free(80.1)                       # the shipped pressure line is 80 GB
+        self.assertNotIn("reclaim_stalled", self.notified())
+        self.free(80.0)
+        self.assertIn("reclaim_stalled", self.notified(NOW + 2 * self.HOUR))
+
+    def test_a_malformed_pressure_line_falls_back_to_the_default_line(self) -> None:
+        """Kody, PR 441: a floor in the config that is not a number must not
+        raise out of evaluate_alerts, which would silence every alert at once.  The
+        stall is judged against the built-in default line instead."""
+        self.free(6.7)
+        self.cleaned(NOW - 7 * self.HOUR)
+        junk = ({"pressure_free_gib": "lots"}, {"pressure_free_gib": None}, ["not", "a", "block"])
+        for i, janitor_block in enumerate(junk):
+            self.cfg["janitor"] = janitor_block
+            # Two hours apart, past the alert's hourly rate limit.
+            self.assertIn("reclaim_stalled", self.notified(NOW + i * 2 * self.HOUR), janitor_block)
+
+    def test_a_history_with_no_cleaning_run_counts_from_its_oldest_record(self) -> None:
+        self.free(20.0)
+        self.assertNotIn("reclaim_stalled", self.notified(), "an empty history has not run yet")
+        self.checked(NOW - 2 * self.HOUR)
+        self.assertNotIn("reclaim_stalled", self.notified())
+        self.checked(NOW - 1 * self.HOUR)
+        self.assertNotIn("reclaim_stalled", self.notified(NOW + 3 * self.HOUR))
+        self.assertIn("reclaim_stalled", self.notified(NOW + 5 * self.HOUR))
+
+    def test_it_repeats_hourly_at_most_and_says_when_cleaning_resumes(self) -> None:
+        self.free(6.7)
+        self.cleaned(NOW - 7 * self.HOUR)
+        self.assertIn("reclaim_stalled", self.notified())
+        self.assertNotIn("reclaim_stalled", self.notified(NOW + 600))
+        self.assertIn("reclaim_stalled", self.notified(NOW + 3700))
+        self.cleaned(NOW + 3800)
+        recovered = self.notified(NOW + 3900).get("reclaim_stalled")
+        self.assertTrue(recovered is not None and recovered.recovered)
+
+    def test_the_window_can_be_set_in_the_config(self) -> None:
+        self.free(6.7)
+        self.cleaned(NOW - 3 * self.HOUR)
+        self.cfg["alerts"] = {"reclaim_stalled_hours": 2}
+        self.assertIn("reclaim_stalled", self.notified())
+        for junk in ("soon", 0, -1):
+            self.store.save_alert_state({})
+            self.cfg["alerts"] = {"reclaim_stalled_hours": junk}
+            self.assertNotIn("reclaim_stalled", self.notified(), junk)
+
+    def test_the_last_report_of_a_stuck_lsof_alerts_until_one_says_it_works(self) -> None:
+        """A run whose cleaner could not check open files still finishes and
+        fails nothing, so only this alert says why the disk is not getting
+        cleaned."""
+        self.cleaned(NOW - 600, stuck_lsof=3)
+        self.checked(NOW - 300)               # a step with no verdict does not clear it
+        alert = self.notified().get("lsof_stuck")
+        self.assertIsNotNone(alert)
+        self.assertIn("(3 stuck)", alert.message)
+        self.assertNotIn("lsof_stuck", self.notified(NOW + 600))
+        self.cleaned(NOW + 700)               # an older-style report says nothing either way
+        self.assertNotIn("lsof_stuck", self.notified(NOW + 800))
+        self.cleaned(NOW + 900, stuck_lsof=0)
+        recovered = self.notified(NOW + 1000).get("lsof_stuck")
+        self.assertTrue(recovered is not None and recovered.recovered)
+
+    def test_a_run_that_never_asked_lsof_neither_clears_nor_re_raises_it(self) -> None:
+        """A cleaner run whose candidates needed no open-file check never asks
+        lsof, so its lsof_wedged False is no verdict.  Recorded as 0 it would
+        post "can check open files again" while lsof is still stuck, and the
+        next run that asks would alert afresh: a banner that flips each run."""
+        from vacuum.engine import _lsof_report
+        self.cleaned(NOW - 600, stuck_lsof=_lsof_report({"lsof_wedged": True, "stuck_lsof": 3})[0])
+        self.assertIn("lsof_stuck", self.notified())
+        not_asked, note = _lsof_report({"lsof_wedged": False, "stuck_lsof": 0, "lsof_probed": False})
+        self.assertEqual((not_asked, note), (None, ""))
+        self.cleaned(NOW + 300, stuck_lsof=not_asked)
+        self.assertNotIn("lsof_stuck", self.notified(NOW + 400), "no recovery, and no fresh alert")
+        self.assertEqual(alerts.last_stuck_lsof(self.store.load_history()), 3, "the last verdict still stands")
+        self.assertFalse(self.notified(NOW + 3700)["lsof_stuck"].recovered, "it repeats as still stuck")
+        asked, _ = _lsof_report({"lsof_wedged": False, "stuck_lsof": 0, "lsof_probed": True})
+        self.cleaned(NOW + 3800, stuck_lsof=asked)
+        self.assertTrue(self.notified(NOW + 3900)["lsof_stuck"].recovered)
+
+    def test_an_empty_store_raises_neither_new_alert(self) -> None:
+        self.assertEqual(self.notified(), {})
+
+    def janitor(self, ended: float, reclaim: StepStatus, reason: str = "", **fields) -> None:
+        """A janitor run the way the engine records one: its log and test
+        database steps report ran in every run, even when they do nothing."""
+        self.add_run("janitor", ended, StepResult("resource_sample", "Check", StepStatus.RAN),
+                     StepResult("pm2_logs", "Logs", StepStatus.RAN, reason="truncated 0 logs in place"),
+                     StepResult("vitest_temp_dbs", "Test databases", StepStatus.RAN,
+                                reason="removed 0 stale temp dbs"),
+                     StepResult("janitor_cache_reclaim", "Reclaim", reclaim, reason=reason, **fields))
+
+    def eight_hours_of_janitor_runs(self, reclaim: StepStatus, reason: str = "") -> None:
+        for half_hours in range(16, 0, -1):
+            self.janitor(NOW - half_hours * 1800, reclaim, reason)
+            self.checked(NOW - half_hours * 1800 + 300)
+
+    def test_a_reclaim_that_fails_every_run_is_a_stall(self) -> None:
+        """The log and test database steps ran in every janitor run, so a run
+        whose reclaim failed every time used to count as cleaning, and the
+        alert never spoke while the disk sat at 6.7 GB for eight hours."""
+        self.free(6.7)
+        self.eight_hours_of_janitor_runs(StepStatus.FAILED, "stopped: hoghunter-clean overran its 600s budget")
+        alert = self.notified().get("reclaim_stalled")
+        self.assertIsNotNone(alert)
+        self.assertIn("in 8 hours", alert.message)
+
+    def test_a_reclaim_that_is_skipped_every_run_is_a_stall(self) -> None:
+        """No step fails here at all, so no other alert speaks either."""
+        self.free(6.7)
+        self.eight_hours_of_janitor_runs(StepStatus.SKIPPED, "hoghunter-clean not found")
+        self.assertIn("reclaim_stalled", self.notified())
+
+    def test_a_pressure_run_whose_reclaim_fails_every_time_is_a_stall(self) -> None:
+        """The half-hourly pressure clean has its own always-ran step: the
+        Grok session prune reports ran with nothing removed.  Beside a failed
+        reclaim and a lane step that found nothing, that run cleaned nothing."""
+        self.free(6.7)
+        for half_hours in range(16, 0, -1):
+            self.add_run("pressure", NOW - half_hours * 1800,
+                         StepResult("resource_sample", "Check", StepStatus.RAN),
+                         StepResult("hoghunter_reclaim", "Reclaim", StepStatus.FAILED, reason="reclaim exited 1"),
+                         StepResult("grok_sessions", "Grok sessions", StepStatus.RAN, reason="removed 0 sessions"),
+                         StepResult("pressure_apps_deps", "Lane build folders", StepStatus.SKIPPED,
+                                    reason="no idle lanes with regenerable folders (0 lanes refused)"))
+        self.assertIn("reclaim_stalled", self.notified())
+
+    def test_a_run_whose_reclaim_failed_is_not_a_recovery(self) -> None:
+        self.free(6.7)
+        self.cleaned(NOW - 7 * self.HOUR)
+        self.assertIn("reclaim_stalled", self.notified())
+        self.janitor(NOW + 300, StepStatus.FAILED, "reclaim exited 1")
+        self.assertNotIn("reclaim_stalled", self.notified(NOW + 600), "no 'Cleaning runs are finishing again'")
+        self.assertTrue(self.store.load_alert_state()["reclaim_stalled"]["active"])
+
+    def test_a_reclaim_that_ran_and_removed_nothing_is_still_cleaning(self) -> None:
+        """A healthy disk under the line whose reclaim runs and finds nothing
+        to remove is being cleaned: the alert goes by status, not bytes."""
+        self.free(70.0)
+        self.eight_hours_of_janitor_runs(StepStatus.RAN, "band=cheap: removed 0 of 0 items, 0 B freed, 0 B measured")
+        self.assertNotIn("reclaim_stalled", self.notified())
+
+    def test_any_step_that_freed_bytes_counts_as_cleaning(self) -> None:
+        self.free(6.7)
+        self.checked(NOW - 7 * self.HOUR)
+        self.add_run("full", NOW - 600, StepResult("resource_sample", "Check", StepStatus.RAN),
+                     StepResult("hoghunter_reclaim", "Reclaim", StepStatus.FAILED, reason="reclaim exited 1"),
+                     StepResult("brew_cleanup", "Homebrew", StepStatus.RAN, bytes_freed=1_000_000))
+        self.assertNotIn("reclaim_stalled", self.notified())
+
+    def test_a_run_in_which_no_lsof_answered_neither_clears_nor_re_raises_it(self) -> None:
+        """A run whose every lsof timed out and was reaped asked lsof and
+        learned nothing.  Recorded as 0 it posted "can check open files again"
+        between two runs that found lsof stuck, a banner that flipped each run."""
+        from vacuum.engine import _lsof_report
+        wedged = _lsof_report({"lsof_wedged": True, "stuck_lsof": 1, "lsof_probed": True,
+                               "lsof_answered": False})[0]
+        reaped = _lsof_report({"lsof_wedged": False, "stuck_lsof": 0, "lsof_probed": True,
+                               "lsof_answered": False})
+        self.assertEqual(reaped, (None, ""))
+        self.cleaned(NOW - 600, stuck_lsof=wedged)
+        self.assertIn("lsof_stuck", self.notified())
+        for step in range(1, 5):
+            when = NOW + step * 1800
+            self.cleaned(when - 60, stuck_lsof=reaped[0] if step % 2 else wedged)
+            decision = self.notified(when).get("lsof_stuck")
+            self.assertFalse(decision is not None and decision.recovered, step)
+        self.assertEqual(alerts.last_stuck_lsof(self.store.load_history()), 1)
+        answered = _lsof_report({"lsof_wedged": False, "stuck_lsof": 0, "lsof_probed": True,
+                                 "lsof_answered": True})
+        self.assertEqual(answered, (0, ""))
+        self.cleaned(NOW + 9000, stuck_lsof=answered[0])
+        self.assertTrue(self.notified(NOW + 9100)["lsof_stuck"].recovered)
 
 
 class TestNotifySuppression(unittest.TestCase):
@@ -1040,6 +1279,124 @@ class TestHogHunterReclaimStep(_EngineHome):
         self.cfg["hoghunter_clean"] = str(self.home / "nope")
         self.assertEqual(self.engine._hoghunter_reclaim("cheap")[2], StepStatus.SKIPPED)
 
+    LSOF_SENTENCE = ("open-file checks were unavailable because lsof is stuck on a filesystem that is not "
+                     "answering (3 stuck), so nothing needing that check was deleted")
+
+    def test_a_wedged_lsof_is_said_in_plain_words_and_survives_the_cut(self):
+        """HH-258: with lsof stuck on a filesystem that is not answering, the
+        cleaner treats every open-file check as "in use" and deletes nothing
+        that needed one.  The step says so first, from the report's numbers
+        only, so the 200-character cut never takes it, even beside every
+        other clause the reason can carry."""
+        (freed, reason, status), _call = self.run_step((0, _report(
+            applied_count=2, actionable_count=40, failed_count=1, applied_bytes=1_000_000,
+            disk_free_delta_gb=0.001, scan_truncated=True, budget_exhausted=True, remaining_count=37,
+            lsof_wedged=True, stuck_lsof=3), "", False), band="full")
+        self.assertEqual(status, StepStatus.RAN)
+        self.assertLessEqual(len(reason), 200)
+        self.assertTrue(reason.startswith(self.LSOF_SENTENCE), reason)
+        self.assertIn("band=full", reason)
+        self.assertNotIn("/", reason, "no paths in the reason")
+        self.assertEqual(self.engine._step_stuck_lsof, 3)
+        self.assertTrue(self.engine._step_incomplete, "a sweep that could not check open files is incomplete")
+
+    def test_a_wedged_report_still_names_its_failures_and_is_cut_between_words(self):
+        """The lsof sentence takes 146 of the 200 characters, and the failed
+        count used to come after everything else, so whenever lsof was wedged
+        it was cut away: a step marked failed whose reason never said anything
+        failed, ending inside a word.  The count now comes straight after the
+        sentence, and the cut falls between words."""
+        from vacuum import engine as engine_mod
+        real_cut = engine_mod._cut_reason
+        seen = []
+
+        def record(text, *a, **kw):
+            seen.append(text)
+            return real_cut(text, *a, **kw)
+
+        cases = (
+            (dict(applied_count=0, failed_count=5, actionable_count=12, applied_bytes=0, disk_free_delta_gb=-0.5),
+             StepStatus.FAILED, "5 could not be removed"),
+            (dict(applied_count=0, failed_count=5, actionable_count=12, applied_bytes=0),
+             StepStatus.FAILED, "5 could not be removed"),
+            (dict(applied_count=2, failed_count=1, actionable_count=40, applied_bytes=1_000_000,
+                  disk_free_delta_gb=0.001, scan_truncated=True, budget_exhausted=True, remaining_count=37),
+             StepStatus.RAN, "1 could not be removed"),
+        )
+        for fields, status, failed in cases:
+            seen.clear()
+            with patch.object(engine_mod, "_cut_reason", side_effect=record):
+                (_freed, reason, got), _call = self.run_step(
+                    (0, _report(lsof_wedged=True, stuck_lsof=3, **fields), "", False), band="full")
+            self.assertEqual(got, status, fields)
+            self.assertTrue(reason.startswith(self.LSOF_SENTENCE + "; " + failed + "; band=full"), reason)
+            self.assertLessEqual(len(reason), 200)
+            [full] = seen
+            self.assertTrue(full.startswith(reason), (full, reason))
+            self.assertTrue(len(full) == len(reason) or full[len(reason)] in " ;", (full, reason))
+
+    def test_a_long_reason_is_cut_between_words(self):
+        from vacuum.engine import _cut_reason
+        self.assertEqual(_cut_reason("short; reason"), "short; reason")
+        for full in ("; ".join(["clause number %d here" % n for n in range(20)]),
+                     "word " * 39 + "abcdefghij; tail"):
+            cut = _cut_reason(full)
+            self.assertLessEqual(len(cut), 200)
+            self.assertTrue(full.startswith(cut) and full[len(cut)] in " ;", cut)
+            self.assertFalse(cut.endswith((" ", ";")), "no separator left dangling")
+        self.assertEqual(_cut_reason("x" * 250), "x" * 200, "one long word is still cut at the limit")
+
+    def test_a_wedged_report_without_a_count_still_says_one(self):
+        (_freed, reason, _status), _call = self.run_step((0, _report(lsof_wedged=True), "", False))
+        self.assertIn("(1 stuck)", reason)
+        self.assertEqual(self.engine._step_stuck_lsof, 1)
+
+    def test_a_working_or_older_report_says_nothing_about_lsof(self):
+        (_freed, reason, _status), _call = self.run_step(
+            (0, _report(lsof_wedged=False, stuck_lsof=2, lsof_probed=True), "", False))
+        self.assertNotIn("lsof", reason)
+        self.assertEqual(self.engine._step_stuck_lsof, 0, "a report that says lsof worked is recorded as 0")
+        self.assertFalse(self.engine._step_incomplete)
+        # A run that reached no open-file check never asked lsof, and one in
+        # which no lsof answered learned nothing: no verdict either way.
+        for fields in ({"lsof_wedged": False, "stuck_lsof": 0, "lsof_probed": False},
+                       {"lsof_wedged": False, "stuck_lsof": 0},
+                       {"lsof_wedged": False, "stuck_lsof": 0, "lsof_probed": True, "lsof_answered": False}):
+            self.engine._step_stuck_lsof = 0
+            (_freed, reason, _status), _call = self.run_step((0, _report(**fields), "", False))
+            self.assertNotIn("lsof", reason)
+            self.assertIsNone(self.engine._step_stuck_lsof, fields)
+            self.assertFalse(self.engine._step_incomplete)
+        self.engine._step_stuck_lsof = None
+        (_freed, reason, _status), _call = self.run_step((0, _report(), "", False))
+        self.assertNotIn("lsof", reason)
+        self.assertIsNone(self.engine._step_stuck_lsof, "an older cleaner says nothing either way")
+
+    def test_the_step_record_carries_the_lsof_verdict(self):
+        """The alert reads the verdict from the history, so it has to reach the
+        step's record, and a record without one keeps its old shape."""
+        self.fake_cleaner()
+        with patch("vacuum.engine._run_in_own_group",
+                   return_value=(0, _report(lsof_wedged=True, stuck_lsof=4), "", False)):
+            result = self.engine._run_step("hoghunter_reclaim", pressure=False, band="cheap",
+                                           sample={}, mode="normal", dry_run=False)
+        if sys.platform != "darwin":
+            self.assertEqual(result.status, StepStatus.SKIPPED)  # the step skips off a Mac
+            self.assertNotIn("stuck_lsof", result.as_dict())
+            with patch("vacuum.engine.sys.platform", "darwin"), \
+                 patch("vacuum.engine._run_in_own_group",
+                       return_value=(0, _report(lsof_wedged=True, stuck_lsof=4), "", False)):
+                result = self.engine._run_step("hoghunter_reclaim", pressure=False, band="cheap",
+                                               sample={}, mode="normal", dry_run=False)
+        self.assertEqual(result.stuck_lsof, 4)
+        self.assertTrue(result.incomplete)
+        self.assertEqual(StepResult.from_dict(result.as_dict()).stuck_lsof, 4)
+        plain = StepResult("x", "X", StepStatus.RAN)
+        self.assertNotIn("stuck_lsof", plain.as_dict())
+        self.assertIsNone(StepResult.from_dict(plain.as_dict()).stuck_lsof)
+        for junk in (True, -1, "3", 2.5):
+            self.assertIsNone(StepResult.from_dict({**plain.as_dict(), "stuck_lsof": junk}).stuck_lsof, junk)
+
     def test_the_budget_knob_has_a_floor_and_ignores_junk(self):
         for value, expected in ((120, 120), ("90", 90), (5, 30), ("soon", 600), (None, 600)):
             self.cfg["hoghunter_clean_budget_sec"] = value
@@ -1167,6 +1524,315 @@ class TestHogHunterReclaimStep(_EngineHome):
         step = next(s for s in record.steps if s.step_id == "janitor_cache_reclaim")
         self.assertEqual(step.status, StepStatus.RAN)
         self.assertEqual(step.bytes_freed, 1234)
+
+
+# The "cleaner" the chain test below starts: the real scripts/hoghunter-clean,
+# loaded as a module and run through its own main(), the way the existing
+# contract test loads it.  Only these change: lsof is the stub, with a short
+# timeout and grace; Popen.kill and .terminate do nothing (an lsof stuck in the
+# kernel ignores every signal); the probe for lsof already stuck on the host
+# reads none, so this run reaches the stub; the band is fixed; and the scan is
+# one candidate whose open-file check is the real tree_in_use on a sandbox
+# folder, so no real rule runs and nothing is ever applied.
+_CHAIN_HARNESS_BODY = r'''
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+
+with open(PIDFILE, "a") as fh:
+    fh.write("cleaner %d\n" % os.getpid())
+
+
+class Unkillable(subprocess.Popen):
+    def __init__(self, args, *rest, **kwargs):
+        super().__init__(args, *rest, **kwargs)
+        if list(args)[:1] == STUB[:1]:
+            with open(PIDFILE, "a") as fh:
+                fh.write("stub %d\n" % self.pid)
+
+    def kill(self):
+        pass
+
+    def terminate(self):
+        pass
+
+
+subprocess.Popen = Unkillable
+loader = importlib.machinery.SourceFileLoader("hoghunter_clean_chain", CLEANER)
+spec = importlib.util.spec_from_loader(loader.name, loader)
+cleaner = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = cleaner
+loader.exec_module(cleaner)
+real_abandonable = cleaner._run_abandonable
+
+
+def lsof_is_the_stub(argv, timeout, grace=None, **kwargs):
+    if list(argv)[:1] == ["/usr/sbin/lsof"]:
+        argv, timeout = STUB, min(timeout, 1.0)
+    return real_abandonable(argv, timeout, grace, **kwargs)
+
+
+def scan(cats=None, skip=(), advance_cursor=False):
+    held = cleaner.tree_in_use(SANDBOX)
+    return [cleaner.Candidate("chain-test", SANDBOX, 1, "held open" if held else "not held",
+                              tier="ask-first", op="report")]
+
+
+def never_apply(candidate):
+    raise AssertionError("the chain test applies nothing")
+
+
+cleaner._run_abandonable = lsof_is_the_stub
+cleaner.LSOF_ABANDON_GRACE_SEC = 0.5
+cleaner._count_stuck_lsof = lambda: 0
+cleaner.read_band = lambda: cleaner.Band(120.0, 50.0, 0.0, 1.0, False, cpu_idle_pct=90.0)
+cleaner.scan = scan
+cleaner.apply_candidate = never_apply
+sys.exit(cleaner.main(sys.argv[1:]))
+'''
+
+
+def _ucomm(pid: int) -> str:
+    """The name the kernel took from the executed file (what budget.py reads), or "" when the pid is gone."""
+    row = subprocess.run(["ps", "-o", "ucomm=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+    return row.stdout.strip() if row.returncode == 0 else ""
+
+
+def _group_members(pgid: int) -> list[int]:
+    rows = subprocess.run(["ps", "-axo", "pid=,pgid="], capture_output=True, text=True, timeout=5).stdout
+    members = []
+    for row in rows.splitlines():
+        parts = row.split()
+        if len(parts) == 2 and parts[1] == str(pgid) and parts[0].isdigit():
+            members.append(int(parts[0]))
+    return members
+
+
+class TestStuckLsofChainOnRealProcesses(_EngineHome):
+    """HH-258 end to end on real processes: the engine's own runner
+    (_run_in_own_group, through _hoghunter_reclaim) starts a real cleaner
+    process, the cleaner starts an lsof that never dies, and the cleaner's
+    report must still reach the engine promptly.
+
+    The risk is a leaked descriptor.  If the stuck lsof held the cleaner's
+    stdout or stderr, the engine's read would never see the end of it and would
+    sit out its whole hard stop, and the wedged report the alerts depend on
+    would be lost.  Only lsof is faked: the stub is a long sleep whose
+    executable is named lsof, the cleaner cannot signal it, and the engine's
+    group SIGKILL passes it by, as SIGKILL passes by an lsof in uninterruptible
+    wait."""
+
+    # The engine's hard stop for this run, instead of the 780 s the real
+    # budget and grace give, so a regression fails here by name.
+    HARD_STOP_SEC = 30
+    # The bound the run must finish under.  Measured at about 2 s.
+    PROMPT_SEC = 15
+    STUB_SECONDS = 300
+
+    def _make_stub(self, folder: Path) -> tuple[str, list[str]]:
+        """argv for a long-running process whose executable is named lsof.
+
+        A copy of sleep is tried first.  Where sleep is a multi-call binary
+        that runs only under its own name (uutils coreutils on newer Ubuntu), a
+        copy of this Python interpreter stands in.  On macOS neither works: a
+        copy of /bin/sleep, a platform binary, is killed at exec, and a copy of
+        a framework Python exits or shows as Python, so a tiny sleeper is
+        compiled with cc when a C compiler is installed.  Each shape must still
+        be running after a moment and show as lsof in ps, or the next is tried.
+        With none left the test is skipped with the reason and the platform,
+        except on macOS with a compiler, where it fails: the chain proof must
+        not vanish from the platform the wedge happens on."""
+        sleep = shutil.which("sleep") or next(
+            (p for p in ("/bin/sleep", "/usr/bin/sleep") if os.path.isfile(p)), None)
+        shapes = []
+        tried = []
+        if sleep is None:
+            tried.append("no sleep binary found")
+        else:
+            shapes.append(("a copy of sleep", os.path.realpath(sleep), [str(self.STUB_SECONDS)]))
+        shapes.append(("a copy of the Python interpreter", os.path.realpath(sys.executable),
+                       ["-I", "-S", "-c", "import time; time.sleep(%d)" % self.STUB_SECONDS]))
+        cc = self._c_compiler()
+        if cc is None:
+            tried.append("no C compiler to build a sleeper")
+        else:
+            shapes.append(("a compiled sleeper", None, []))
+        for index, (label, source, args) in enumerate(shapes):
+            stub = folder / ("stub-%d" % index) / "lsof"
+            stub.parent.mkdir()
+            try:
+                if source is None:
+                    code = stub.parent / "sleeper.c"
+                    code.write_text("#include <unistd.h>\nint main(void) { sleep(%d); return 0; }\n"
+                                    % self.STUB_SECONDS, encoding="utf-8")
+                    built = subprocess.run([*cc, "-o", str(stub), str(code)], capture_output=True,
+                                           text=True, timeout=120)
+                    if built.returncode != 0:
+                        tried.append("%s: cc exited %d (%s)" % (label, built.returncode,
+                                                                 " ".join(built.stderr.split())[:120]))
+                        continue
+                else:
+                    # Bytes and mode only: copy2 would also copy file flags,
+                    # which a normal user cannot set on a copy of a system binary.
+                    shutil.copyfile(source, stub)
+                    os.chmod(stub, 0o755)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                tried.append("%s: %s" % (label, type(exc).__name__))
+                continue
+            argv = [str(stub), *args]
+            probe = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+            try:
+                time.sleep(0.3)
+                alive = probe.poll() is None
+                name = _ucomm(probe.pid) if alive else ""
+            finally:
+                probe.kill()
+                probe.wait()
+            if alive and name == "lsof":
+                return label, argv
+            tried.append("%s: %s" % (label, "shows as %r" % name if alive else "exited"))
+        why = "no stub on %s runs as a long-lived lsof: %s" % (sys.platform, "; ".join(tried))
+        if sys.platform == "darwin" and cc is not None:
+            self.fail(why)
+        self.skipTest(why)
+
+    @staticmethod
+    def _c_compiler():
+        """The argv that runs a C compiler to build the sleeper with, or None.
+
+        On macOS /usr/bin/cc is a shim that offers to install the developer
+        tools when they are missing, so xcode-select and xcrun are asked first,
+        neither of which offers anything.  The compiler then runs through
+        xcrun, which hands it the SDK; the toolchain's own cc, run directly
+        from a Python that did not come through xcrun, finds no headers."""
+        if sys.platform != "darwin":
+            cc = shutil.which("cc")
+            return [cc] if cc else None
+        try:
+            selected = subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True, text=True, timeout=20)
+            if selected.returncode != 0:
+                return None
+            found = subprocess.run(["/usr/bin/xcrun", "--find", "cc"], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if found.returncode != 0 or not os.path.isfile(found.stdout.strip()):
+            return None
+        return ["/usr/bin/xcrun", "cc"]
+
+    def test_a_stuck_lsof_under_a_real_cleaner_cannot_cost_the_engine_its_report(self):
+        from vacuum import engine as engine_mod
+        work = _vacuum_budget
+        folder = Path(tempfile.mkdtemp(prefix="hhchain-"))
+        self.addCleanup(shutil.rmtree, str(folder), True)
+        label, stub = self._make_stub(folder)
+        pidfile = folder / "pids"
+        sandbox = folder / "sandbox"
+        sandbox.mkdir()
+        real_kill, real_killpg = os.kill, os.killpg
+
+        def pids(kind: str) -> list[int]:
+            try:
+                rows = pidfile.read_text(encoding="utf-8").split("\n")
+            except OSError:
+                return []
+            return [int(r.split()[1]) for r in rows if r.startswith(kind + " ")]
+
+        def kill_stubs() -> None:
+            # Always, by pid, even when the test failed, and only while the pid
+            # is still the stub.
+            for pid in pids("stub"):
+                if _ucomm(pid) == "lsof":
+                    try:
+                        real_kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+
+        self.addCleanup(kill_stubs)
+
+        class SigkillPassesTheStubBy:
+            """budget.py's os, except that SIGKILL to a group reaches every
+            member but the stub, as SIGKILL cannot end an lsof stuck in the
+            kernel.  A hung cleaner is still really killed."""
+
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+            def killpg(self, pgid, sig):
+                stubs = set(pids("stub"))
+                members = _group_members(pgid)
+                if sig != signal.SIGKILL or not stubs & set(members):
+                    return real_killpg(pgid, sig)
+                for pid in members:
+                    if pid not in stubs:
+                        try:
+                            real_kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+        harness = folder / "harness.py"
+        harness.write_text("CLEANER = %r\nSTUB = %r\nPIDFILE = %r\nSANDBOX = %r\n%s" % (
+            str(REPO / "scripts" / "hoghunter-clean"), stub, str(pidfile), str(sandbox),
+            _CHAIN_HARNESS_BODY), encoding="utf-8")
+        launcher = folder / "hoghunter-clean"
+        launcher.write_text('#!/bin/sh\nexec %s %s "$@"\n' % (shlex.quote(sys.executable), shlex.quote(str(harness))),
+                            encoding="utf-8")
+        launcher.chmod(0o755)
+        self.cfg["hoghunter_clean"] = str(launcher)
+
+        real_runner = engine_mod._run_in_own_group
+        seen = {}
+
+        def runner(cmd, timeout):
+            seen["cmd"], seen["timeout"] = cmd, timeout
+            started = time.monotonic()
+            seen["result"] = real_runner(cmd, timeout)
+            seen["elapsed"] = time.monotonic() - started
+            return seen["result"]
+
+        children = {}
+        with patch.object(self.engine, "_reclaim_budget", return_value=10), \
+             patch.object(engine_mod, "_RECLAIM_GRACE_SECONDS", self.HARD_STOP_SEC - 10), \
+             patch.object(engine_mod, "_run_in_own_group", runner), \
+             patch.object(work, "os", SigkillPassesTheStubBy()), \
+             patch.object(work, "_shutdown", False), \
+             patch.object(work, "_children", children):
+            try:
+                freed, reason, status = self.engine._hoghunter_reclaim("cheap")
+            except Exception as exc:  # noqa: BLE001 -- named, so a regression reads as what it is
+                self.fail("the engine lost the cleaner's report to %s: %s" % (type(exc).__name__, exc))
+            self.assertEqual(children, {}, "the engine still holds the cleaner's group")
+
+        self.assertEqual(seen["timeout"], self.HARD_STOP_SEC)
+        code, out, err, timed_out = seen["result"]
+        self.assertFalse(timed_out, "the engine sat out its %ss hard stop: the cleaner hung on the stuck lsof, "
+                                    "or the stuck lsof held the cleaner's output open (stderr tail %r)"
+                         % (self.HARD_STOP_SEC, err[-300:]))
+        self.assertEqual(code, 0, err[-600:])
+        self.assertLess(seen["elapsed"], self.PROMPT_SEC,
+                        "the report took %.1fs to come back (stub: %s)" % (seen["elapsed"], label))
+        report = json.loads(out)
+        self.assertIs(report["lsof_wedged"], True, report)
+        self.assertIs(report["lsof_probed"], True, report)
+        self.assertIs(report["lsof_answered"], False, report)
+        self.assertGreaterEqual(report["stuck_lsof"], 1, report)
+        self.assertEqual([c["reason"] for c in report["candidates"]], ["held open"],
+                         "a look that did not happen is not an empty room")
+        self.assertEqual((freed, status), (0, StepStatus.RAN), reason)
+        self.assertTrue(reason.startswith("open-file checks were unavailable because lsof is stuck"), reason)
+        self.assertEqual(self.engine._step_stuck_lsof, report["stuck_lsof"])
+
+        # The stub outlived the cleaner, in the cleaner's group, as a stuck lsof
+        # does, and the group still counts as stopped.  An empty group would
+        # count as stopped too, so the stub is shown to be there first.
+        [cleaner_pid], [stub_pid] = pids("cleaner"), pids("stub")
+        self.assertEqual(_ucomm(stub_pid), "lsof", "the stub is still running")
+        self.assertEqual(os.getpgid(stub_pid), cleaner_pid, "the stub is in the cleaner's group")
+        with self.assertRaises(ProcessLookupError, msg="the cleaner itself exited"):
+            os.kill(cleaner_pid, 0)
+        self.assertTrue(work.group_stopped(cleaner_pid), "a group whose only live member is lsof is stopped")
 
 
 class TestMaintenanceTimingAndIncomplete(_EngineHome):
@@ -2039,7 +2705,7 @@ class TestTickWatchdog(unittest.TestCase):
         import maintain
 
         with patch.object(maintain.os, "_exit", create=True) as exit_mock, patch.object(maintain.work_budget, "terminate_all", return_value=True):
-            with patch.object(maintain.time, "sleep"):
+            with patch.object(maintain.time, "sleep"), patch.object(maintain, "_watchdog_alerts"):
                 maintain._watchdog_exit(0.01)
         exit_mock.assert_called_once_with(3)
 
@@ -2053,9 +2719,118 @@ class TestTickWatchdog(unittest.TestCase):
         with patch.object(maintain.work_budget, "terminate_all", side_effect=terminate), \
              patch.object(maintain.housekeeper_lock, "force_release", side_effect=lambda: events.append("release")), \
              patch.object(maintain.os, "_exit", side_effect=lambda code: events.append("exit")), \
+             patch.object(maintain, "_watchdog_alerts", side_effect=lambda: events.append("alerts")), \
              patch.object(maintain.time, "sleep"):
             maintain._watchdog_exit(0.01)
-        self.assertEqual(events, ["terminate", "terminate", "exit"])
+        self.assertEqual(events, ["terminate", "alerts", "terminate", "exit"])
+
+    def _wait_out(self, maintain, stop_after: int, step: float = 1.0):
+        """Run the watchdog on a fake clock that moves `step` seconds per sleep, with
+        terminate_all failing until the `stop_after`th call.  Returns (stderr, alert times)."""
+        clock = [1000.0]
+        calls = [0]
+        alerts_at = []
+
+        def terminate():
+            calls[0] += 1
+            return calls[0] >= stop_after
+
+        def sleep(seconds):
+            clock[0] += step
+
+        err = io.StringIO()
+        with patch.object(maintain.work_budget, "terminate_all", side_effect=terminate), \
+             patch.object(maintain.os, "_exit"), \
+             patch.object(maintain, "_watchdog_alerts", side_effect=lambda: alerts_at.append(clock[0])), \
+             patch.object(maintain.time, "sleep", side_effect=sleep), \
+             patch.object(maintain.time, "monotonic", side_effect=lambda: clock[0]), \
+             contextlib.redirect_stderr(err):
+            maintain._watchdog_exit(0.01)
+        return err.getvalue(), alerts_at
+
+    def test_the_waiting_line_is_written_once_a_minute_with_the_time_waited(self):
+        """2026-12-03 the line went out once a second for 13 hours (1.7 MB) while
+        a stuck lsof kept the group alive.  Once a minute, with how long it has
+        waited, says the same thing."""
+        import maintain
+
+        err, _alerts = self._wait_out(maintain, stop_after=200)   # 199 failed attempts, about 3 minutes
+        lines = [ln for ln in err.splitlines() if "waiting for owned cleanup processes" in ln]
+        self.assertEqual(len(lines), 4, lines)
+        self.assertIn("(0s so far)", lines[0])
+        self.assertIn("(1m so far)", lines[1])
+        self.assertIn("(2m so far)", lines[2])
+        self.assertTrue(all("lock retained" in ln for ln in lines), lines)
+        self.assertEqual(maintain._waited_text(3 * 3600 + 5 * 60 + 9), "3h 05m")
+
+    def test_the_watchdog_checks_the_alerts_when_it_fires_and_hourly_while_it_waits(self):
+        """A tick the watchdog stops never reaches its own alert check, and
+        launchd starts no other tick while it waits, so on 2026-12-03 nothing
+        alive could tell anyone.  The watchdog checks them itself."""
+        import maintain
+
+        # The fake clock moves one step during the watchdog's own sleep, so it fires at 1000 + step.
+        _err, alerts_at = self._wait_out(maintain, stop_after=1)
+        self.assertEqual(alerts_at, [1001.0], "a tick that stopped at once still gets its alert check")
+        _err, alerts_at = self._wait_out(maintain, stop_after=2 * 3600 // 60 + 2, step=60.0)
+        fired = 1060.0
+        self.assertEqual(alerts_at, [fired, fired + 3600, fired + 7200], alerts_at)
+
+    def test_the_watchdog_alert_check_cannot_hold_up_the_barrier(self):
+        """The alert check runs in its own thread.  One that never returns (an
+        import wedged behind the main thread's import lock) or raises costs the
+        watchdog at most the join, never the lock barrier."""
+        import maintain
+
+        release = threading.Event()
+        try:
+            # Bounded, so a regression fails the elapsed-time assertion instead of hanging.
+            with patch.object(maintain, "_check_alerts_now", side_effect=lambda: release.wait(30)):
+                started = time.monotonic()
+                maintain._watchdog_alerts(join_seconds=0.2)
+                self.assertLess(time.monotonic() - started, 2.0)
+            with patch.object(maintain, "_check_alerts_now", side_effect=RuntimeError("store unreadable")):
+                maintain._watchdog_alerts(join_seconds=1.0)
+        finally:
+            release.set()
+
+    def test_the_watchdog_says_in_the_log_when_it_cannot_check_the_alerts(self):
+        """Kody, PR 441: a watchdog that fires while the tick is still inside its
+        vacuum imports finds no check to run, and a check that fails is not
+        swallowed in silence.  Both are written to the log, and a NameError
+        raised inside the check is a failure of the check, not a missing one."""
+        import maintain
+
+        saved = maintain._check_alerts_now
+        err = io.StringIO()
+        del maintain._check_alerts_now
+        try:
+            with patch.object(maintain.sys, "stderr", err):
+                maintain._watchdog_alerts(join_seconds=5.0)
+        finally:
+            maintain._check_alerts_now = saved
+        self.assertIn("could not check the alerts: the tick never finished its imports", err.getvalue())
+
+        for failure, said in ((RuntimeError("store unreadable"), "alert check failed: RuntimeError: store unreadable"),
+                              (NameError("name 'x' is not defined"), "alert check failed: NameError")):
+            err = io.StringIO()
+            with patch.object(maintain, "_check_alerts_now", side_effect=failure), \
+                 patch.object(maintain.sys, "stderr", err):
+                maintain._watchdog_alerts(join_seconds=5.0)
+            self.assertIn(said, err.getvalue())
+            self.assertNotIn("never finished its imports", err.getvalue())
+
+    def test_the_watchdog_alert_check_posts_what_evaluate_alerts_says(self):
+        import maintain
+
+        due = alerts.AlertDecision(True, "reclaim_stalled", "Disk space is low")
+        quiet = alerts.AlertDecision(False, "lsof_stuck", "quiet")
+        posted = []
+        with patch.object(maintain, "evaluate_alerts", return_value=[due, quiet]), \
+             patch.object(maintain, "current_occupancy", return_value=None), \
+             patch.object(maintain, "notify_macos", side_effect=lambda title, body: posted.append((title, body))):
+            maintain._check_alerts_now(store=Mock(cfg={}))
+        self.assertEqual(posted, [("Hog Hunter", "Disk space is low")])
 
     def test_a_hard_exit_keeps_owner_until_death_then_allows_immediate_recovery(self):
         from vacuum.lock import HousekeeperLock, owner_path_for
