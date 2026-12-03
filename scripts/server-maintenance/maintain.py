@@ -96,6 +96,7 @@ class Maintenance:
         self.lock_state = "unknown"
         self.removed_file_bytes = 0
         self.filesystem_mismatches = []
+        self._mismatch_keys = set()
 
     def path(self, absolute):
         return self.root / absolute.lstrip("/")
@@ -147,7 +148,9 @@ class Maintenance:
         record = {"strategy": strategy, "path": absolute,
                   "resolved_path": str(self.resolved(path)),
                   "intended_device": intended, "real_device": real}
-        if record not in self.filesystem_mismatches:
+        key = (strategy, absolute, record["resolved_path"], intended, real)
+        if key not in self._mismatch_keys:
+            self._mismatch_keys.add(key)
             self.filesystem_mismatches.append(record)
         return record
 
@@ -163,7 +166,10 @@ class Maintenance:
         """
         mount = self.path("/mnt/fleet-extra")
         try:
-            if not os.path.ismount(mount):
+            # Mount detection runs on the resolved path, not the name:
+            # ismount answers False for any symlink, so a fleet anchor
+            # reached through a symlink chain would never be measured.
+            if not os.path.ismount(self.resolved(mount)):
                 return None
             device = self.device_of(mount)
             if device is None or device == self.device_of(self.root):
@@ -707,6 +713,7 @@ class Maintenance:
                 raise ValueError("unknown mode or strategy")
             requested_strategies = tuple(strategies)
             self.filesystem_mismatches = []
+            self._mismatch_keys = set()
             result["started_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
             if manual:
                 result["manual"] = True
