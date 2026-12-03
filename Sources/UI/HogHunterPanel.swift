@@ -81,6 +81,11 @@ struct HogHunterPanel: View {
         )
     }
     @State private var beakX: CGFloat = HogHunterPanel.panelWidth - 55
+    /// Measured height of the quick view's fixed content (header,
+    /// flagged issues, uncapped summary, feedback, plus the
+    /// activity list's 100pt minimum) as laid out by the hidden
+    /// sizing stack.  Nil until the first measurement lands.
+    @State private var quickViewFixedContentHeight: CGFloat?
     @State private var panelInstanceId = UUID()
     private var directoryUsage: DirectoryUsageStore { store.directoryUsage }
     let isQuickView: Bool
@@ -506,16 +511,27 @@ struct HogHunterPanel: View {
     /// graphical CPU meters, RAM usage, storage of all kinds (Mac internal/external and
     /// Server root / fleet-extra), and active hogs in a single high-density view.
     private var quickView: some View {
-        // Two layouts, first that fits: the summary at its natural height
-        // (no scroll, the layout the menu bar window wants), and — only
-        // when the whole content would overrun the fixed 640pt frame (a
-        // full page of drives plus flagged-issue banners plus feedback) —
-        // the summary in a bounded scroll region.  The uncapped layout
-        // clips in that case (Sentry, HH#431): the header is pushed off
-        // the top of the window and the feedback off the bottom.
-        ViewThatFits(in: .vertical) {
-            quickViewContent(cappedSummary: false)
-            quickViewContent(cappedSummary: true)
+        // The summary is at its natural height (no scroll, the layout the
+        // menu bar window wants) unless the fixed content — header,
+        // flagged issues, summary, feedback, plus the activity list's
+        // 100pt minimum — would overrun the fixed 640pt frame (a full
+        // page of drives plus flagged-issue banners plus feedback), in
+        // which case the summary scrolls in a bounded region instead.
+        // The decision is measured, not guessed: a hidden sizing stack
+        // lays out the same fixed sections with a 100pt activity
+        // placeholder and reports its height, so the activity list's row
+        // count — its ideal height grows with every running process —
+        // can never select the cap (Kody, HH#431).  The uncapped layout
+        // clips in the overfull case (Sentry, HH#431): the header is
+        // pushed off the top of the window and the feedback off the bottom.
+        let capped = (quickViewFixedContentHeight ?? 0) > Self.panelHeight
+        return VStack(alignment: .leading, spacing: 9) {
+            quickViewHeader
+            flaggedIssuesSection
+            summarySection(capped: capped)
+            CompactActivityLists(vps: store.maintain.vpsStore, isOverview: false)
+                .frame(minHeight: 100, maxHeight: .infinity, alignment: .topLeading)
+            panelActionFeedback
         }
         .font(.system(size: 11))
         .padding(.horizontal, 14)
@@ -531,44 +547,60 @@ struct HogHunterPanel: View {
                 .stroke(Color(nsColor: .separatorColor).opacity(0.8), lineWidth: 1)
         )
         .background(MenuBarAnchorFinder { x in beakX = x })
+        .background(quickViewSizingStack)
     }
 
-    private func quickViewContent(cappedSummary: Bool) -> some View {
+    /// Hidden stack that measures the quick view's fixed content — header,
+    /// flagged issues, uncapped summary, feedback — with a 100pt stand-in
+    /// for the activity list's minimum height, at the same spacing and
+    /// padding as the live stack.  Its height decides the summary cap;
+    /// the activity list itself is deliberately absent so its row count
+    /// cannot participate in the decision.
+    private var quickViewSizingStack: some View {
         VStack(alignment: .leading, spacing: 9) {
-            // Header
-            HStack(spacing: 6) {
-                Image("HogProfile")
-                    .renderingMode(.original)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(width: 16, height: 14)
-                Text("Hog Hunter")
-                    .font(.system(size: 13, weight: .semibold))
-                if store.isStale {
-                    lateReadingsControl
-                }
-                Spacer()
-                Button("Cleaner", systemImage: "sparkles") {
-                    HogActions.hidePanels()
-                    DetachedWindowManager.shared.openCleaner(store: store)
-                }
-                .help("Open Disk Cleaner")
-                Button("Dashboard", systemImage: "rectangle.split.2x1") {
-                    HogActions.hidePanels()
-                    DetachedWindowManager.shared.openDetachedWindow(store: store)
-                }
-                .help("Open Dashboard")
-                settingsMenu
-            }
-
-            // Area for prioritized flagged issues / system alerts
+            quickViewHeader
             flaggedIssuesSection
-
-            summarySection(capped: cappedSummary)
-
-            CompactActivityLists(vps: store.maintain.vpsStore, isOverview: false)
-                .frame(minHeight: 100, maxHeight: .infinity, alignment: .topLeading)
+            summarySection(capped: false)
+            Color.clear.frame(height: 100)
             panelActionFeedback
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
+        .padding(.top, 18)
+        .fixedSize(horizontal: false, vertical: true)
+        .hidden()
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { newHeight in
+            if quickViewFixedContentHeight != newHeight { quickViewFixedContentHeight = newHeight }
+        }
+    }
+
+    /// The quick-view header row: hog icon, title, and the Cleaner /
+    /// Dashboard / settings controls.
+    private var quickViewHeader: some View {
+        HStack(spacing: 6) {
+            Image("HogProfile")
+                .renderingMode(.original)
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 16, height: 14)
+            Text("Hog Hunter")
+                .font(.system(size: 13, weight: .semibold))
+            if store.isStale {
+                lateReadingsControl
+            }
+            Spacer()
+            Button("Cleaner", systemImage: "sparkles") {
+                HogActions.hidePanels()
+                DetachedWindowManager.shared.openCleaner(store: store)
+            }
+            .help("Open Disk Cleaner")
+            Button("Dashboard", systemImage: "rectangle.split.2x1") {
+                HogActions.hidePanels()
+                DetachedWindowManager.shared.openDetachedWindow(store: store)
+            }
+            .help("Open Dashboard")
+            settingsMenu
         }
     }
 
@@ -577,8 +609,8 @@ struct HogHunterPanel: View {
     /// to a page), and at its natural height it overran the old 240pt
     /// scroll frame by a few points, which bought a purposeless
     /// few-pixel scroll at the top of the window — so it is fixed, not a
-    /// scroll region, whenever it fits.  Only the ViewThatFits fallback
-    /// caps it: when the whole panel would overrun the 640pt frame, the
+    /// scroll region, whenever it fits.  Only the measured fallback
+    /// caps it: when the fixed content would overrun the 640pt frame, the
     /// summary scrolls internally instead of the panel clipping.
     @ViewBuilder
     private func summarySection(capped: Bool) -> some View {
@@ -592,6 +624,7 @@ struct HogHunterPanel: View {
         if capped {
             ScrollView(.vertical) { summary }
                 .frame(height: Self.quickViewSummaryFallbackHeight)
+                .accessibilityIdentifier("quickViewSummaryFallbackScroll")
                 .accessibilityLabel("Resource summary, scroll for more drives")
         } else {
             summary
@@ -1316,7 +1349,7 @@ struct HogHunterPanel: View {
     /// The maximum expected quick-view height for the consolidated menu bar
     /// window with graphical CPU meters, RAM, storage of all kinds and alerts.
     static let panelHeight: CGFloat = 640
-    /// The summary's height in the ViewThatFits fallback, when the whole
+    /// The summary's height in the measured fallback, when the fixed
     /// quick-view content would overrun the 640pt frame.  Worst-case
     /// content measures about 715pt (five drives on a page, three flagged
     /// issues, feedback shown), of which the summary is about 345pt;
