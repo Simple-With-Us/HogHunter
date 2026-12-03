@@ -69,6 +69,70 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("fleet_extra", result)
         self.assertTrue(result["pressure"])
 
+    def fake_devices(self, overrides):
+        # Mocked filesystem data: the named paths report the given device,
+        # every other path keeps the fixture's real device.
+        real_device_of = self.tool.device_of
+        def device_of(path):
+            for fragment, device in overrides.items():
+                if fragment in str(path):
+                    return device
+            return real_device_of(path)
+        self.tool.device_of = device_of
+
+    def test_target_on_a_different_real_device_is_not_acted_on_or_credited(self):
+        # The directory name says root filesystem; its resolved device is a
+        # different one, so its bytes must not be credited to the root and
+        # nothing under it may be removed under root accounting.
+        p = self.cache()
+        self.fake_devices({"var/cache/apt/archives": 424242})
+        result = self.tool.execute("run", ["package-cache"], True)
+        self.assertTrue(p.exists())
+        item = result["strategies"][0]
+        self.assertEqual(item["candidate_count"], 0)
+        self.assertEqual(item["removed_count"], 0)
+        self.assertEqual(item["reclaimable_bytes"], 0)
+        self.assertEqual(result["reclaimable_bytes"], 0)
+        self.assertEqual(result["removed_file_bytes"], 0)
+        self.assertIn("real filesystem differs", item["reason"])
+        mismatches = item["filesystem_mismatches"]
+        self.assertEqual(len(mismatches), 1)
+        self.assertEqual(mismatches[0]["path"], "/var/cache/apt/archives")
+        self.assertEqual(mismatches[0]["real_device"], 424242)
+        self.assertEqual(mismatches[0]["intended_device"], self.root.stat().st_dev)
+        self.assertEqual(result["filesystem_mismatches"], mismatches)
+
+    def test_walk_root_whose_final_hop_lands_on_another_device_is_skipped(self):
+        # A fleet-extra path whose final hop lands on a different device:
+        # the walk must not enter it and must report the mismatch instead.
+        target = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_abc123")
+        self.fake_devices({"fleet-extra/Code": 424242})
+        self.assertEqual(self.tool.walk_files("git-tmp-pack"), [])
+        mismatches = [r for r in self.tool.filesystem_mismatches if r["strategy"] == "git-tmp-pack"]
+        self.assertEqual(len(mismatches), 1)
+        self.assertEqual(mismatches[0]["path"], "/mnt/fleet-extra/Code")
+        self.assertEqual(mismatches[0]["real_device"], 424242)
+        result = self.tool.execute("run", ["git-tmp-pack"], True)
+        self.assertTrue(target.exists())
+        self.assertEqual(result["strategies"][0]["removed_count"], 0)
+
+    def test_same_device_target_is_unchanged_and_bytes_follow_the_real_device(self):
+        p = self.cache()
+        result = self.tool.execute("scan", ["package-cache"], manual=True)
+        item = result["strategies"][0]
+        self.assertEqual(item["candidate_count"], 1)
+        self.assertEqual(item["reclaimable_bytes"], p.stat().st_size)
+        self.assertEqual(item["filesystem_devices"], [self.root.stat().st_dev])
+        self.assertEqual(result["filesystem_mismatches"], [])
+        self.assertNotIn("filesystem_mismatches", item)
+
+    def test_fleet_extra_name_resolving_to_root_device_is_not_the_fleet_volume(self):
+        # The mount name is present but the resolved path lands on the root
+        # device, so reporting it as fleet-extra would credit the wrong disk.
+        (self.root / "mnt/fleet-extra").mkdir(parents=True)
+        with patch.object(m.os.path, "ismount", lambda _: True):
+            self.assertIsNone(self.tool.measure_fleet_extra())
+
     def test_healthy_does_not_inventory_run_or_lock(self):
         self.pressure.update(free_bytes=60 * 1024**3, used_percent=40)
         self.tool.files = lambda _: self.fail("healthy path scanned filesystem")
