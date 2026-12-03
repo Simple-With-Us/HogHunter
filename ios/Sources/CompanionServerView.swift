@@ -672,7 +672,7 @@ private struct ServerReadings: View {
 
     @ViewBuilder
     private var processesSection: some View {
-        if let processes = server.processes {
+        if let processes = server.processes(for: processRanking) {
             Section("Top Server Processes") {
                 if processes.isEmpty {
                     Text("No processes in the server's latest reading.")
@@ -911,7 +911,7 @@ struct ServerOverviewActivity: View {
     @AppStorage(ServerProcessRankingPicker.storageKey) private var processRanking = CompanionServerProcess.Ranking.cpu
 
     var body: some View {
-        if let processes = server.processes, !processes.isEmpty {
+        if let processes = server.processes(for: processRanking), !processes.isEmpty {
             let ranked = processRanking.ranked(processes)
             Section("Server Top Activity") {
                 ServerProcessRankingPicker(title: "Rank Server Activity By", ranking: $processRanking)
