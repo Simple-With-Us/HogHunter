@@ -85,7 +85,10 @@ final class OverviewLayoutTests: XCTestCase {
         let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { suite.removePersistentDomain(forName: suiteName) }
         let rows: [(String, Double, UInt64)] = (0..<32).map { index in
-            ("Worker \(index)", Double(100 - index), UInt64(index + 1) * 100_000_000)
+            let name = "Worker \(index)"
+            let cpuPercent = Double(100 - index)
+            let memoryBytes = UInt64(index + 1) * UInt64(100_000_000)
+            return (name, cpuPercent, memoryBytes)
         }
         let store = populatedStore(suite, processRows: rows)
         XCTAssertEqual(store.rows.first?.name, "Worker 0")
