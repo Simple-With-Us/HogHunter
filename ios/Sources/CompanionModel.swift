@@ -624,6 +624,8 @@ final class CompanionModel {
             if let index = snapshot?.rows.firstIndex(where: { $0.id == row.id }) {
                 snapshot?.rows.remove(at: index)
             }
+            snapshot?.cpuRows?.removeAll(where: { $0.id == row.id })
+            snapshot?.memoryRows?.removeAll(where: { $0.id == row.id })
             return CompanionQuitResponse(
                 status: force ? "forced" : "asked",
                 pid: pid,
@@ -649,6 +651,12 @@ final class CompanionModel {
         if isDemoMode {
             if let index = snapshot?.rows.firstIndex(where: { $0.id == row.id }) {
                 snapshot?.rows[index].isTamed = (action == "tame")
+            }
+            if let index = snapshot?.cpuRows?.firstIndex(where: { $0.id == row.id }) {
+                snapshot?.cpuRows?[index].isTamed = (action == "tame")
+            }
+            if let index = snapshot?.memoryRows?.firstIndex(where: { $0.id == row.id }) {
+                snapshot?.memoryRows?[index].isTamed = (action == "tame")
             }
             return CompanionTameResponse(
                 status: "success",
