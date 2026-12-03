@@ -250,6 +250,24 @@ final class CompanionServerActionParsingTests: XCTestCase {
                        .maintain(mode: "scan", strategies: ["docker-images"], imageRemovalAcknowledged: false), "a scan changes nothing")
     }
 
+    func testMaintenanceTargetMustBeASingleOpaqueUUID() {
+        let path = CompanionService.serverMaintainPath
+        let id = UUID()
+        let request = CompanionServerActionRequest.maintain(
+            mode: "run", strategies: ["package-cache"], imageRemovalAcknowledged: false, targetID: id
+        )
+        XCTAssertEqual(parse(String(decoding: request.body, as: UTF8.self), path: path), request)
+        for invalid in [#"null"#, "1", #"["server.tailnet"]"#, #""server.tailnet""#] {
+            XCTAssertNil(parse(
+                #"{"mode":"run","strategies":["package-cache"],"targetID":\#(invalid)}"#, path: path
+            ))
+        }
+        XCTAssertNil(parse(
+            #"{"mode":"run","strategies":["package-cache"],"targetID":"\#(id.uuidString)","targetID":"\#(id.uuidString)"}"#,
+            path: path
+        ))
+    }
+
     func testWhatThePhoneSendsIsWhatTheMacReads() {
         let requests: [CompanionServerActionRequest] = [
             .process(rowId: id, action: "forceQuit"),
@@ -773,6 +791,34 @@ final class CompanionServerActionsTests: XCTestCase {
         XCTAssertEqual(reply.status, 200)
         XCTAssertEqual(setup.maintenance.arguments.first, ["sudo", "-n", "/usr/local/sbin/hoghunter-maintain", "scan", "--manual", "--strategy", "package-cache"])
         XCTAssertEqual(try decode(reply).maintenance?.status, "planned")
+    }
+
+    func testAConfirmedCleanupCannotRetargetWhenTheMacSwitchesServers() async throws {
+        let setup = try await make(reading: reading(), maintenance: planned(["package-cache"]))
+        let selectedTarget = setup.vps.maintenanceTargetID
+        setup.vps.setHost("other.tailnet")
+        for _ in 0..<200 where setup.vps.snapshot == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(setup.vps.snapshot)
+
+        let old = await setup.actions.perform(
+            .maintain(mode: "run", strategies: ["package-cache"],
+                      imageRemovalAcknowledged: false, targetID: selectedTarget), device: "iPhone"
+        )
+        XCTAssertEqual(old.status, 409)
+        XCTAssertEqual(try decode(old).status, "changed")
+        XCTAssertFalse(setup.maintenance.called)
+
+        let current = await setup.actions.perform(
+            .maintain(mode: "scan", strategies: ["package-cache"],
+                      imageRemovalAcknowledged: false, targetID: setup.vps.maintenanceTargetID), device: "iPhone"
+        )
+        XCTAssertEqual(current.status, 200)
+        XCTAssertTrue(setup.maintenance.called)
+
+        setup.vps.setHost("server.tailnet")
+        XCTAssertNotEqual(setup.vps.maintenanceTargetID, selectedTarget)
     }
 
     func testARunWithImagesAndNoAcknowledgementDoesNothing() async throws {
