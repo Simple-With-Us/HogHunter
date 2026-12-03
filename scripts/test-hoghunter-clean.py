@@ -6577,6 +6577,34 @@ def test_hh258_any_repository_or_mirror_keeps_a_nested_cache(hh):
             sealed.chmod(0o700)
         assert refusal in ("could not walk it for repositories (OSError)",
                            "holds a git repository at out/sealed/dep/.git"), refusal
+        # The final scoped review: HEAD of any type and in any case, a git
+        # directory that reaches its store through commondir, and a SwiftPM
+        # store below the top, each keep the cache.
+        odd = swiftpm_scratch(home, home / "private-tmp" / "bf2799-odd.Xq3Lp9" / ".build")
+        deep = odd / "out" / "nested" / "SourcePackages" / "repositories"
+        linked = deep / "Foo-1a2b3c4d"
+        subprocess.run(["/usr/bin/git", "init", "-q", "--bare", str(linked)], check=True, capture_output=True)
+        (linked / "HEAD").unlink()
+        (linked / "HEAD").symlink_to("refs/heads/main")
+        assert hh._nested_repository_refusal(odd) == \
+            "holds a git repository at out/nested/SourcePackages/repositories/Foo-1a2b3c4d", "a linked HEAD"
+        shutil.rmtree(linked)
+        lower = odd / "out" / "lower"
+        subprocess.run(["/usr/bin/git", "init", "-q", "--bare", str(lower)], check=True, capture_output=True)
+        (lower / "HEAD").rename(lower / "head")
+        assert hh._nested_repository_refusal(odd) == "holds a git repository at out/lower", "a head in lower case"
+        shutil.rmtree(lower)
+        common = odd / "out" / "worktree-gitdir"
+        common.mkdir(parents=True)
+        (common / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (common / "commondir").write_text("../../elsewhere\n", encoding="utf-8")
+        assert hh._nested_repository_refusal(odd) == "holds a git repository at out/worktree-gitdir", "commondir"
+        shutil.rmtree(common)
+        (deep / "signing.p12").write_text("x", encoding="utf-8")
+        assert hh._nested_repository_refusal(odd) == "holds a mirror in out/nested/SourcePackages/repositories/"
+        shutil.rmtree(odd / "out" / "nested")
+        (odd / "out" / "other" / "repositories" / "x").mkdir(parents=True)
+        assert hh._nested_repository_refusal(odd) is None, "a folder named repositories that is no SwiftPM store"
         with mock.patch.object(hh, "_git", side_effect=AssertionError("a git command was run")):
             assert hh._nested_repository_refusal(spm) is not None
             assert hh._nested_repository_refusal(dd) is not None
