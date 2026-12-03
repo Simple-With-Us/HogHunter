@@ -140,6 +140,22 @@ enum FlaggedIssueEvaluator {
         HogFormat.memory(bytes)
     }
 
+    /// Whether a runaway-CPU issue may offer Quit for `hog`: only when a
+    /// row with the hog's exact id is among the rows currently advertised
+    /// (the displayed live rows, which are also the rows the companion
+    /// snapshot advertises) and that row itself may quit — its members
+    /// passed the permissions and protection checks when the row was built,
+    /// and `ProcessControl` re-checks each member's identity against the
+    /// live process table before signalling anything.  Row ids encode
+    /// identity — a process row's id carries its pid and start time, a
+    /// group row's its group key — so a process that has exited, or whose
+    /// pid was recycled by a different process, never matches, and neither
+    /// does a hog the display is not advertising right now or a history
+    /// row.  Pure, so the gating is testable without a store.
+    static func quitOffered(for hog: HogRow, advertisedRows: [HogRow]) -> Bool {
+        advertisedRows.first { $0.id == hog.id }?.canQuit == true
+    }
+
     @MainActor
     static func evaluate(
         macStore: HogStore,
@@ -214,6 +230,11 @@ enum FlaggedIssueEvaluator {
         }
 
         // MARK: - Mac Memory & CPU
+        // Pressure and CPU warnings describe the live sample, so they carry
+        // the sample's time, not the moment this evaluation happened to run:
+        // a warning built from an older sample must not pose as a reading
+        // taken now (HH-256).
+        let sampleTime = macStore.pulse.sampledAt == .distantPast ? Date() : macStore.pulse.sampledAt
         if macStore.pulse.pressure == .critical {
             issues.append(FlaggedIssue(
                 id: "mac.memory.critical",
@@ -221,7 +242,8 @@ enum FlaggedIssueEvaluator {
                 message: "System is experiencing severe RAM pressure.",
                 priority: .critical,
                 host: .mac,
-                category: .memory
+                category: .memory,
+                timestamp: sampleTime
             ))
         } else if macStore.pulse.pressure == .warning {
             issues.append(FlaggedIssue(
@@ -230,13 +252,20 @@ enum FlaggedIssueEvaluator {
                 message: "RAM pressure is elevated; heavy processes may swap.",
                 priority: .medium,
                 host: .mac,
-                category: .memory
+                category: .memory,
+                timestamp: sampleTime
             ))
         }
 
-        // Heavy runaway processes (evaluated by highest CPU regardless of current view sort)
-        let topHogs = macStore.rows.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(3)
-        for hog in topHogs where hog.cpuPercent >= 200.0 {
+        // Heavy runaway processes, evaluated from the FULL live sample
+        // (`runawayCPUHogRows`), never from the displayed rows: the display
+        // list is the top slice by the current Sort, so with Sort set to
+        // Memory a CPU hog holding little memory drops out of it, and while
+        // a history window is selected the displayed rows are history
+        // aggregates whose CPU is an average over the window, not a live
+        // reading (HH-256).  Quit is offered only for a hog whose exact row
+        // is currently advertised and may quit — see `quitOffered`.
+        for hog in macStore.runawayCPUHogRows where hog.cpuPercent >= 200.0 {
             issues.append(FlaggedIssue(
                 id: CompanionFlaggedIssue.quitIssueID(forRow: hog.id),
                 title: "Runaway CPU Hog: \(hog.name)",
@@ -244,7 +273,8 @@ enum FlaggedIssueEvaluator {
                 priority: hog.cpuPercent >= 300.0 ? .critical : .high,
                 host: .mac,
                 category: .cpu,
-                actionTitle: hog.canQuit ? "Quit" : nil
+                actionTitle: Self.quitOffered(for: hog, advertisedRows: macStore.rows) ? "Quit" : nil,
+                timestamp: sampleTime
             ))
         }
 
