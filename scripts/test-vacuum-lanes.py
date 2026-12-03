@@ -3083,10 +3083,19 @@ class TestBoundedWork(unittest.TestCase):
             self.assertEqual(budget.stuck_on_host("lsof"), 4)
             self.assertEqual(ps.call_count, 1, "asked once per process")
             self.assertEqual(ps.call_args.args[0], ["ps", "-axo", "pid=,stat=,etime=,ucomm="])
-        for failure in (OSError("no ps"), subprocess.TimeoutExpired("ps", 2)):
+        failures = (OSError("no ps"), subprocess.TimeoutExpired("ps", 2),
+                    subprocess.CompletedProcess(["ps"], 1, rows, ""))
+        for failure in failures:
+            # Kody, PR 441: a failed probe is not "no pile" for the rest of the
+            # tick.  It answers 0, is not remembered, and the next call asks ps again.
+            first = {"side_effect": failure} if isinstance(failure, BaseException) else {"return_value": failure}
             with patch.object(budget, "_stuck_on_host", {}), \
-                 patch("vacuum.budget.subprocess.run", side_effect=failure):
+                 patch("vacuum.budget.subprocess.run", **first):
                 self.assertEqual(budget.stuck_on_host("lsof"), 0, "a failed probe is not a pile")
+                self.assertNotIn("lsof", budget._stuck_on_host, f"a failed probe is not remembered: {failure!r}")
+                with patch("vacuum.budget.subprocess.run", return_value=self._ps(rows)) as ps:
+                    self.assertEqual(budget.stuck_on_host("lsof"), 4, "the next call asks again")
+                    self.assertEqual(ps.call_count, 1)
 
     def test_three_stuck_on_the_host_mean_another_would_only_join_them(self):
         from vacuum import budget

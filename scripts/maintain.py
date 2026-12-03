@@ -86,17 +86,34 @@ _WATCHDOG_ALERT_JOIN_SEC = 30.0
 def _watchdog_alerts(join_seconds: float = _WATCHDOG_ALERT_JOIN_SEC) -> None:
     """Run the alert check without letting it hold up the watchdog.
 
-    Every failure is swallowed: the watchdog's one job is the lock barrier, and
-    an alert that cannot be posted must never delay or break it.  The check
-    itself, `_check_alerts_now`, is defined below the vacuum imports and uses
-    them as they are, so it never imports anything.  A watchdog that fires
-    while those imports are still wedged finds it undefined, and that failure
-    is swallowed too."""
-    def run() -> None:
+    No failure may delay or break the watchdog: its one job is the lock
+    barrier, and an alert that cannot be posted must never get in its way.  The
+    check itself, `_check_alerts_now`, is defined below the vacuum imports and
+    uses them as they are, so it never imports anything.  A watchdog that
+    fires while those imports are still wedged finds it undefined, and cannot
+    check the alerts then: the check needs those modules, and an import from
+    here would wait on the main thread's.  It writes that to the log, the one
+    case where a stopped tick still tells nobody (Known Limits in the HH-258
+    rollout).  Any other failure of the check is written to the log too."""
+    def say(line: str) -> None:
         try:
-            _check_alerts_now()
-        except BaseException:  # noqa: BLE001 -- observability must never break the barrier
+            sys.stderr.write(line)
+            sys.stderr.flush()
+        except Exception:  # noqa: BLE001
             pass
+
+    def run() -> None:
+        # Looked up by name, so a NameError raised inside the check is not
+        # mistaken for the check being undefined.  It is defined after the
+        # last vacuum import, so defined means those imports finished.
+        check = globals().get("_check_alerts_now")
+        if check is None:
+            say("[hoghunter] watchdog could not check the alerts: the tick never finished its imports\n")
+            return
+        try:
+            check()
+        except BaseException as exc:  # noqa: BLE001 -- observability must never break the barrier
+            say(f"[hoghunter] watchdog alert check failed: {type(exc).__name__}: {str(exc)[:200]}\n")
 
     try:
         worker = threading.Thread(target=run, name="hoghunter-watchdog-alerts", daemon=True)

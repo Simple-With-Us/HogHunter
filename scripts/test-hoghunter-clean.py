@@ -6878,6 +6878,40 @@ def test_hh258_the_nested_walk_is_bounded(hh):
         assert {p for p, _ in hh._nested_cache_dirs(holder, time.time() + 60)} == set(caches.values())
 
 
+def test_hh258_the_nested_walk_stops_reading_a_folder_at_the_cap(hh):
+    """The cap bounds the read itself, not only the verdict: a folder with a
+    huge listing is read no further than one entry past the cap, rather than
+    listed and sorted whole before the cap is checked (Kody, PR 441)."""
+    with fake_home(hh) as home:
+        holder = home / "wide-verify"
+        holder.mkdir()
+        for i in range(50):
+            (holder / f"d{i:02d}").mkdir()
+        real_scandir = os.scandir
+        read = []
+
+        class CountingScandir:
+            def __init__(self, path):
+                self._it = real_scandir(path)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self._it.close()
+                return False
+
+            def __iter__(self):
+                for entry in self._it:
+                    read.append(entry.name)
+                    yield entry
+
+        with mock.patch.object(hh, "_NESTED_CACHE_MAX_ENTRIES", 3), \
+                mock.patch.object(hh.os, "scandir", side_effect=CountingScandir):
+            assert hh._nested_cache_dirs(holder, time.time() + 60) == []
+        assert len(read) <= 4, f"read {len(read)} entries of a folder past a cap of 3"
+
+
 # Entries a person or an agent might leave at the top of a SwiftPM scratch
 # path, none of which SwiftPM writes there: a file whose text is given, a
 # folder (None) holding a person's own file, or one of SwiftPM's own names as

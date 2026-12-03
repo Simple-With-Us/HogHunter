@@ -250,7 +250,8 @@ _stuck_executables: set[str] = set()
 # earlier ticks left behind, which the per-process set above cannot see.
 STUCK_MIN_AGE_SEC = 600
 STUCK_PILE_LIMIT = 3
-# What the host probe found, per executable.  Asked once per process.
+# What the host probe found, per executable.  Asked once per process, and
+# only a probe that answered is remembered.
 _stuck_on_host: dict[str, int] = {}
 
 
@@ -275,7 +276,11 @@ def stuck_on_host(executable: str) -> int:
 
     Names and states only, never argv.  macOS marks uninterruptible wait U and
     Linux marks it D.  A probe that fails answers 0, so the caller goes on to
-    its own bounded run rather than skip on a guess."""
+    its own bounded run rather than skip on a guess, and the failure is not
+    remembered: the next call asks ps again, so one ps that failed cannot
+    stand for "no pile" for the rest of the tick.  The callers ask at most
+    once per lane report and once per LSOF_CACHE_SECONDS, so a ps that keeps
+    failing costs a few bounded probes, not one per lane."""
     with _children_lock:
         if executable in _stuck_on_host:
             return _stuck_on_host[executable]
@@ -283,22 +288,23 @@ def stuck_on_host(executable: str) -> int:
     try:
         rows = subprocess.run(["ps", "-axo", "pid=,stat=,etime=,ucomm="], capture_output=True,
                               text=True, timeout=2, start_new_session=True)
-        if rows.returncode == 0:
-            for row in rows.stdout.splitlines():
-                # ucomm is the executed file's name on macOS, never argv;
-                # on Linux a process can set it (see _group_rows), which
-                # here can only make the lane check fail closed.  It can hold
-                # spaces, so it is split off last.
-                parts = row.split(None, 3)
-                if len(parts) != 4 or parts[1][:1] not in ("U", "D"):
-                    continue
-                if parts[3].strip() != executable:
-                    continue
-                age = _etime_seconds(parts[2])
-                if age is not None and age >= STUCK_MIN_AGE_SEC:
-                    count += 1
+        if rows.returncode != 0:
+            return 0
+        for row in rows.stdout.splitlines():
+            # ucomm is the executed file's name on macOS, never argv;
+            # on Linux a process can set it (see _group_rows), which
+            # here can only make the lane check fail closed.  It can hold
+            # spaces, so it is split off last.
+            parts = row.split(None, 3)
+            if len(parts) != 4 or parts[1][:1] not in ("U", "D"):
+                continue
+            if parts[3].strip() != executable:
+                continue
+            age = _etime_seconds(parts[2])
+            if age is not None and age >= STUCK_MIN_AGE_SEC:
+                count += 1
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        count = 0
+        return 0
     with _children_lock:
         _stuck_on_host[executable] = count
     return count

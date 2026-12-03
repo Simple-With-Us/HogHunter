@@ -332,6 +332,18 @@ class TestReclaimStalledAlerts(_TempHomeCase):
         self.free(80.0)
         self.assertIn("reclaim_stalled", self.notified(NOW + 2 * self.HOUR))
 
+    def test_a_malformed_pressure_line_falls_back_to_the_default_line(self) -> None:
+        """Kody, PR 441: a floor in the config that is not a number must not
+        raise out of evaluate_alerts, which would silence every alert at once.  The
+        stall is judged against the built-in default line instead."""
+        self.free(6.7)
+        self.cleaned(NOW - 7 * self.HOUR)
+        junk = ({"pressure_free_gib": "lots"}, {"pressure_free_gib": None}, ["not", "a", "block"])
+        for i, janitor_block in enumerate(junk):
+            self.cfg["janitor"] = janitor_block
+            # Two hours apart, past the alert's hourly rate limit.
+            self.assertIn("reclaim_stalled", self.notified(NOW + i * 2 * self.HOUR), janitor_block)
+
     def test_a_history_with_no_cleaning_run_counts_from_its_oldest_record(self) -> None:
         self.free(20.0)
         self.assertNotIn("reclaim_stalled", self.notified(), "an empty history has not run yet")
@@ -2781,6 +2793,32 @@ class TestTickWatchdog(unittest.TestCase):
                 maintain._watchdog_alerts(join_seconds=1.0)
         finally:
             release.set()
+
+    def test_the_watchdog_says_in_the_log_when_it_cannot_check_the_alerts(self):
+        """Kody, PR 441: a watchdog that fires while the tick is still inside its
+        vacuum imports finds no check to run, and a check that fails is not
+        swallowed in silence.  Both are written to the log, and a NameError
+        raised inside the check is a failure of the check, not a missing one."""
+        import maintain
+
+        saved = maintain._check_alerts_now
+        err = io.StringIO()
+        del maintain._check_alerts_now
+        try:
+            with patch.object(maintain.sys, "stderr", err):
+                maintain._watchdog_alerts(join_seconds=5.0)
+        finally:
+            maintain._check_alerts_now = saved
+        self.assertIn("could not check the alerts: the tick never finished its imports", err.getvalue())
+
+        for failure, said in ((RuntimeError("store unreadable"), "alert check failed: RuntimeError: store unreadable"),
+                              (NameError("name 'x' is not defined"), "alert check failed: NameError")):
+            err = io.StringIO()
+            with patch.object(maintain, "_check_alerts_now", side_effect=failure), \
+                 patch.object(maintain.sys, "stderr", err):
+                maintain._watchdog_alerts(join_seconds=5.0)
+            self.assertIn(said, err.getvalue())
+            self.assertNotIn("never finished its imports", err.getvalue())
 
     def test_the_watchdog_alert_check_posts_what_evaluate_alerts_says(self):
         import maintain

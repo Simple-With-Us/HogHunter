@@ -4735,14 +4735,19 @@ def _nested_cache_dirs(holder: Path, deadline: float) -> list[tuple[Path, str]]:
         for folder in frontier:
             if rule_out_of_time(deadline):
                 return found
+            # The cap is counted as the listing is read, so one folder with a
+            # huge listing costs at most the cap, not its whole size.
+            entries: list[os.DirEntry] = []
             try:
                 with os.scandir(folder) as it:
-                    entries = sorted(it, key=lambda e: e.name)
+                    for entry in it:
+                        seen += 1
+                        if seen > _NESTED_CACHE_MAX_ENTRIES:
+                            return found
+                        entries.append(entry)
             except OSError:
                 continue
-            seen += len(entries)
-            if seen > _NESTED_CACHE_MAX_ENTRIES:
-                return found
+            entries.sort(key=lambda e: e.name)
             for entry in entries:
                 if entry.name in _NESTED_NEVER_ENTER:
                     continue

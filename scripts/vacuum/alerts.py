@@ -252,7 +252,14 @@ def reclaim_stalled(
         return None
     if free != free:  # NaN
         return None
-    _crit_gb, pressure_line = disk_free_floors(cfg)
+    try:
+        _crit_gb, pressure_line = disk_free_floors(cfg)
+    except (AttributeError, TypeError, ValueError):
+        # A floor in the config that is not a number would raise out of
+        # evaluate_alerts and silence every alert at once.  Judge against the
+        # default line instead, as _stall_hours does for its own key: a stall
+        # is exactly what the owner must still hear about.
+        _crit_gb, pressure_line = disk_free_floors({})
     if free > pressure_line:
         return None
     history = store.load_history() if history is None else history
