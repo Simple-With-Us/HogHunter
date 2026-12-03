@@ -554,7 +554,6 @@ final class StorageGrowthLayoutTests: XCTestCase {
         if surface == .quickView {
             XCTAssertEqual(viewports.count, 2, "Only the two Activity lists can scroll in Quick View")
         }
-        // The resource summary can scroll above both columns in a short Dashboard.
         let lists = viewports.filter { $0.frame.width < host.bounds.width / 2 }
             .sorted { $0.frame.minX < $1.frame.minX }
         XCTAssertEqual(lists.count, 2, "Mac and Server Activity must each have a scroll view")
@@ -567,7 +566,11 @@ final class StorageGrowthLayoutTests: XCTestCase {
             XCTAssertTrue(host.bounds.insetBy(dx: -1, dy: -1).contains(list.frame),
                           "The Activity viewport must be wholly visible")
         }
-        for summary in viewports where summary.frame.width >= host.bounds.width / 2 {
+        if surface == .dashboard {
+            let summaries = viewports.filter { $0.frame.width >= host.bounds.width / 2 }
+            XCTAssertEqual(summaries.count, 1, "Dashboard needs a separate resource summary viewport")
+            let summary = try XCTUnwrap(summaries.first)
+            XCTAssertGreaterThanOrEqual(summary.frame.height, 90, "The summary must stay visible at the minimum Dashboard size")
             XCTAssertFalse(summary.frame.intersects(mac.frame), "The resource summary must have its own viewport")
             XCTAssertFalse(summary.frame.intersects(server.frame), "The resource summary must have its own viewport")
         }
