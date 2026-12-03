@@ -524,6 +524,7 @@ class MaintenanceTests(unittest.TestCase):
         runner, removed = self.image_fixture({
             'a': ('2020-01-01T00:00:00Z', ['app:v1']),
             'b': ('2020-06-01T00:00:00Z', ['app:v2']),
+            'c': ('2020-12-01T00:00:00Z', ['app:v3']),
         })
         self.tool.runner = runner
         result = self.tool.execute('run', ['docker-images'], True)
@@ -545,11 +546,11 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(removed, [])
         self.assertEqual(result['strategies'][0]['candidate_count'], 0)
 
-    def test_newest_tagged_generation_of_a_repository_is_retained(self):
-        # A lone tagged generation is its repository's newest, so it is
-        # retained however old it is; retention follows creation time, not
-        # the tag name, so a recent generation is retained as the newest
-        # even under an older-looking tag.
+    def test_newest_tagged_generations_of_a_repository_are_retained(self):
+        # The retained window is the newest two generations of a
+        # repository — the current generation and the rollback target
+        # before it — so a lone tagged generation is retained however old
+        # it is, and retention follows creation time, not the tag name.
         runner, removed = self.image_fixture({
             'a': ('2020-01-01T00:00:00Z', ['app:v1']),
             'b': ('2020-06-01T00:00:00Z', ['solo:latest']),
@@ -564,10 +565,13 @@ class MaintenanceTests(unittest.TestCase):
         })
         self.tool.runner = runner
         result = self.tool.execute('run', ['docker-images'], True)
-        # The recent generation is the retained newest; only the superseded
-        # 2020 generation is removed, and the recent one is never selected
-        # despite being the older tag name.
-        self.assertEqual(removed, ['sha256:' + 'b' * 64])
+        # Both generations sit inside the retained window of two — the
+        # recent one as the current generation, the 2020 one as its
+        # rollback target — so nothing is removed, even though the 2020
+        # generation is far past the age floor and carries the newer tag
+        # name.
+        self.assertEqual(result['status'], 'skipped')
+        self.assertEqual(removed, [])
 
     def test_multi_tagged_image_is_never_selected(self):
         # Docker refuses a by-ID removal without force when an image
@@ -576,6 +580,7 @@ class MaintenanceTests(unittest.TestCase):
         runner, removed = self.image_fixture({
             'a': ('2020-01-01T00:00:00Z', ['app:v1', 'app:old']),
             'b': ('2020-06-01T00:00:00Z', ['app:v2']),
+            'c': ('2020-12-01T00:00:00Z', ['app:v3']),
         })
         self.tool.runner = runner
         result = self.tool.execute('run', ['docker-images'], True)
