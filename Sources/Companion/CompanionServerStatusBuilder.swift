@@ -93,7 +93,8 @@ enum CompanionServerStatusBuilder {
             directories: snapshot.largestDirs.map { directories($0, change: directoryChange) },
             storageDiagnostics: snapshot.storageDiagnostics.map(diagnostics),
             tools: snapshot.toolStatuses?.map(tool),
-            processes: processes?.prefix(processLimit).map { process($0, scale: cpuScale, cores: serverCores) },
+            processes: processes.map { cpuShortlist($0).map { process($0, scale: cpuScale, cores: serverCores) } },
+            memoryProcesses: processes.map { memoryShortlist($0).map { process($0, scale: cpuScale, cores: serverCores) } },
             processCount: processes?.count,
             workloads: snapshot.coolify?.prefix(workloadLimit).map { workload($0, scale: cpuScale, cores: serverCores) },
             maintenance: snapshot.maintenance.map(maintenance)
@@ -117,6 +118,47 @@ enum CompanionServerStatusBuilder {
                 )
             }
         )
+    }
+
+    /// The authoritative CPU shortlist from the collector's full sampled
+    /// rows (HH-255): strictly descending CPU, then Memory, then pid, so the
+    /// order is total and matches what the phone's ranking would choose.
+    static func cpuShortlist(_ processes: [VPSProcess]) -> [VPSProcess] {
+        Array(processes.sorted { a, b in
+            let aCpu = cpuReading(a), bCpu = cpuReading(b)
+            if aCpu != bCpu { return aCpu > bCpu }
+            let aMem = memoryReading(a), bMem = memoryReading(b)
+            if aMem != bMem { return aMem > bMem }
+            return a.pid < b.pid
+        }.prefix(processLimit))
+    }
+
+    /// The authoritative Memory shortlist from the same sampled rows:
+    /// strictly descending Memory, then CPU, then pid.
+    static func memoryShortlist(_ processes: [VPSProcess]) -> [VPSProcess] {
+        Array(processes.sorted { a, b in
+            let aMem = memoryReading(a), bMem = memoryReading(b)
+            if aMem != bMem { return aMem > bMem }
+            let aCpu = cpuReading(a), bCpu = cpuReading(b)
+            if aCpu != bCpu { return aCpu > bCpu }
+            return a.pid < b.pid
+        }.prefix(processLimit))
+    }
+
+    /// Every sampled row the phone is sent, CPU shortlist first: the union
+    /// the server action routes resolve against, so a row on either list is
+    /// actionable and a row on neither is not.
+    static func advertisedProcesses(_ processes: [VPSProcess]) -> [VPSProcess] {
+        var seen = Set<String>()
+        return (cpuShortlist(processes) + memoryShortlist(processes)).filter { seen.insert($0.id).inserted }
+    }
+
+    private static func cpuReading(_ process: VPSProcess) -> Double {
+        process.cpuPercent.isFinite && process.cpuPercent >= 0 ? process.cpuPercent : -1
+    }
+
+    private static func memoryReading(_ process: VPSProcess) -> Int64 {
+        process.memoryBytes.flatMap { $0 >= 0 ? $0 : nil } ?? -1
     }
 
     /// Which issue buttons the phone may show: each is on only while the
