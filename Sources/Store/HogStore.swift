@@ -457,6 +457,18 @@ final class HogStore: ObservableObject {
     private var samples: [ProcessKey: ProcessSample] = [:]
     private var liveRows: [HogRow] = []
     private var historyRows: [HogRow] = []
+    /// The authoritative top rows by CPU and by Memory from the same sample,
+    /// window and grouping as `rows` (HH-255).  `rows` keeps the Mac's active
+    /// sort for older clients; these shortlists are what a current phone
+    /// ranks when the person picks CPU or Memory locally.
+    private var liveCPURows: [HogRow] = []
+    private var liveMemoryRows: [HogRow] = []
+    private var historyCPURows: [HogRow] = []
+    private var historyMemoryRows: [HogRow] = []
+
+    /// The authoritative shortlists for the window currently on show.
+    private var companionCPURows: [HogRow] { window == .now ? liveCPURows : historyCPURows }
+    private var companionMemoryRows: [HogRow] { window == .now ? liveMemoryRows : historyMemoryRows }
     private var coverage = HistoryStore.Coverage(tickCount: 0, sampledSeconds: 0, firstTimestamp: nil)
     /// The full, untruncated snapshot from the last tick -- not display-sorted
     /// or cut to 25 -- so `menuBarTopHog` can find the true busiest row even
@@ -700,6 +712,8 @@ final class HogStore: ObservableObject {
         lastProcesses = snapshot.processes
         lastGroups = groups
         liveRows = buildLiveRows(snapshot.processes, groups: groups)
+        liveCPURows = buildLiveRows(snapshot.processes, groups: groups, order: .cpu, ascending: false)
+        liveMemoryRows = buildLiveRows(snapshot.processes, groups: groups, order: .memory, ascending: false)
         if window == .now { rows = liveRows }
 
         if alertsEnabled {
@@ -884,10 +898,18 @@ final class HogStore: ObservableObject {
     // MARK: - Live rows
 
     private func buildLiveRows(_ processes: [ProcessSample], groups: [Grouping.Group]) -> [HogRow] {
+        buildLiveRows(processes, groups: groups, order: sort, ascending: sortAscending)
+    }
+
+    /// The top rows under one explicit order, descending unless asked.
+    /// The authoritative shortlists call this with `.cpu` and `.memory`
+    /// descending, so both come from the same sample and grouping as the
+    /// displayed rows while the Mac's own sort stays untouched.
+    private func buildLiveRows(_ processes: [ProcessSample], groups: [Grouping.Group], order: HogSort, ascending: Bool) -> [HogRow] {
         if grouping == .processes {
             // Sorted before truncation, so the top 25 really are the top 25.
-            let top = processes.sorted(by: processOrderDescending).prefix(Self.rowLimit)
-            let ranked = sortAscending ? Array(top.reversed()) : Array(top)
+            let top = processes.sorted { processOrderDescending($0, $1, order: order) }.prefix(Self.rowLimit)
+            let ranked = ascending ? Array(top.reversed()) : Array(top)
             let metadata = resolver.resolve(ranked.map(\.key), samples: samples)
             return ranked.map { process in
                 let reason = ProcessControl.blockReason(for: process)
@@ -913,8 +935,8 @@ final class HogStore: ObservableObject {
             }
         }
 
-        let top = groups.sorted(by: groupOrderDescending).prefix(Self.rowLimit)
-        let ranked = sortAscending ? Array(top.reversed()) : Array(top)
+        let top = groups.sorted { groupOrderDescending($0, $1, order: order) }.prefix(Self.rowLimit)
+        let ranked = ascending ? Array(top.reversed()) : Array(top)
         let anchors = ranked.map(Self.anchorKey)
         let metadata = resolver.resolve(anchors, samples: samples)
 
@@ -962,8 +984,8 @@ final class HogStore: ObservableObject {
         return "pid \(group.members[0].key.pid)" + suffix
     }
 
-    private func processOrderDescending(_ a: ProcessSample, _ b: ProcessSample) -> Bool {
-        switch sort {
+    private func processOrderDescending(_ a: ProcessSample, _ b: ProcessSample, order: HogSort) -> Bool {
+        switch order {
         case .cpu:
             let aCpu = a.cpuPercent
             let bCpu = b.cpuPercent
@@ -988,8 +1010,8 @@ final class HogStore: ObservableObject {
         }
     }
 
-    private func groupOrderDescending(_ a: Grouping.Group, _ b: Grouping.Group) -> Bool {
-        switch sort {
+    private func groupOrderDescending(_ a: Grouping.Group, _ b: Grouping.Group, order: HogSort) -> Bool {
+        switch order {
         case .cpu:
             let aCpu = a.cpuPercent
             let bCpu = b.cpuPercent
@@ -1034,6 +1056,8 @@ final class HogStore: ObservableObject {
             historyError = nil
             if !lastProcesses.isEmpty {
                 liveRows = buildLiveRows(lastProcesses, groups: lastGroups)
+                liveCPURows = buildLiveRows(lastProcesses, groups: lastGroups, order: .cpu, ascending: false)
+                liveMemoryRows = buildLiveRows(lastProcesses, groups: lastGroups, order: .memory, ascending: false)
             }
             rows = liveRows
             publishCompanion()
@@ -1053,44 +1077,59 @@ final class HogStore: ObservableObject {
         let secondsPerTick = refreshInterval * Double(Self.recordEvery)
         queue.async {
             let aggregates = history.aggregates(lookback: lookback, groupByApp: groupByApp, sort: sort, ascending: ascending)
+            // The phone's authoritative shortlists for this same window and
+            // grouping (HH-255): the top rows by CPU and by Memory, each
+            // descending, whatever the Mac's own sort happens to be.
+            let cpuAggregates = history.aggregates(lookback: lookback, groupByApp: groupByApp, sort: .cpu)
+            let memoryAggregates = history.aggregates(lookback: lookback, groupByApp: groupByApp, sort: .memory)
             let coverage = history.coverage(lookback: lookback, secondsPerTick: secondsPerTick)
             let error = history.lastError
             DispatchQueue.main.async { [weak self] in
-                self?.applyHistory(aggregates, coverage: coverage, error: error)
+                self?.applyHistory(aggregates, cpuAggregates: cpuAggregates, memoryAggregates: memoryAggregates, coverage: coverage, error: error)
             }
         }
     }
 
     private func applyHistory(
         _ aggregates: [HistoryStore.Aggregate],
+        cpuAggregates: [HistoryStore.Aggregate] = [],
+        memoryAggregates: [HistoryStore.Aggregate] = [],
         coverage: HistoryStore.Coverage,
         error: String?
     ) {
         self.coverage = coverage
         historyError = error
-        historyRows = aggregates.prefix(Self.rowLimit).map { item in
-            HogRow(
-                id: "h-\(item.key)",
-                keys: [],
-                name: resolver.displayName(bundleId: item.bundleId, fallback: item.name),
-                detail: historyDetail(item),
-                cpuPercent: item.avgCpu,
-                memoryBytes: UInt64(max(0, item.avgMemoryBytes)),
-                peakMemoryBytes: item.peakMemoryBytes,
-                presence: item.presence,
-                icon: resolver.icon(bundleId: item.bundleId, path: nil),
-                path: nil,
-                isApp: item.bundleId != nil,
-                isGroup: false,
-                canQuit: false,
-                quitBlockReason: "only in history",
-                isTamed: false,
-                isSleepBlocker: false,
-                canTame: false
-            )
-        }
+        // History rows carry no process keys, so the shortlists built from
+        // them stay read-only on the phone exactly like the displayed rows.
+        historyCPURows = cpuAggregates.prefix(Self.rowLimit).map { historyRow($0) }
+        historyMemoryRows = memoryAggregates.prefix(Self.rowLimit).map { historyRow($0) }
+        historyRows = aggregates.prefix(Self.rowLimit).map { historyRow($0) }
         if window != .now { rows = historyRows }
         publishCompanion()
+    }
+
+    /// One history row.  Shared by the displayed rows and both authoritative
+    /// shortlists, so a row means the same thing in every list.
+    private func historyRow(_ item: HistoryStore.Aggregate) -> HogRow {
+        HogRow(
+            id: "h-\(item.key)",
+            keys: [],
+            name: resolver.displayName(bundleId: item.bundleId, fallback: item.name),
+            detail: historyDetail(item),
+            cpuPercent: item.avgCpu,
+            memoryBytes: UInt64(max(0, item.avgMemoryBytes)),
+            peakMemoryBytes: item.peakMemoryBytes,
+            presence: item.presence,
+            icon: resolver.icon(bundleId: item.bundleId, path: nil),
+            path: nil,
+            isApp: item.bundleId != nil,
+            isGroup: false,
+            canQuit: false,
+            quitBlockReason: "only in history",
+            isTamed: false,
+            isSleepBlocker: false,
+            canTame: false
+        )
     }
 
     private func historyDetail(_ item: HistoryStore.Aggregate) -> String {
@@ -2846,7 +2885,15 @@ final class HogStore: ObservableObject {
     private func publishCompanion() {
         guard shareWithIPhone else { return }
         let snapshots = companionSnapshots()
-        companionServer.update(snapshot: snapshots.plain, detailed: snapshots.detailed, targets: CompanionTargets.index(rows))
+        // Actions resolve only against rows the phone was actually sent:
+        // the active rows plus both authoritative shortlists (HH-255).
+        // History rows carry no keys, so they stay unresolvable and read-only.
+        var advertised = rows
+        var seen = Set(rows.map(\.id))
+        for row in companionCPURows + companionMemoryRows where seen.insert(row.id).inserted {
+            advertised.append(row)
+        }
+        companionServer.update(snapshot: snapshots.plain, detailed: snapshots.detailed, targets: CompanionTargets.index(advertised))
     }
 
     /// What the phone reads.  `plain` goes to the shared code and to anyone
@@ -2865,6 +2912,8 @@ final class HogStore: ObservableObject {
             scale: cpuScale,
             pulse: pulse,
             rows: rows,
+            cpuRows: companionCPURows,
+            memoryRows: companionMemoryRows,
             storage: CompanionSnapshotBuilder.currentStorageSummary(
                 drives: MountedDriveStore.shared.rows,
                 directories: directoryUsage.rows,
