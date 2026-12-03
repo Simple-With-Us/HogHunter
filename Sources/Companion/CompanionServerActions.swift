@@ -106,8 +106,9 @@ final class CompanionServerActions {
         case .failure(let refusal):
             return refusal
         case .success(let (snapshot, host)):
-            // Only the rows the phone could see: the same prefix the block sends.
-            let rows = (snapshot.processes ?? []).prefix(CompanionServerStatusBuilder.processLimit)
+            // Only the rows the phone could see: the union of the CPU and
+            // Memory shortlists the block sends (HH-255).
+            let rows = CompanionServerStatusBuilder.advertisedProcesses(snapshot.processes ?? [])
             guard let process = rows.first(where: { CompanionServerStatusBuilder.opaqueID($0.id) == rowId }) else {
                 return Self.changed()
             }
