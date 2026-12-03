@@ -588,6 +588,21 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(removed, [])
         self.assertEqual(result['strategies'][0]['candidate_count'], 0)
 
+    def test_image_inventory_bound_is_the_tool_limit_not_the_old_dangling_cap(self):
+        # The pre-HH-242 cap of 100 bounded only the dangling subset; the
+        # full tagged-plus-dangling inventory is bounded by LIMIT, so an
+        # inventory of 101 images still inventories instead of stopping.
+        identities = ['sha256:%064x' % index for index in range(101)]
+        def runner(argv):
+            if 'ps' in argv:
+                return 0, ''
+            if 'ls' in argv:
+                return 0, '\n'.join(identities)
+            return 0, json.dumps(dict(created='2020-01-01T00:00:00Z', size=1, tags=[], labels={}))
+        self.tool.runner = runner
+        result = self.tool.execute('scan', ['docker-images'], manual=True)
+        self.assertEqual(result['strategies'][0]['candidate_count'], 101)
+
     def test_build_cache_bytes_report_only_when_every_size_parses(self):
         ids = ['abcdef0123', 'fedcba0123']
         records = [dict(ID=i, Reclaimable=True, Mutable=False, Shared=False, Type='regular',
