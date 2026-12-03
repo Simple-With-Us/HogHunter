@@ -286,7 +286,8 @@ enum FlaggedIssueEvaluator {
                 message: "CPU is heavily throttled due to high heat.",
                 priority: .high,
                 host: .mac,
-                category: .cpu
+                category: .cpu,
+                timestamp: sampleTime
             ))
         } else if macStore.pulse.thermalState == .serious {
             issues.append(FlaggedIssue(
@@ -295,7 +296,8 @@ enum FlaggedIssueEvaluator {
                 message: "CPU clock is reduced due to temperature.",
                 priority: .medium,
                 host: .mac,
-                category: .cpu
+                category: .cpu,
+                timestamp: sampleTime
             ))
         }
 
