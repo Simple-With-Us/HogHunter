@@ -24,6 +24,7 @@ struct CompanionServerStatusMemo {
         /// The CPU Scale the rows' text was formatted on, so a change of
         /// scale rebuilds the block without waiting for the next fetch.
         var cpuScale: CpuScale = .perCore
+        var maintenanceTargetID: UUID? = nil
     }
 
     private var last: (key: Key, status: CompanionServerStatus)?
@@ -54,6 +55,7 @@ enum CompanionServerStatusBuilder {
         databaseChange: (String) -> Double?,
         directoryChange: (String) -> Double?,
         cpuScale: CpuScale = .perCore,
+        maintenanceTargetID: UUID? = nil,
         now: Date = Date()
     ) -> CompanionServerStatus {
         let host = configuredHost.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -96,7 +98,8 @@ enum CompanionServerStatusBuilder {
             processes: processes?.prefix(processLimit).map { process($0, scale: cpuScale, cores: serverCores) },
             processCount: processes?.count,
             workloads: snapshot.coolify?.prefix(workloadLimit).map { workload($0, scale: cpuScale, cores: serverCores) },
-            maintenance: snapshot.maintenance.map(maintenance)
+            maintenance: snapshot.maintenance.map(maintenance),
+            maintenanceTargetID: maintenanceTargetID
         )
     }
 
@@ -106,7 +109,7 @@ enum CompanionServerStatusBuilder {
         CompanionServerMaintenance(
             thresholdUsedPercent: value.thresholds?.usedPercentAtOrAbove,
             thresholdFreeBytes: value.thresholds?.freeBytesAtOrBelow,
-            history: (value.history ?? []).prefix(CompanionServerMaintenance.historyLimit).map { run in
+            history: value.history?.prefix(CompanionServerMaintenance.historyLimit).map { run in
                 CompanionServerMaintenanceRun(
                     finishedAt: run.finishedAtDate,
                     mode: run.mode,

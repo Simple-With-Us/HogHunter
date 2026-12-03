@@ -174,6 +174,41 @@ final class CleanRegimenRunnerTests: XCTestCase {
                        accuracy: 1)
     }
 
+    func testAnUnavailableLockSkipsScanningAndKeepsTheRunDue() async throws {
+        let blockedParent = root.appendingPathComponent("not-a-directory")
+        try Data("blocked parent".utf8).write(to: blockedParent)
+        let blockedLock = blockedParent.appendingPathComponent("lock", isDirectory: true)
+        let key = "hoghunter.cleaner.regimen.lastRunAt"
+        let now = Date()
+        let defaults = makeDefaults()
+        let lastRun = now.addingTimeInterval(-5 * 3600)
+        defaults.set(lastRun, forKey: key)
+        let regimen = makeRegimen(rules: ["app-caches"])
+        let runner = CleanRegimenRunner(
+            now: { now },
+            defaults: defaults,
+            lockProvider: { HousekeeperLock(path: blockedLock) },
+            scanProvider: { _ in
+                XCTFail("A run without the lock must not scan")
+                return CleanScanReport(categories: [], totalBytes: 0, totalSelectedBytes: 0, scannedAt: now)
+            },
+            cleanProvider: { _, _, _ in
+                XCTFail("A run without the lock must not clean")
+                return CleanResult(bytesReclaimed: 0, itemsRemoved: 0, errors: [], cleanedAt: now)
+            }
+        )
+
+        await runner.runNow(regimen: regimen)?.value
+
+        XCTAssertEqual(runner.lastRun?.skippedReason, "The cleanup lock could not be opened or created.")
+        XCTAssertEqual(runner.lastSummary, runner.lastRun?.skippedReason)
+        XCTAssertEqual(defaults.object(forKey: key) as? Date, lastRun)
+        XCTAssertTrue(runner.isDue(regimen: regimen, lastRunAt: defaults.object(forKey: key) as? Date))
+        XCTAssertEqual(runner.nextRunDate?.timeIntervalSince1970 ?? 0,
+                       now.addingTimeInterval(15 * 60).timeIntervalSince1970,
+                       accuracy: 1)
+    }
+
     func testARunThatFinishedStartsTheIntervalClock() async {
         // The counterpart to the runs that stepped aside: a run that cleaned
         // is a run, and the next one is a full interval out.

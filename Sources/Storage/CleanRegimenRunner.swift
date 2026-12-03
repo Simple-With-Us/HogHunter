@@ -793,10 +793,12 @@ final class CleanRegimenRunner: ObservableObject {
         // `release()` spawns no process, so the deferred give-back stays here.
         let lock = lockProvider()
         let outcome = await Task.detached(priority: .utility) { lock.acquire() }.value
-        Self.log.info("housekeeper lock: \(outcome == .acquired ? "acquired" : "held by peer", privacy: .public)")
+        Self.log.info("housekeeper lock: \(outcome.rawValue, privacy: .public)")
         guard outcome == .acquired else {
-            result.skippedReason = "Another cleanup is already running, so the regimen waited."
-            Self.log.notice("run skipped: housekeeper lock held")
+            result.skippedReason = outcome == .heldByPeer
+                ? "Another cleanup is already running, so the regimen waited."
+                : "The cleanup lock could not be opened or created."
+            Self.log.notice("run skipped: housekeeper lock \(outcome.rawValue, privacy: .public)")
             recordsRun = false
             finish(result, regimen: regimen)
             return

@@ -715,14 +715,14 @@ final class CompanionModel {
         return serverControlEndpoint(for: saved) != nil
     }
 
-    static let serverActionsNeedFreshReading = "Refresh the server reading before using process or workload actions."
+    static let serverActionsNeedFreshReading = "Refresh the server reading before using server controls."
 
     /// Runs one server action the person has confirmed.  One at a time on the
     /// phone, as on the Mac.  The answer lands in `serverActionOutcome`.
     func runServerAction(_ action: CompanionServerActionRequest, rowName: String) async {
         guard !isRunningServerAction else { return }
         if isDemoMode { renewDemoServerIfNeeded() }
-        if !action.isMaintenance, snapshot?.server?.resolvedState() != .ok {
+        if snapshot?.server?.resolvedState() != .ok {
             serverActionOutcome = ServerActionOutcome(
                 title: rowName,
                 response: CompanionServerActionResponse(status: "staleReading", error: Self.serverActionsNeedFreshReading)
@@ -845,15 +845,29 @@ final class CompanionModel {
             return CompanionServerActionResponse(status: "acted", message: "Sampled \(rowName) for 3 seconds", name: rowName, sampleText: "{\n  \"cpu_percent\" : 42.5,\n  \"duration_seconds\" : 3,\n  \"rss_bytes\" : 922746880,\n  \"state\" : \"running\"\n}")
         case .process, .workload:
             return CompanionServerActionResponse(status: "acted", message: "Done: \(rowName).", name: rowName)
-        case .maintain(let mode, let strategies, _):
+        case .maintain(let mode, let strategies, _, _):
             let scan = mode == "scan"
+            let candidateSize: UInt64 = 128 * 1_048_576
             let rows = strategies.map { id in
-                CompanionServerMaintenanceRow(id: id, title: ServerActionOutcome.strategyTitle(id), detail: scan ? "12 eligible records; 0 cleanup attempts" : "12 eligible records; 12 cleanup attempts")
+                CompanionServerMaintenanceRow(
+                    id: id,
+                    title: ServerActionOutcome.strategyTitle(id),
+                    detail: scan ? "12 eligible records · \(iPhoneStorage.format(bytes: candidateSize)) candidate size" :
+                        "12 eligible records; 12 cleanup attempts"
+                )
             }
             return CompanionServerActionResponse(
                 status: "acted",
                 message: scan ? "Read-only scan completed; eligible items are listed below." : "Selected server maintenance completed.",
-                maintenance: CompanionServerMaintenanceSummary(mode: mode, status: scan ? "planned" : "ran", strategies: rows, removedBytesText: scan ? "0 KB" : "3.1 GB", observedChangeText: scan ? "0 KB" : "+3.4 GB")
+                maintenance: CompanionServerMaintenanceSummary(
+                    mode: mode,
+                    status: scan ? "planned" : "ran",
+                    strategies: rows,
+                    removedBytesText: scan ? nil : "3.1 GB",
+                    observedChangeText: scan ? nil : "+3.4 GB",
+                    reclaimableBytesText: scan ? iPhoneStorage.format(bytes: candidateSize * UInt64(rows.count)) : nil,
+                    reclaimableComplete: scan ? true : nil
+                )
             )
         }
     }
@@ -1947,6 +1961,8 @@ final class CompanionModel {
 
     /// A busy but healthy server, for the sample snapshot and Demo Mode.  The
     /// names are made up: this data can end up in a store screenshot.
+    private static let sampleMaintenanceTargetID = UUID()
+
     static func sampleServer(now: Date) -> CompanionServerStatus {
         let reading = now.addingTimeInterval(-90)
         return CompanionServerStatus(
@@ -2025,7 +2041,8 @@ final class CompanionModel {
                 CompanionServerWorkload(id: "e5b4a6f8c0d25b79", name: "Storefront API", type: "application", status: "running", isHealthy: true, cpuText: "64%", memoryText: "8.0 GB", actions: ["stop", "restart"]),
                 CompanionServerWorkload(id: "f6a5b7c9d1e36c80", name: "Orders Database", type: "database", status: "running", isHealthy: true, cpuText: "118%", memoryText: "6.2 GB", protectionReason: "Protected database", actions: []),
                 CompanionServerWorkload(id: "07f6c8dae2f47d91", name: "Nightly Reports", type: "service", status: "exited", isHealthy: false, actions: ["restart"]),
-            ]
+            ],
+            maintenanceTargetID: sampleMaintenanceTargetID
         )
     }
 

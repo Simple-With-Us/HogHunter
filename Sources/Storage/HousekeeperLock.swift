@@ -71,11 +71,13 @@ final class HousekeeperLock {
     }
 
     /// What an acquire attempt found.
-    enum Outcome {
+    enum Outcome: String {
         /// This process holds the lock.
         case acquired
         /// Another process holds it, and it is not stale.
-        case heldByPeer
+        case heldByPeer = "held by peer"
+        /// The lock directory or its mutation guard could not be opened or created.
+        case unavailable
     }
 
     /// The device and inode of a directory.
@@ -137,7 +139,7 @@ final class HousekeeperLock {
         return String(cString: value) == "1"
     }
 
-    /// Take the lock, or report that a peer holds it.
+    /// Take the lock, distinguish a peer from an unavailable lock path.
     ///
     /// A lock that exists but is older than the stale window belongs to a
     /// process that died, so it is taken over.  A lock that exists and is
@@ -156,30 +158,20 @@ final class HousekeeperLock {
         // ownership check, the stale takeover, the removal, the `mkdir` and
         // the owner-file publication.  Two reclaimers that both decide to
         // take the same stale lock over cannot interleave inside it.
-        let guardHandle = HousekeeperLock.acquireGuard(at: guardPath)
+        guard let guardHandle = HousekeeperLock.acquireGuard(at: guardPath) else { return .unavailable }
         defer { HousekeeperLock.releaseGuard(guardHandle) }
 
-        do {
-            try createLockDirectory()
-            ownsLock = true
-            lockIdentityAtAcquire = identity(at: path)
-            writeOwnerFile()
-            return .acquired
-        } catch {
-            // The directory exists.  Either a peer holds it, or a killed
-            // process left it behind.
+        var outcome = createLockDirectory()
+        if outcome == .heldByPeer {
             guard isStale || isOwnerGone else { return .heldByPeer }
             guard takeOverStaleLock() else { return .heldByPeer }
-            do {
-                try createLockDirectory()
-                ownsLock = true
-                lockIdentityAtAcquire = identity(at: path)
-                writeOwnerFile()
-                return .acquired
-            } catch {
-                return .heldByPeer
-            }
+            outcome = createLockDirectory()
         }
+        guard outcome == .acquired else { return outcome }
+        ownsLock = true
+        lockIdentityAtAcquire = identity(at: path)
+        writeOwnerFile()
+        return .acquired
     }
 
     /// Give the lock back.
@@ -191,7 +183,7 @@ final class HousekeeperLock {
         ownsLock = false
         // The guard is held across the ownership check and the removal, so
         // a takeover cannot slip between them and lose its lock.
-        let guardHandle = HousekeeperLock.acquireGuard(at: guardPath)
+        guard let guardHandle = HousekeeperLock.acquireGuard(at: guardPath) else { return }
         defer { HousekeeperLock.releaseGuard(guardHandle) }
         // The lock DIRECTORY goes first and the owner file second.  The
         // other order strands the lock: if the directory removal fails
@@ -291,13 +283,21 @@ final class HousekeeperLock {
 
     // MARK: - Internals
 
-    private func createLockDirectory() throws {
-        // The parent has to exist first: `withIntermediateDirectories: false`
-        // is what makes this a lock, because it fails when the directory is
-        // already there instead of succeeding like `true` would.
-        try fileManager.createDirectory(at: path.deletingLastPathComponent(),
-                                        withIntermediateDirectories: true)
-        try fileManager.createDirectory(at: path, withIntermediateDirectories: false)
+    private func createLockDirectory() -> Outcome {
+        // Opening the mutation guard already creates the parent.  With
+        // intermediate directories disabled, mkdir fails if the lock exists.
+        do {
+            try fileManager.createDirectory(at: path, withIntermediateDirectories: false)
+            return .acquired
+        } catch let error as CocoaError where error.code == .fileWriteFileExists {
+            var info = stat()
+            guard lstat(path.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+                return .unavailable
+            }
+            return .heldByPeer
+        } catch {
+            return .unavailable
+        }
     }
 
     /// The device and inode of a path, when it can be read.

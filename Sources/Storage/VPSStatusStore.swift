@@ -48,6 +48,9 @@ final class VPSStatusStore: ObservableObject {
     @Published private(set) var lastReadError: String?
     @Published private(set) var lastFetchDate: Date?
     @Published private(set) var configuredHost: String = ""
+    // A confirmation belongs to one configuration, even if the Mac switches
+    // away from a server and later returns to the same address.
+    private(set) var maintenanceTargetID = UUID()
 
     /// The server's own CPU history, kept the way the Mac keeps its own: one
     /// mean per minute.  Without it the server's CPU is a single number with
@@ -102,6 +105,7 @@ final class VPSStatusStore: ObservableObject {
     func setHost(_ host: String) {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed != configuredHost else { return }
+        maintenanceTargetID = UUID()
         configuredHost = trimmed
         snapshot = nil
         lastFetchDate = nil

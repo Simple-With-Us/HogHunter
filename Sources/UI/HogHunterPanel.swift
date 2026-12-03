@@ -352,10 +352,10 @@ struct HogHunterPanel: View {
                 Text("Remote per-process connections and network rates are unavailable.")
                     .foregroundStyle(.secondary)
             case .maintenance:
-                // RemoteMaintenanceCard carries its own title, so no
-                // "Server Status" heading stacks above it any more.
                 remoteMaintenanceCard
-            case .overview, .activity, .storage:
+            case .storage:
+                Button("Open Server Disk Cleaner") { selectedTab = .maintenance }
+            case .overview, .activity:
                 EmptyView()
             }
             // The card directly, the way the Activity branch draws it:
@@ -536,18 +536,20 @@ struct HogHunterPanel: View {
             // Area for prioritized flagged issues / system alerts
             flaggedIssuesSection
 
-            // Keep the summary and footer stable. Activity owns the remaining
-            // height instead of changing its row count when the pointer moves.
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: 9) {
-                    cpuSection
-                    ramSection
-                    storageSection
-                }
-                .fixedSize(horizontal: false, vertical: true)
+            // The summary is fixed, not a scroll region.  Every section in
+            // it is bounded (storage pages its drives at five to a page),
+            // and at its natural height it overran the old 240pt scroll
+            // frame by a few points, which bought a purposeless few-pixel
+            // scroll at the top of the window.  Activity owns the remaining
+            // height and its lists scroll internally instead.
+            VStack(alignment: .leading, spacing: 9) {
+                cpuSection
+                ramSection
+                storageSection
             }
-            .frame(height: 240)
-            .accessibilityLabel("Resource summary, scroll for more drives")
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Resource summary")
             CompactActivityLists(vps: store.maintain.vpsStore, isOverview: false)
                 .frame(minHeight: 100, maxHeight: .infinity, alignment: .topLeading)
             panelActionFeedback

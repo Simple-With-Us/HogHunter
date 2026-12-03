@@ -226,24 +226,23 @@ struct CompanionRootView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            model.remoteHostDraft = model.saved?.remoteHost ?? ""
-                            model.remotePortDraft = "\(model.saved?.remotePort ?? 24240)"
-                            model.remoteTokenDraft = model.saved?.token ?? ""
-                            model.remoteNameDraft = model.saved?.name ?? ""
-                            model.remoteConnectError = nil
-                            model.isRemoteSheetPresented = true
-                        } label: {
-                            Image(systemName: "network.badge.shield.half.filled")
-                        }
-                        .accessibilityLabel("Connect Remotely")
-                    }
-                    if model.saved != nil {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button { model.showForgetConfirm = true } label: {
-                                Image(systemName: "link")
+                        Menu {
+                            Button("Connect Remotely…", systemImage: "network") {
+                                model.remoteHostDraft = model.saved?.remoteHost ?? ""
+                                model.remotePortDraft = "\(model.saved?.remotePort ?? 24240)"
+                                model.remoteTokenDraft = model.saved?.token ?? ""
+                                model.remoteNameDraft = model.saved?.name ?? ""
+                                model.remoteConnectError = nil
+                                model.isRemoteSheetPresented = true
                             }
-                            .accessibilityLabel("Forget Mac")
+                            if model.saved != nil {
+                                Button("Forget Mac…", systemImage: "link.badge.minus", role: .destructive) {
+                                    model.showForgetConfirm = true
+                                }
+                            }
+                        } label: {
+                            Label("Mac Connection", systemImage: "network.badge.shield.half.filled")
+                                .labelStyle(.iconOnly)
                         }
                     }
                 }

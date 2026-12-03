@@ -487,7 +487,7 @@ enum CompanionHTTP {
             }
             return CompanionServerControl.workloadActions.contains(action) ? .workload(rowId: rowId, action: action) : nil
         case CompanionService.serverMaintainPath:
-            guard let fields = strictJSONObject(body, allowed: ["mode", "strategies", "acknowledgeImageRemoval"]),
+            guard let fields = strictJSONObject(body, allowed: ["mode", "strategies", "acknowledgeImageRemoval", "targetID"]),
                   let mode = fields["mode"] as? String, CompanionServerControl.maintainModes.contains(mode),
                   let strategies = fields["strategies"] as? [String], !strategies.isEmpty,
                   Set(strategies).count == strategies.count,
@@ -500,7 +500,16 @@ enum CompanionHTTP {
             } else if fields["acknowledgeImageRemoval"] != nil {
                 return nil
             }
-            return .maintain(mode: mode, strategies: strategies, imageRemovalAcknowledged: removesImages)
+            let targetID: UUID?
+            if let field = fields["targetID"] {
+                guard let raw = field as? String, raw.utf8.count == 36,
+                      let id = UUID(uuidString: raw) else { return nil }
+                targetID = id
+            } else {
+                targetID = nil
+            }
+            return .maintain(mode: mode, strategies: strategies,
+                             imageRemovalAcknowledged: removesImages, targetID: targetID)
         default:
             return nil
         }

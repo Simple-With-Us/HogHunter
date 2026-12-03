@@ -59,6 +59,19 @@ final class HousekeeperLockTests: XCTestCase {
         first.release()
     }
 
+    func testAFileAtTheLockPathIsUnavailableAndLeftAlone() throws {
+        let fileManager = HousekeeperRecordingFileManager()
+        let contents = Data("blocked lock path".utf8)
+        XCTAssertTrue(fileManager.createFile(atPath: lockPath.path, contents: contents))
+        let old = Date().addingTimeInterval(-(HousekeeperLock.defaultStaleMinutes + 5) * 60)
+        try fileManager.setAttributes([.modificationDate: old], ofItemAtPath: lockPath.path)
+
+        let lock = HousekeeperLock(path: lockPath, fileManager: fileManager)
+        XCTAssertEqual(lock.acquire(), .unavailable)
+        XCTAssertEqual(fileManager.contents(atPath: lockPath.path), contents)
+        XCTAssertTrue(fileManager.movedDestinations.isEmpty)
+    }
+
     func testReleaseRemovesTheLock() {
         let lock = HousekeeperLock(path: lockPath)
         _ = lock.acquire()
@@ -570,6 +583,14 @@ final class HousekeeperLockTests: XCTestCase {
     private var guardURL: URL {
         lockPath.deletingLastPathComponent()
             .appendingPathComponent(lockPath.lastPathComponent + ".guard")
+    }
+
+    func testAnUnavailableGuardPreventsAcquiringTheLock() throws {
+        try FileManager.default.createDirectory(at: guardURL, withIntermediateDirectories: false)
+
+        let lock = HousekeeperLock(path: lockPath)
+        XCTAssertEqual(lock.acquire(), .unavailable)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lockPath.path))
     }
 
     func testTheGuardIsASiblingFileBesideTheLock() {

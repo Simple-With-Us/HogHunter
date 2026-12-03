@@ -264,23 +264,43 @@ struct ServerTabContent: View {
             }
             if server.hasReading {
                 ServerControlNote(snapshot: snapshot, model: model)
-                // A section capture puts the maintenance controls ahead of the
-                // tool rows, so the switch and Scan Server sit on screen.
-                let controlsFirst = frame == .section
-                if controlsFirst, server.host != nil, section.showsMaintenanceControls {
-                    if !CompanionServerSection.screenshotHidesIncludeSwitch {
-                        IncludeInMacMaintenanceSection(snapshot: snapshot, model: model)
+                if CompanionServerSection.screenshotShowsCleaner, server.host != nil {
+                    ServerCleanerControls(snapshot: snapshot, model: model, showsTitle: true)
+                    ServerCleanupSchedule(server: server)
+                } else {
+                    if server.host != nil {
+                        switch section {
+                        case .maintenance:
+                            maintenanceSections(server)
+                        case .storage:
+                            serverCleanerLink
+                        case .overview, .activity:
+                            EmptyView()
+                        }
                     }
-                    ServerMaintenanceSection(snapshot: snapshot, model: model)
-                }
-                ServerReadings(server: server, section: section, controls: ServerRowControls(snapshot: snapshot, model: model))
-                if !controlsFirst, server.host != nil, section.showsMaintenanceControls {
-                    IncludeInMacMaintenanceSection(snapshot: snapshot, model: model)
-                    ServerMaintenanceSection(snapshot: snapshot, model: model)
+                    ServerReadings(server: server, section: section, controls: ServerRowControls(snapshot: snapshot, model: model))
+                    if frame == .top, server.host != nil, section.showsMaintenanceControls, section != .maintenance {
+                        maintenanceSections(server)
+                    }
                 }
             } else if frame == .section {
                 // A section capture before the Mac has read the server still says why it is empty.
                 noteSection(icon: "hourglass", title: "No Reading Yet", note: Self.noReadingNote)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func maintenanceSections(_ server: CompanionServerStatus) -> some View {
+        serverCleanerLink
+        IncludeInMacMaintenanceSection(snapshot: snapshot, model: model)
+        ServerCleanupSchedule(server: server)
+    }
+
+    private var serverCleanerLink: some View {
+        Section {
+            NavigationLink("Server Disk Cleaner") {
+                ServerDiskCleanerView(snapshot: snapshot, model: model)
             }
         }
     }
@@ -1193,32 +1213,63 @@ private struct IncludeInMacMaintenanceSection: View {
     }
 }
 
-/// Scan and run, as on the Mac's card.  A scan needs one confirmation and
-/// changes nothing.  A run that removes images needs a second, separate one.
-private struct ServerMaintenanceSection: View {
+private struct ServerDiskCleanerView: View {
     let snapshot: CompanionSnapshot
     let model: CompanionModel
+
+    private var live: CompanionSnapshot { model.snapshot ?? snapshot }
+
+    var body: some View {
+        List {
+            if case .available(let server) = live.serverAccess, let host = server.host,
+               server.hasReading, host == snapshot.server?.host {
+                ServerCleanerControls(snapshot: live, model: model)
+                ServerCleanupSchedule(server: server)
+            } else {
+                Text("Return to Server and refresh its reading to use the Disk Cleaner.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("Server Disk Cleaner")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct ServerCleanerControls: View {
+    let snapshot: CompanionSnapshot
+    let model: CompanionModel
+    var showsTitle = false
+
     @State private var selected: Set<String> = [
         CompanionServerControl.packageCacheStrategy,
         CompanionServerControl.rotatedLogsStrategy,
         CompanionServerControl.buildCacheStrategy,
     ]
+    @State private var pendingRequest: ServerCleanupSelection?
+    @State private var pendingImageRequest: ServerCleanupSelection?
     @State private var confirmScan = false
-    @State private var confirmRun = false
+    @State private var confirmCleanup = false
     @State private var confirmImages = false
+    @State private var confirmationNote: String?
 
-    private var enabled: Bool {
-        snapshot.remoteServerControlAllowed == true && model.serverControlsReachable && !model.isRunningServerAction
-    }
-    private var host: String { snapshot.server?.host ?? "the Server" }
-    /// In the order the Mac lists them, whichever order they were ticked in.
+    private var live: CompanionSnapshot { model.snapshot ?? snapshot }
     private var chosen: [String] { CompanionServerControl.strategies.filter(selected.contains) }
-    private var removesImages: Bool { selected.contains(CompanionServerControl.imageStrategy) }
-    private var chosenTitles: String { chosen.map(ServerActionOutcome.strategyTitle).joined(separator: ", ") }
+    private var enabled: Bool {
+        live.remoteServerControlAllowed == true && model.serverControlsReachable && !model.isRunningServerAction
+    }
+
+    private var canScan: Bool { enabled && live.server?.resolvedState() == .ok }
+    private var canClean: Bool { canScan && live.server?.maintenanceTargetID != nil }
 
     var body: some View {
-        Group {
-            if snapshot.remoteServerControlAllowed == true {
+        if showsTitle {
+            Section {
+                Text("Server Disk Cleaner").font(.headline)
+            }
+        }
+
+        if live.remoteServerControlAllowed == true {
             Section {
                 ForEach(CompanionServerControl.strategies, id: \.self) { strategy in
                     Toggle(ServerActionOutcome.strategyTitle(strategy), isOn: Binding(
@@ -1227,100 +1278,212 @@ private struct ServerMaintenanceSection: View {
                     ))
                     .disabled(!enabled)
                 }
-                Button("Scan Server") { confirmScan = true }
-                    .disabled(!enabled || chosen.isEmpty)
-                    .confirmationDialog("Scan \(host)?", isPresented: $confirmScan, titleVisibility: .visible) {
-                        Button("Scan Server") {
-                            Task { await model.runServerAction(.maintain(mode: "scan", strategies: chosen, imageRemovalAcknowledged: false), rowName: "Server Scan") }
-                        }
-                        Button("Cancel", role: .cancel) {}
-                    } message: {
-                        Text("A scan lists what is eligible for \(chosenTitles) and changes nothing.")
-                    }
-                Button("Run Server Maintenance", role: .destructive) { confirmRun = true }
-                    .disabled(!enabled || chosen.isEmpty)
-                    .confirmationDialog("Run Server Maintenance on \(host)?", isPresented: $confirmRun, titleVisibility: .visible) {
-                        Button("Run Server Maintenance", role: .destructive) {
-                            if removesImages {
-                                // The first dialog has to finish closing, or the second never opens.
-                                Task {
-                                    try? await Task.sleep(for: .milliseconds(400))
-                                    confirmImages = true
-                                }
-                            } else {
-                                run(acknowledged: false)
+
+                Button("Scan Server") {
+                    pendingRequest = selectionForConfirmation()
+                    confirmScan = pendingRequest != nil
+                }
+                .disabled(!canScan || chosen.isEmpty)
+                .confirmationDialog(
+                    "Scan \(pendingRequest?.host ?? "Server")?",
+                    isPresented: $confirmScan,
+                    titleVisibility: .visible,
+                    presenting: pendingRequest
+                ) { request in
+                    Button("Scan Server") { run(mode: "scan", selection: request) }
+                    Button("Cancel", role: .cancel) {}
+                } message: { request in
+                    Text("A scan checks what is eligible for \(request.titles) and leaves server files unchanged.")
+                }
+
+                Button("Clean Selected Items…", role: .destructive) {
+                    guard canClean else { return }
+                    pendingRequest = selectionForConfirmation()
+                    confirmCleanup = pendingRequest != nil
+                }
+                .disabled(!canClean || chosen.isEmpty)
+                .confirmationDialog(
+                    "Clean \(pendingRequest?.host ?? "Server")?",
+                    isPresented: $confirmCleanup,
+                    titleVisibility: .visible,
+                    presenting: pendingRequest
+                ) { request in
+                    if request.includesImages {
+                        Button("Continue…", role: .destructive) {
+                            // Wait for the confirmation dialog to finish dismissing.
+                            Task {
+                                try? await Task.sleep(for: .milliseconds(400))
+                                pendingImageRequest = request
+                                confirmImages = true
                             }
                         }
-                        Button("Cancel", role: .cancel) {}
-                    } message: {
-                        Text("This permanently removes eligible items for \(chosenTitles), even when disk pressure is low.\u{00A0} The server rechecks age, current use, protection markers and the cleanup lock.")
+                    } else {
+                        Button("Clean Selected Items", role: .destructive) {
+                            run(mode: "run", selection: request)
+                        }
                     }
-                    .alert("Remove Unused Docker Images?", isPresented: $confirmImages) {
-                        Button("Remove Images", role: .destructive) { run(acknowledged: true) }
-                        Button("Cancel", role: .cancel) {}
-                    } message: {
-                        Text("Removing old untagged images can remove local rollback options and require downloading or rebuilding them again.")
+                    Button("Cancel", role: .cancel) {}
+                } message: { request in
+                    Text("This permanently removes eligible items for \(request.titles), even when disk pressure is low.\u{00A0} The server rechecks age, current use, protection markers and the cleanup lock.")
+                }
+                .alert("Remove Unused Docker Images?", isPresented: $confirmImages, presenting: pendingImageRequest) { request in
+                    Button("Remove Images and Clean", role: .destructive) {
+                        run(mode: "run", selection: request, acknowledged: true)
                     }
-            } header: {
-                Text("Server Maintenance")
-            } footer: {
-                Text("Only age-qualified, unused items are eligible.\u{00A0} Containers, volumes and active logs are protected.\u{00A0} Removing unused Docker images requires a manual run and explicit confirmation.")
-            }
-            }
-        }
-        serverHistory
-    }
+                    Button("Cancel", role: .cancel) {}
+                } message: { _ in
+                    Text("Removing old untagged images can remove local rollback options and require downloading or rebuilding them again.")
+                }
 
-    /// The server's own record, matching the Mac's Maintenance tab: the gate
-    /// its scheduled run uses and the last finished runs.  Counts and
-    /// measured bytes only.
-    @ViewBuilder private var serverHistory: some View {
-        if let maintenance = snapshot.server?.maintenance {
-            Section {
-                if let percent = maintenance.thresholdUsedPercent, let free = maintenance.thresholdFreeBytes {
-                    Text("The server's own schedule wakes at \(Int(percent))% used or \(Self.bytes(free)) free.")
+                if model.isRunningServerAction {
+                    ProgressView("Server Action in Progress")
+                }
+                if let confirmationNote {
+                    Text(confirmationNote)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                let runs = maintenance.history ?? []
+                if live.server?.maintenanceTargetID == nil {
+                    Text("Update Hog Hunter on your Mac to clean the server from iPhone.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("On-Demand Cleanup")
+            } footer: {
+                if !model.serverControlsReachable {
+                    Text(CompanionServerControl.tailscaleOnlyNote)
+                } else if live.server?.resolvedState() != .ok {
+                    Text("Return to Server and refresh the reading before scanning or cleaning.")
+                } else {
+                    Text("Eligible items must meet age and usage checks.\u{00A0} Containers, volumes and active logs are protected.")
+                }
+            }
+        } else {
+            Section("On-Demand Cleanup") {
+                Text(live.remoteServerControlAllowed == false
+                     ? CompanionServerControl.optInNote
+                     : "This Mac hasn’t reported whether server controls are available.")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func selectionForConfirmation() -> ServerCleanupSelection? {
+        guard canScan, let server = live.server, let host = server.host, !chosen.isEmpty else { return nil }
+        confirmationNote = nil
+        return ServerCleanupSelection(host: host, targetID: server.maintenanceTargetID, strategies: chosen)
+    }
+
+    private func run(mode: String, selection: ServerCleanupSelection, acknowledged: Bool = false) {
+        Task {
+            guard canScan, let server = live.server, server.host == selection.host,
+                  server.maintenanceTargetID == selection.targetID, mode == "scan" || selection.targetID != nil else {
+                confirmationNote = "The server reading or connection changed.\u{00A0} Refresh the reading and review your selection again."
+                return
+            }
+            await model.runServerAction(
+                .maintain(
+                    mode: mode,
+                    strategies: selection.strategies,
+                    imageRemovalAcknowledged: acknowledged,
+                    targetID: selection.targetID
+                ),
+                rowName: mode == "scan" ? "Server Scan" : "Server Disk Cleaner"
+            )
+        }
+    }
+}
+
+/// The server and strategies the user saw when opening the confirmation.
+private struct ServerCleanupSelection {
+    let host: String
+    let targetID: UUID?
+    let strategies: [String]
+
+    var includesImages: Bool { strategies.contains(CompanionServerControl.imageStrategy) }
+    var titles: String { strategies.map(ServerActionOutcome.strategyTitle).formatted(.list(type: .and)) }
+}
+
+private struct ServerCleanupSchedule: View {
+    var server: CompanionServerStatus
+
+    private var maintenance: CompanionServerMaintenance? { server.maintenance }
+    private var isCurrent: Bool { server.resolvedState() == .ok }
+
+    var body: some View {
+        Section {
+            if let percent = maintenance?.thresholdUsedPercent, let free = maintenance?.thresholdFreeBytes {
+                Text("The server’s scheduled cleanup runs when the disk is at least \(percent.formatted())% used or has less than \(Self.bytes(free)) free.")
+            } else {
+                Text("The Mac hasn’t reported the server’s disk pressure threshold.")
+                    .foregroundStyle(.secondary)
+            }
+
+            if let run = maintenance?.lastScheduledRun {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Latest Recorded Scheduled Run").font(.subheadline.weight(.semibold))
+                    runDetail(run)
+                }
+            } else {
+                Text("No scheduled run in the reported history.")
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text(isCurrent ? "Scheduled Cleanup" : "Scheduled Cleanup (Cached)")
+        } footer: {
+            Text("The server owns this schedule.\u{00A0} Whether the scheduler is enabled or healthy is unknown.\u{00A0} Unused Docker images require on-demand cleanup.")
+        }
+
+        if let runs = maintenance?.history {
+            Section(isCurrent ? "Recent Server Runs" : "Recent Server Runs (Cached)") {
                 if runs.isEmpty {
-                    Text("No finished server maintenance runs yet.")
+                    Text("No server cleanup runs in the reported history.")
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(Array(runs.prefix(5).enumerated()), id: \.offset) { _, run in
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(run.finishedAt.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Time unknown")
-                            Spacer()
-                            Text(Self.detail(run))
-                                .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(Self.modeTitle(run.mode))
+                                .font(.subheadline.weight(.semibold))
+                            runDetail(run)
                         }
                     }
                 }
-            } header: {
-                Text("Recent Server Runs")
-            } footer: {
-                Text("The server records its own scheduled and manual maintenance.\u{00A0} Times follow this phone's clock.")
             }
+        }
+    }
+
+    private func runDetail(_ run: CompanionServerMaintenanceRun) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(run.finishedAt.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Time unknown")
+            Text(Self.detail(run))
+        }
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .accessibilityElement(children: .combine)
+    }
+
+    private static func modeTitle(_ mode: String?) -> String {
+        switch mode {
+        case "scheduled": "Scheduled"
+        case "run": "On Demand"
+        default: "Run Type Unknown"
         }
     }
 
     private static func bytes(_ value: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: max(0, value), countStyle: .memory)
+        ByteCountFormatter.string(fromByteCount: value, countStyle: .memory)
     }
 
     private static func detail(_ run: CompanionServerMaintenanceRun) -> String {
-        let mode = run.mode == "scheduled" ? "Scheduled" : "Run"
-        var parts = [mode, run.status.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? "Status unknown"]
+        var parts = [run.outcomeTitle]
         if let delta = run.observedFreeDeltaBytes {
-            if delta > 0 { parts.append("\(bytes(delta)) freed") }
-            else if delta < 0 { parts.append("space shrank") }
+            if delta > 0 { parts.append("\(bytes(delta)) more available") }
+            else if delta < 0 { parts.append("\(bytes(Int64(clamping: delta.magnitude))) less available") }
         }
         if let removed = run.removedCount, removed > 0 { parts.append("\(removed) removed") }
         else if let candidates = run.candidateCount, candidates > 0 { parts.append("\(candidates) eligible") }
         return parts.joined(separator: " · ")
-    }
-
-    private func run(acknowledged: Bool) {
-        Task { await model.runServerAction(.maintain(mode: "run", strategies: chosen, imageRemovalAcknowledged: acknowledged), rowName: "Server Maintenance") }
     }
 }
 
@@ -1381,11 +1544,28 @@ struct ServerActionResultView: View {
                             .accessibilityElement(children: .combine)
                         }
                     }
-                    Section {
-                        LabeledContent("Removed File Bytes", value: maintenance.removedBytesText ?? ServerFormat.dash)
-                        LabeledContent("Available Space Change", value: maintenance.observedChangeText ?? ServerFormat.dash)
-                    } footer: {
-                        Text("Available space also changes with other server activity, and Docker requests do not prove physical bytes reclaimed.")
+                    if maintenance.mode == "scan" {
+                        Section {
+                            let hasSubtotal = maintenance.reclaimableComplete == false && maintenance.reclaimableBytesText != nil
+                            LabeledContent(
+                                hasSubtotal ? "Sized Items Only" : "Eligible Candidate Size",
+                                value: maintenance.reclaimableBytesText ?? "Unavailable"
+                            )
+                            if maintenance.reclaimableComplete == false {
+                                Text("Some candidate sizes are unavailable.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } footer: {
+                            Text("Docker candidates can share layers.\u{00A0} Available space can change by a different amount after cleanup.")
+                        }
+                    } else {
+                        Section {
+                            LabeledContent("Removed File Bytes", value: maintenance.removedBytesText ?? ServerFormat.dash)
+                            LabeledContent("Available Space Change", value: maintenance.observedChangeText ?? ServerFormat.dash)
+                        } footer: {
+                            Text("Available space also changes with other server activity, and Docker requests do not prove physical bytes reclaimed.")
+                        }
                     }
                 }
             }

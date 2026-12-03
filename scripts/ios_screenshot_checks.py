@@ -137,10 +137,10 @@ def scene_problem(scene, text):
         "server-details": ("server disks", "memory backed", "app databases"),
         "server-controls": ("top server processes", "coolify workloads", "protected database"),
         "server-activity": ("overview", "activity", "storage", "maintenance", "server activity", "paging activity"),
-        "server-storage": ("overview", "maintenance", "server disks", "memory backed", "app databases"),
-        "server-maintenance": ("overview", "activity", "include in mac maintenance", "server maintenance", "package cache"),
-        # The scan and run buttons sit below the switch, so this frame leaves the switch out.
-        "server-scan": ("overview", "maintenance", "server maintenance", "package cache", "scan server", "run server maintenance"),
+        "server-storage": ("overview", "maintenance", "server disk cleaner", "server disks"),
+        "server-maintenance": ("overview", "activity", "server disk cleaner", "include in mac maintenance", "scheduled cleanup"),
+        # The on-demand fixture presents the cleaner inline so both actions fit in the frame.
+        "server-scan": ("overview", "maintenance", "server disk cleaner", "on demand cleanup", "package cache", "scan server", "clean selected items"),
         # The General tab's top two sections (Refresh, Menu Bar).  CPU Display
         # sits below them and may be past the fold of the 460-point window.
         "mac-settings": ("active refresh when open", "background refresh when closed", "menu bar shows", "show percentage in menu bar", "show hog icon in menu bar"),
