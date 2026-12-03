@@ -646,7 +646,7 @@ struct HogHunterPanel: View {
 
             if compact {
                 HStack(spacing: 6) {
-                    title.layoutPriority(1)
+                    title
                     message
                 }
                 .accessibilityElement(children: .combine)
@@ -1694,7 +1694,11 @@ private struct CompactActivityLists: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HHSectionHeader("Activity", systemImage: "chart.bar.xaxis", density: .compact)
+            HHSectionHeader("Activity", systemImage: "chart.bar.xaxis", density: .compact) {
+                if vps.configuredHost.isEmpty {
+                    ServerControlOutcomeView(control: store.serverControl, compact: true)
+                }
+            }
             HStack(alignment: .top, spacing: 6) {
                 macColumn
                 if !vps.configuredHost.isEmpty {
