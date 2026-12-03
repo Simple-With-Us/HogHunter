@@ -491,10 +491,10 @@ struct HogHunterPanel: View {
         if store.lastNotice != nil || store.lastError != nil {
             VStack(alignment: .leading, spacing: 3) {
                 if let notice = store.lastNotice {
-                    Text(notice).foregroundStyle(.secondary)
+                    Text(notice).foregroundStyle(.secondary).lineLimit(2)
                 }
                 if let error = store.lastError {
-                    Text(error).foregroundStyle(.red)
+                    Text(error).foregroundStyle(.red).lineLimit(2)
                 }
             }
             .font(.system(size: 10.5))
@@ -506,6 +506,34 @@ struct HogHunterPanel: View {
     /// graphical CPU meters, RAM usage, storage of all kinds (Mac internal/external and
     /// Server root / fleet-extra), and active hogs in a single high-density view.
     private var quickView: some View {
+        // Two layouts, first that fits: the summary at its natural height
+        // (no scroll, the layout the menu bar window wants), and — only
+        // when the whole content would overrun the fixed 640pt frame (a
+        // full page of drives plus flagged-issue banners plus feedback) —
+        // the summary in a bounded scroll region.  The uncapped layout
+        // clips in that case (Sentry, HH#431): the header is pushed off
+        // the top of the window and the feedback off the bottom.
+        ViewThatFits(in: .vertical) {
+            quickViewContent(cappedSummary: false)
+            quickViewContent(cappedSummary: true)
+        }
+        .font(.system(size: 11))
+        .padding(.horizontal, 14)
+        .padding(.bottom, 14)
+        .padding(.top, 18)
+        .frame(width: Self.panelWidth, height: Self.panelHeight)
+        .background(
+            DockedPanelShape(beakX: beakX, isDocked: true)
+                .fill(Color(nsColor: .windowBackgroundColor))
+        )
+        .overlay(
+            DockedPanelShape(beakX: beakX, isDocked: true)
+                .stroke(Color(nsColor: .separatorColor).opacity(0.8), lineWidth: 1)
+        )
+        .background(MenuBarAnchorFinder { x in beakX = x })
+    }
+
+    private func quickViewContent(cappedSummary: Bool) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             // Header
             HStack(spacing: 6) {
@@ -536,38 +564,39 @@ struct HogHunterPanel: View {
             // Area for prioritized flagged issues / system alerts
             flaggedIssuesSection
 
-            // The summary is fixed, not a scroll region.  Every section in
-            // it is bounded (storage pages its drives at five to a page),
-            // and at its natural height it overran the old 240pt scroll
-            // frame by a few points, which bought a purposeless few-pixel
-            // scroll at the top of the window.  Activity owns the remaining
-            // height and its lists scroll internally instead.
-            VStack(alignment: .leading, spacing: 9) {
-                cpuSection
-                ramSection
-                storageSection
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("Resource summary")
+            summarySection(capped: cappedSummary)
+
             CompactActivityLists(vps: store.maintain.vpsStore, isOverview: false)
                 .frame(minHeight: 100, maxHeight: .infinity, alignment: .topLeading)
             panelActionFeedback
         }
-        .font(.system(size: 11))
-        .padding(.horizontal, 14)
-        .padding(.bottom, 14)
-        .padding(.top, 18)
-        .frame(width: Self.panelWidth, height: Self.panelHeight)
-        .background(
-            DockedPanelShape(beakX: beakX, isDocked: true)
-                .fill(Color(nsColor: .windowBackgroundColor))
-        )
-        .overlay(
-            DockedPanelShape(beakX: beakX, isDocked: true)
-                .stroke(Color(nsColor: .separatorColor).opacity(0.8), lineWidth: 1)
-        )
-        .background(MenuBarAnchorFinder { x in beakX = x })
+    }
+
+    /// The resource summary: CPU, memory, and storage at natural height.
+    /// Every section in it is bounded (storage pages its drives at five
+    /// to a page), and at its natural height it overran the old 240pt
+    /// scroll frame by a few points, which bought a purposeless
+    /// few-pixel scroll at the top of the window — so it is fixed, not a
+    /// scroll region, whenever it fits.  Only the ViewThatFits fallback
+    /// caps it: when the whole panel would overrun the 640pt frame, the
+    /// summary scrolls internally instead of the panel clipping.
+    @ViewBuilder
+    private func summarySection(capped: Bool) -> some View {
+        let summary = VStack(alignment: .leading, spacing: 9) {
+            cpuSection
+            ramSection
+            storageSection
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .contain)
+        if capped {
+            ScrollView(.vertical) { summary }
+                .frame(height: Self.quickViewSummaryFallbackHeight)
+                .accessibilityLabel("Resource summary, scroll for more drives")
+        } else {
+            summary
+                .accessibilityLabel("Resource summary")
+        }
     }
 
     // MARK: - Flagged Issues Section
@@ -1287,6 +1316,13 @@ struct HogHunterPanel: View {
     /// The maximum expected quick-view height for the consolidated menu bar
     /// window with graphical CPU meters, RAM, storage of all kinds and alerts.
     static let panelHeight: CGFloat = 640
+    /// The summary's height in the ViewThatFits fallback, when the whole
+    /// quick-view content would overrun the 640pt frame.  Worst-case
+    /// content measures about 715pt (five drives on a page, three flagged
+    /// issues, feedback shown), of which the summary is about 345pt;
+    /// capping it at 220pt leaves the panel near 590pt, with margin for
+    /// longer flagged messages.  The common case never sees this cap.
+    static let quickViewSummaryFallbackHeight: CGFloat = 220
     static let dashboardWidth: CGFloat = 900
     static let dashboardHeight: CGFloat = 700
     static let dashboardMinimumWidth: CGFloat = 860
