@@ -54,6 +54,9 @@ DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
 BUILD = DOCKER + ["buildx", "--builder", "default"]
 AGE = 7 * 86400
 LIMIT = 1000
+# Tagged generations of one repository that always survive a reclaim: the
+# current generation and the one before it, the rollback target (HH-242).
+KEEP_GENERATIONS = 2
 # The pressure gate the scheduled run and fleet-extra share, reported to the
 # UI so the Mac card and the phone can say when a scheduled run would wake.
 PRESSURE_USED_PERCENT = 80.0
@@ -382,12 +385,12 @@ class Maintenance:
         return sum(sizes.values())
 
     def image_ids(self):
-        """Every local image identity, tagged or dangling, capped as before."""
+        """Every local image identity, tagged or dangling, bounded by LIMIT."""
         code, out = self.runner(DOCKER + ["image", "ls", "--no-trunc", "--quiet"])
         if code:
             raise ValueError("Docker image inventory unavailable")
         ids = list(dict.fromkeys(out.split()))
-        if len(ids) > 100:
+        if len(ids) > LIMIT:
             raise StopWork("image inventory limit")
         return ids
 
@@ -429,20 +432,25 @@ class Maintenance:
         return [tag for tag in (record["tags"] or []) if tag != "<none>:<none>"]
 
     def retained_image_ids(self, records):
-        """The newest tagged generation of each repository, by creation time.
+        """The newest KEEP_GENERATIONS tagged generations of each
+        repository, by creation time (HH-242 eligibility clause (c)).
 
-        That generation is the one a current deployment most plausibly
-        rolls back to, so it is always retained; older generations of the
-        same repository are the reclaimable ones (HH-242)."""
-        newest = {}
+        The newest generation is normally the one a container runs, which
+        the container-reference check already protects; the generation
+        before it is the rollback target, so the retained window is two:
+        both survive, and only older generations of the same repository
+        are reclaimable."""
+        generations = {}
         for identity, record in records.items():
             created = self.timestamp(record["created"])
             for tag in self.image_tags(record):
                 repository = tag.rsplit(":", 1)[0] if ":" in tag else tag
-                current = newest.get(repository)
-                if current is None or (created, identity) > current:
-                    newest[repository] = (created, identity)
-        return {identity for _, identity in newest.values()}
+                generations.setdefault(repository, []).append((created, identity))
+        retained = set()
+        for repository_generations in generations.values():
+            repository_generations.sort(reverse=True)
+            retained.update(identity for _, identity in repository_generations[:KEEP_GENERATIONS])
+        return retained
 
     def image_metadata(self, identity):
         """Inspect only one exact image using one selected-field JSON object."""
@@ -468,8 +476,8 @@ class Maintenance:
 
         An image is eligible only when it is at least AGE old, carries no
         keep label, is referenced by no container (running or stopped),
-        and — when tagged — is not the newest generation of any repository
-        it tags.  Called without inventory context (the removal-time
+        and — when tagged — is not among the newest KEEP_GENERATIONS
+        generations of any repository it tags.  Called without inventory context (the removal-time
         revalidation in execute), every fact is read fresh, so a container
         reference or a newer retention set that appeared after the scan
         still prevents removal."""
