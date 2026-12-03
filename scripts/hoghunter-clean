@@ -1951,7 +1951,7 @@ def rule_dev_caches() -> list[Candidate]:
 _HOGHUNTER_DERIVED_DATA = "Library/Caches/HogHunterDerivedData"
 
 
-def _hoghunter_lane_finding(s: str) -> tuple[str | None, bool]:
+def _hoghunter_lane_refusal(s: str) -> tuple[str | None, bool]:
     """Why this checkout's Debug builds must stay, or None.  Asked at the scan
     and again right before the delete.  An incomplete Git walk is reportable."""
     d = Path(s)
@@ -2064,7 +2064,7 @@ def rule_xcode_artifacts() -> list[Candidate]:
                 _SCAN_BUDGET_EXHAUSTED = True
                 return cands
             s = str(d)
-            refusal, incomplete_walk = _hoghunter_lane_finding(s)
+            refusal, incomplete_walk = _hoghunter_lane_refusal(s)
             if refusal is not None:
                 if incomplete_walk:
                     cands.append(Candidate(
@@ -2079,7 +2079,7 @@ def rule_xcode_artifacts() -> list[Candidate]:
                     return "the path now holds something else"
                 if _build_running():
                     return "a build is running"
-                refusal, _ = _hoghunter_lane_finding(s)
+                refusal, _ = _hoghunter_lane_refusal(s)
                 return refusal
 
             cands.append(Candidate(
