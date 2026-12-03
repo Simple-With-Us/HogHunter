@@ -244,10 +244,62 @@ struct ServerWorkloadActions: View {
 struct ServerControlOutcomeView: View {
     @ObservedObject var control: ServerControl
     var font: Font = .system(size: 9)
+    var compact = false
 
     var body: some View {
         if let outcome = control.lastOutcome {
-            Text(outcome.message).font(font).foregroundStyle(.secondary)
+            if compact {
+                switch outcome {
+                case .acted(let message):
+                    ActivityActionFeedbackButton(title: "Server Action Feedback", notice: message)
+                case .refused(let message), .failed(let message):
+                    ActivityActionFeedbackButton(title: "Server Action Feedback", error: message)
+                }
+            } else {
+                Text(outcome.message).font(font).foregroundStyle(.secondary)
+            }
         }
+    }
+}
+
+/// Quick View keeps action messages one click away without taking rows from Activity.
+struct ActivityActionFeedbackButton: View {
+    var title: String
+    var notice: String?
+    var error: String?
+    @State private var isPresented = false
+
+    var body: some View {
+        Button(title, systemImage: error == nil ? "info.circle" : "exclamationmark.circle.fill") {
+            isPresented.toggle()
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .foregroundStyle(error == nil ? Color.secondary : Color.red)
+        .help(title)
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            ViewThatFits(in: .vertical) {
+                details
+                ScrollView(.vertical) { details }
+            }
+            .frame(width: 320)
+            .frame(maxHeight: 180)
+            .padding(12)
+        }
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let error {
+                Text(error).foregroundStyle(.red)
+            }
+            if let notice {
+                Text(notice)
+            }
+        }
+        .font(.callout)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

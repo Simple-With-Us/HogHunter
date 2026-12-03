@@ -536,12 +536,8 @@ struct HogHunterPanel: View {
             // Area for prioritized flagged issues / system alerts
             flaggedIssuesSection
 
-            // The summary is fixed, not a scroll region.  Every section in
-            // it is bounded (storage pages its drives at five to a page),
-            // and at its natural height it overran the old 240pt scroll
-            // frame by a few points, which bought a purposeless few-pixel
-            // scroll at the top of the window.  Activity owns the remaining
-            // height and its lists scroll internally instead.
+            // Compact alerts and paged drives leave room for both Activity
+            // lists.  Action feedback opens from each host's Activity header.
             VStack(alignment: .leading, spacing: 9) {
                 cpuSection
                 ramSection
@@ -552,7 +548,6 @@ struct HogHunterPanel: View {
             .accessibilityLabel("Resource summary")
             CompactActivityLists(vps: store.maintain.vpsStore, isOverview: false)
                 .frame(minHeight: 100, maxHeight: .infinity, alignment: .topLeading)
-            panelActionFeedback
         }
         .font(.system(size: 11))
         .padding(.horizontal, 14)
@@ -604,25 +599,25 @@ struct HogHunterPanel: View {
                         Text("Flagged Issues")
                             .font(.system(size: 11, weight: .semibold))
                         Spacer()
-                        Text("\(issues.count) \(issues.count == 1 ? "Alert" : "Alerts")")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(.secondary)
+                        if issues.count > 3 {
+                            Button("View All \(issues.count) Alerts") {
+                                HogActions.hidePanels()
+                                DetachedWindowManager.shared.openActivity(store: store)
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 9.5))
+                        } else {
+                            Text("\(issues.count) \(issues.count == 1 ? "Alert" : "Alerts")")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     // The top 3 issues by priority; View All lists the rest.
                     VStack(alignment: .leading, spacing: 3) {
                         ForEach(Array(issues.prefix(3))) { issue in
-                            flaggedIssueRow(issue)
+                            flaggedIssueRow(issue, compact: true)
                         }
-                    }
-                    if issues.count > 3 {
-                        Button("View All \(issues.count) Alerts") {
-                            HogActions.hidePanels()
-                            DetachedWindowManager.shared.openActivity(store: store)
-                        }
-                        .buttonStyle(.link)
-                        .font(.system(size: 9.5))
-                        .padding(.top, 2)
                     }
                 }
                 .padding(8)
@@ -638,8 +633,13 @@ struct HogHunterPanel: View {
         }
     }
 
-    private func flaggedIssueRow(_ issue: FlaggedIssue) -> some View {
-        HStack(alignment: .top, spacing: 5) {
+    private func flaggedIssueRow(_ issue: FlaggedIssue, compact: Bool = false) -> some View {
+        let title = Text(issue.title).font(.system(size: 9.5, weight: .semibold)).lineLimit(1)
+        let message = Text(issue.message)
+            .font(.system(size: 8.5))
+            .foregroundStyle(.secondary)
+            .lineLimit(compact ? 1 : 2)
+        return HStack(alignment: compact ? .center : .top, spacing: 5) {
             // The shared chip, not yellow ink on a yellow wash, which fell
             // far below 4.5:1 in Light.  Fixed widths line the titles up
             // down the list whatever the badge and host say.
@@ -657,14 +657,18 @@ struct HogHunterPanel: View {
             .foregroundStyle(.secondary)
             .frame(width: 44, alignment: .leading)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(issue.title)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .lineLimit(1)
-                Text(issue.message)
-                    .font(.system(size: 8.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+            if compact {
+                HStack(spacing: 6) {
+                    title.layoutPriority(1)
+                    message
+                }
+                .accessibilityElement(children: .combine)
+                .help(issue.message)
+            } else {
+                VStack(alignment: .leading, spacing: 1) {
+                    title
+                    message
+                }
             }
 
             Spacer(minLength: 4)
@@ -1061,23 +1065,35 @@ struct HogHunterPanel: View {
     /// Time Machine destination - or a backup volume that is renamed or
     /// repurposed - shows exactly the drives it actually has, and nothing
     /// reads "Not identified" for a drive that is simply gone.
-    private var mountedDrivePageCount: Int {
-        max(1, (mountedDrives.rows.count + 4) / 5)
+    private var mountedDrivePageSize: Int {
+        isQuickView ? 3 : 5
     }
 
-    static func clampedMountedDrivePage(_ page: Int, count: Int) -> Int {
-        min(max(0, page), max(1, (count + 4) / 5) - 1)
+    private static func mountedDrivePageCount(count: Int, pageSize: Int) -> Int {
+        max(1, (count + pageSize - 1) / pageSize)
+    }
+
+    private var mountedDrivePageCount: Int {
+        Self.mountedDrivePageCount(count: mountedDrives.rows.count, pageSize: mountedDrivePageSize)
+    }
+
+    static func clampedMountedDrivePage(_ page: Int, count: Int, pageSize: Int = 5) -> Int {
+        min(max(0, page), mountedDrivePageCount(count: count, pageSize: pageSize) - 1)
     }
 
     private var currentMountedDrivePage: Int {
-        Self.clampedMountedDrivePage(mountedDrivePage, count: mountedDrives.rows.count)
+        Self.clampedMountedDrivePage(mountedDrivePage, count: mountedDrives.rows.count, pageSize: mountedDrivePageSize)
+    }
+
+    private var mountedDrivePageStart: Int {
+        currentMountedDrivePage * mountedDrivePageSize
     }
 
     private var pagedMountedDrives: [MountedDriveUsage] {
-        Array(mountedDrives.rows.dropFirst(currentMountedDrivePage * 5).prefix(5))
+        Array(mountedDrives.rows.dropFirst(mountedDrivePageStart).prefix(mountedDrivePageSize))
     }
 
-    /// Paging for more than five drives.  Compact is the Overview and
+    /// Paging when there are more drives than fit.  Compact is the Overview and
     /// drop-down column: chevrons at mini size and a 9-point label, sized to
     /// the column's own text.
     @ViewBuilder private func mountedDrivePageControls(compact: Bool) -> some View {
@@ -1088,7 +1104,8 @@ struct HogHunterPanel: View {
                     mountedDrivePage = currentMountedDrivePage - 1
                 }
                 Spacer()
-                Text("Drives \(currentMountedDrivePage * 5 + 1)–\(min((currentMountedDrivePage + 1) * 5, mountedDrives.rows.count)) of \(mountedDrives.rows.count)")
+                let lastDrive = min(mountedDrivePageStart + mountedDrivePageSize, mountedDrives.rows.count)
+                Text("Drives \(mountedDrivePageStart + 1)–\(lastDrive) of \(mountedDrives.rows.count)")
                     .font(compact ? .system(size: 9) : .caption).foregroundStyle(.secondary)
                 Spacer()
                 drivePageButton(compact ? "Next Drives" : "Next", systemImage: "chevron.right",
@@ -1706,7 +1723,9 @@ private struct CompactActivityLists: View {
                     Color.clear.preference(key: OverviewActivityHeight.self, value: rows.size.height)
                 }
             }
-            ServerControlOutcomeView(control: store.serverControl)
+            if isOverview {
+                ServerControlOutcomeView(control: store.serverControl)
+            }
         }
         .sheet(item: $processSample) { ProcessSampleReportView(report: $0) }
     }
@@ -1715,6 +1734,9 @@ private struct CompactActivityLists: View {
         activityColumn(
             title: "Mac", symbol: "laptopcomputer", scope: store.window.rawValue
         ) {
+            if !isOverview, store.lastNotice != nil || store.lastError != nil {
+                ActivityActionFeedbackButton(title: "Mac Action Feedback", notice: store.lastNotice, error: store.lastError)
+            }
             Picker("Sort Mac Activity By", selection: $store.sort) {
                 ForEach(HogSort.allCases) { sort in
                     Text(sort.rawValue).tag(sort)
@@ -1752,6 +1774,9 @@ private struct CompactActivityLists: View {
         let readingIsStale = vps.isStale || vps.lastReadError != nil
             || CompanionServerStatus.readingState(generatedAt: vps.snapshot?.generatedAtDate, now: .now) != .ok
         return activityColumn(title: "Server", symbol: "server.rack") {
+            if !isOverview {
+                ServerControlOutcomeView(control: store.serverControl, compact: true)
+            }
             Picker("Sort Server Activity By", selection: $serverRank) {
                 Text("CPU").tag(ServerProcessRank.cpu)
                 Text("Memory").tag(ServerProcessRank.memory)

@@ -209,6 +209,65 @@ final class CleanRegimenRunnerTests: XCTestCase {
                        accuracy: 1)
     }
 
+    func testTheNextCheckReleasesThePreviousLockEvenWhenCleanupIsOff() async throws {
+        let files = FileManager.default
+        let lock = HousekeeperLock(path: lockPath)
+        let guardPath = lock.guardPath
+        let savedGuard = root.appendingPathComponent("saved.guard")
+        let scans = LockedBox(0)
+        let defaults = makeDefaults()
+        let now = Date()
+        let report = reportWith([cacheItem()])
+        let runner = CleanRegimenRunner(
+            now: { now },
+            defaults: defaults,
+            lockProvider: { HousekeeperLock(path: self.lockPath) },
+            scanProvider: { _ in
+                scans.value += 1
+                if scans.value == 1 {
+                    do {
+                        try files.moveItem(at: guardPath, to: savedGuard)
+                        try files.createDirectory(at: guardPath, withIntermediateDirectories: false)
+                    } catch {
+                        XCTFail("Could not block the fixture guard: \(error)")
+                    }
+                }
+                return report
+            },
+            cleanProvider: { _, _, _ in
+                CleanResult(bytesReclaimed: 1_000, itemsRemoved: 1, errors: [], cleanedAt: now)
+            }
+        )
+        var regimen = makeRegimen(rules: ["app-caches"])
+        regimen.createSnapshotBeforeClean = false
+
+        await runner.runNow(regimen: regimen)?.value
+
+        XCTAssertTrue(files.fileExists(atPath: lockPath.path))
+        XCTAssertTrue(runner.waitingReason?.contains("could not be released") == true)
+        XCTAssertEqual(runner.lastRun?.itemsRemoved, 1)
+        XCTAssertEqual(defaults.object(forKey: "hoghunter.cleaner.regimen.lastRunAt") as? Date, now)
+        let ownerBefore = try Data(contentsOf: lock.ownerPath)
+
+        await runner.runNow(regimen: regimen)?.value
+
+        XCTAssertEqual(scans.value, 1, "another run cannot scan until the pending release is resolved")
+        XCTAssertTrue(runner.lastRun?.skippedReason?.contains("could not be released") == true)
+        XCTAssertEqual(try Data(contentsOf: lock.ownerPath), ownerBefore)
+
+        try files.removeItem(at: guardPath)
+        try files.moveItem(at: savedGuard, to: guardPath)
+        XCTAssertNil(runner.tick(regimen: makeRegimen(enabled: false)))
+
+        XCTAssertNil(runner.waitingReason)
+        XCTAssertFalse(files.fileExists(atPath: lockPath.path))
+        XCTAssertFalse(files.fileExists(atPath: lock.ownerPath.path))
+        XCTAssertEqual(scans.value, 1, "releasing a prior lock does not start another scan")
+
+        await runner.runNow(regimen: regimen)?.value
+        XCTAssertEqual(scans.value, 2)
+    }
+
     func testARunThatFinishedStartsTheIntervalClock() async {
         // The counterpart to the runs that stepped aside: a run that cleaned
         // is a run, and the next one is a full interval out.

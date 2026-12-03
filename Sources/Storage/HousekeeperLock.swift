@@ -80,14 +80,22 @@ final class HousekeeperLock {
         case unavailable
     }
 
-    /// The device and inode of a directory.
+    /// The identity of a directory, including creation time in case an inode is reused.
     ///
-    /// Two paths with the same identity are the same directory, so the
-    /// identity tells the lock this process took from a lock a new holder
-    /// has put in its place.
-    struct FileIdentity: Equatable {
+    /// Renaming the directory preserves its identity.  A delayed release
+    /// checks this before touching a path that may now hold a peer's lock.
+    private struct FileIdentity: Equatable {
         let device: UInt64
         let inode: UInt64
+        let birthSeconds: Int
+        let birthNanoseconds: Int
+
+        init(_ info: stat) {
+            device = UInt64(info.st_dev)
+            inode = UInt64(info.st_ino)
+            birthSeconds = info.st_birthtimespec.tv_sec
+            birthNanoseconds = info.st_birthtimespec.tv_nsec
+        }
     }
 
     private let path: URL
@@ -178,21 +186,36 @@ final class HousekeeperLock {
     ///
     /// Only a lock this process took is removed.  A peer's lock is left
     /// exactly as it was found.
-    func release() {
-        guard ownsLock else { return }
-        ownsLock = false
+    /// False when the caller should keep this instance for a later retry.
+    @discardableResult
+    func release(waitForGuard: Bool = true) -> Bool {
+        guard ownsLock else { return true }
         // The guard is held across the ownership check and the removal, so
-        // a takeover cannot slip between them and lose its lock.
-        guard let guardHandle = HousekeeperLock.acquireGuard(at: guardPath) else { return }
+        // a takeover cannot slip between them and lose its lock.  Keep our
+        // ownership on failure so an explicit retry or deinit can release it.
+        guard let guardHandle = HousekeeperLock.acquireGuard(at: guardPath, wait: waitForGuard) else { return false }
         defer { HousekeeperLock.releaseGuard(guardHandle) }
+        var info = stat()
+        if lstat(path.path, &info) != 0 {
+            guard errno == ENOENT else { return false }
+            ownsLock = false
+            return true
+        }
+        guard let expected = lockIdentityAtAcquire else { return false }
+        guard (info.st_mode & S_IFMT) == S_IFDIR, FileIdentity(info) == expected else {
+            // A peer may have taken over while release was waiting to retry.
+            ownsLock = false
+            return true
+        }
         // The lock DIRECTORY goes first and the owner file second.  The
         // other order strands the lock: if the directory removal fails
         // after the owner file is gone, the lock is there with nobody
         // owning it, and nothing can take it over until the whole stale
         // window has passed.
-        if removeLockDirectory() {
-            removeOwnerFile()
-        }
+        guard removeLockDirectory() else { return false }
+        removeOwnerFile()
+        ownsLock = false
+        return true
     }
 
     deinit {
@@ -236,10 +259,14 @@ final class HousekeeperLock {
     /// this process already holds it does not block, and it is let go only
     /// when the last holder releases it.  Nothing that needs the guard is
     /// ever waited for while the guard is held, so it cannot deadlock.
-    private static func acquireGuard(at guardPath: URL) -> GuardHandle? {
+    private static func acquireGuard(at guardPath: URL, wait: Bool = true) -> GuardHandle? {
         #if canImport(Darwin)
         let key = guardPath.path
-        guardTable.lock()
+        if wait {
+            guardTable.lock()
+        } else if !guardTable.try() {
+            return nil
+        }
         defer { guardTable.unlock() }
         if let existing = guardHandles[key], existing.pid == getpid() {
             existing.depth += 1
@@ -250,9 +277,11 @@ final class HousekeeperLock {
         // The guard file is never deleted.  Deleting it would split the
         // flock, and two processes could each hold a different inode and
         // both believe they hold the guard.
-        let fd = open(guardPath.path, O_RDWR | O_CREAT, 0o600)
+        let fd = retryInterruptedGuardCall { open(guardPath.path, O_RDWR | O_CREAT, 0o600) }
         guard fd >= 0 else { return nil }
-        guard flock(fd, LOCK_EX) == 0 else {
+        let mode = wait ? LOCK_EX : LOCK_EX | LOCK_NB
+        let result = retryInterruptedGuardCall { flock(fd, mode) }
+        guard result == 0 else {
             close(fd)
             return nil
         }
@@ -263,6 +292,16 @@ final class HousekeeperLock {
         #else
         return nil
         #endif
+    }
+
+    /// A signal can interrupt either syscall while the guard is still usable.
+    /// Retry only those interruptions, and keep repeated interruptions bounded.
+    private static func retryInterruptedGuardCall(_ operation: () -> Int32) -> Int32 {
+        for _ in 0..<3 {
+            let result = operation()
+            if result >= 0 || errno != EINTR { return result }
+        }
+        return -1
     }
 
     /// Let the guard go, and close the descriptor when nobody holds it.
@@ -304,8 +343,8 @@ final class HousekeeperLock {
     private func identity(at url: URL) -> FileIdentity? {
         #if canImport(Darwin)
         var info = stat()
-        guard stat(url.path, &info) == 0 else { return nil }
-        return FileIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        return FileIdentity(info)
         #else
         return nil
         #endif
@@ -313,7 +352,7 @@ final class HousekeeperLock {
 
     /// True when the directory at a path is the lock this process took.
     private func isOurLock(at url: URL) -> Bool {
-        guard let ours = lockIdentityAtAcquire else { return true }
+        guard let ours = lockIdentityAtAcquire else { return false }
         guard let theirs = identity(at: url) else { return false }
         return theirs == ours
     }
@@ -425,8 +464,9 @@ final class HousekeeperLock {
             .appendingPathComponent("\(path.lastPathComponent).release-\(UUID().uuidString)",
                                      isDirectory: true)
         guard HousekeeperLock.moveExclusive(path, aside) else { return false }
-        let contents = (try? fileManager.contentsOfDirectory(atPath: aside.path)) ?? []
-        guard contents.isEmpty, isOurLock(at: aside) else {
+        guard isOurLock(at: aside),
+              let contents = try? fileManager.contentsOfDirectory(atPath: aside.path),
+              contents.isEmpty else {
             // Not ours, or not the empty marker we made: put it back exactly
             // as it was.
             HousekeeperLock.moveExclusive(aside, path)

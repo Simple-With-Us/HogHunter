@@ -16,6 +16,8 @@ final class StorageGrowthLayoutTests: XCTestCase {
         XCTAssertEqual(HogHunterPanel.clampedMountedDrivePage(2, count: 0), 0)
         XCTAssertEqual(HogHunterPanel.clampedMountedDrivePage(-1, count: 12), 0)
         XCTAssertEqual(HogHunterPanel.clampedMountedDrivePage(2, count: 6), 1)
+        XCTAssertEqual(HogHunterPanel.clampedMountedDrivePage(4, count: 12, pageSize: 3), 3)
+        XCTAssertEqual(HogHunterPanel.clampedMountedDrivePage(3, count: 5, pageSize: 3), 1)
     }
 
     private var dashboardStageWidth: CGFloat { HogHunterPanel.dashboardWidth - 154 - 24 - 36 }
@@ -359,17 +361,23 @@ final class StorageGrowthLayoutTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         try Data(#"{"coolify_ssh_host":"fixture"}"#.utf8)
             .write(to: directory.appendingPathComponent("config.json"))
+        let longFeedback = String(repeating: "Extra diagnostic detail from the action. ", count: 60)
         let processes = (0..<30).map { index in
             VPSProcess(pid: 90000 + index, name: "Server worker \(index + 1)",
                 startTime: Int64(index + 1), owner: "fixture", container: nil,
                 cpuPercent: Double(95 - index), memoryBytes: 300_000_000,
                 bootID: "fixture-boot", allowedActions: index == 0 ? [] : ["quit"],
-                protectionReason: index == 0 ? "Protected fixture" : nil)
+                protectionReason: index == 0 ? longFeedback : nil)
         }
         let snapshot = VPSStatusSnapshot(generatedAt: ISO8601DateFormatter().string(from: Date()),
-            host: "Fixture server", devices: ["root": VPSDevice(mount: "/", freeBytes: 120_000_000_000, note: "500GB disk")],
+            host: "Fixture server " + String(repeating: "with a longer hostname ", count: 8),
+            devices: [
+                "root": VPSDevice(mount: "/", freeBytes: 4_000_000_000, note: "500GB disk"),
+                "fleet_extra": VPSDevice(mount: "/mnt/fleet-extra", freeBytes: 7_000_000_000, note: "700GB disk"),
+            ],
             cpu: try JSONDecoder().decode(VPSCPU.self, from: Data(#"{"pct":32,"load1":2.1,"cores":16}"#.utf8)),
             memory: try JSONDecoder().decode(VPSMemory.self, from: Data(#"{"total_bytes":32000000000,"used_bytes":12000000000,"available_bytes":20000000000}"#.utf8)),
+            swap: VPSSwap(totalBytes: 8_000_000_000, usedBytes: 7_000_000_000, freeBytes: 1_000_000_000),
             processes: processes)
         let maintain = MaintainStore(supportDirectory: directory, repoRoot: directory,
             launcher: { _ in XCTFail("No maintenance action in a layout test"); return false },
@@ -406,11 +414,21 @@ final class StorageGrowthLayoutTests: XCTestCase {
             }
         })
         await drives.refresh()
+        XCTAssertEqual(drives.rows.count, 12)
+        XCTAssertGreaterThan(store.flaggedIssues.count, 3, "The fixture must fill the alert preview and overflow it")
+        store.lastNotice = "Mac notice: " + longFeedback
+        store.lastError = "Mac error: " + longFeedback
+        // A protected fixture produces feedback without reaching the server runner.
+        await store.serverControl.stop(process: processes[0], host: "")
+        XCTAssertEqual(store.serverControl.lastOutcome, .refused(longFeedback))
         let crowded = NSHostingView(rootView: HogHunterPanel(isQuickView: true, mountedDrives: drives)
             .environmentObject(store).defaultAppStorage(preferences).frame(width: 720, height: 640))
         crowded.appearance = NSAppearance(named: .aqua)
         try render(crowded, size: CGSize(width: 720, height: 640), name: "hh-overview-quick-many-drives")
-        try render(crowded, size: CGSize(width: 720, height: 640), name: "hh-overview-quick-many-drives-scrolled", scrollToEnd: true)
+        try render(crowded, size: CGSize(width: 720, height: 640), name: "hh-overview-quick-many-drives-scrolled",
+                   scrollToEnd: true, requiresTwoActivityViewports: true)
+        store.lastNotice = nil
+        store.lastError = nil
         let crowdedDashboard = NSHostingView(rootView: HogHunterPanel(mountedDrives: drives)
             .environmentObject(store).defaultAppStorage(preferences).frame(width: 860, height: 580))
         crowdedDashboard.appearance = NSAppearance(named: .aqua)
@@ -498,7 +516,7 @@ final class StorageGrowthLayoutTests: XCTestCase {
     }
 
     private func render<V: View>(_ host: NSHostingView<V>, size: CGSize, name: String,
-                                 scrollToEnd: Bool = false) throws {
+                                 scrollToEnd: Bool = false, requiresTwoActivityViewports: Bool = false) throws {
         host.frame = CGRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
@@ -508,8 +526,19 @@ final class StorageGrowthLayoutTests: XCTestCase {
             func scrollViews(_ view: NSView) -> [NSScrollView] {
                 (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap { scrollViews($0) }
             }
-            let lists = scrollViews(host).filter { ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height }
+            let views = scrollViews(host)
+            let lists = views.filter { ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height }
             XCTAssertFalse(lists.isEmpty, "The full process list must scroll, not truncate rows")
+            if requiresTwoActivityViewports {
+                XCTAssertEqual(views.count, 2, "Only Mac and Server Activity can scroll in Quick View")
+                XCTAssertEqual(lists.count, 2, "Both Activity lists must have scrollable rows")
+                for list in lists {
+                    let viewport = list.contentView.convert(list.contentView.bounds, to: host)
+                    XCTAssertGreaterThanOrEqual(viewport.height, 90, "Crowded Quick View must reserve room for Activity")
+                    XCTAssertTrue(host.bounds.insetBy(dx: -1, dy: -1).contains(viewport),
+                                  "The Activity viewport must be wholly visible")
+                }
+            }
             for list in lists {
                 guard let document = list.documentView else { continue }
                 let y = document.isFlipped ? max(0, document.bounds.height - list.contentView.bounds.height) : 0

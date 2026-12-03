@@ -1951,26 +1951,28 @@ def rule_dev_caches() -> list[Candidate]:
 _HOGHUNTER_DERIVED_DATA = "Library/Caches/HogHunterDerivedData"
 
 
-def _hoghunter_lane_refusal(s: str) -> str | None:
+def _hoghunter_lane_finding(s: str) -> tuple[str | None, bool]:
     """Why this checkout's Debug builds must stay, or None.  Asked at the scan
-    and again right before the delete, because a build can start in between."""
+    and again right before the delete.  An incomplete Git walk is reportable."""
     d = Path(s)
     if d.is_symlink() or not d.is_dir() or is_forbidden(s) or has_keep_sentinel(s):
-        return "not a plain folder, or it is marked to keep"
+        return "not a plain folder, or it is marked to keep", False
     # Cheap idleness probe first (it quits at the first recent file), then the
     # full-tree keep-marker walk only for lanes that are idle.  This deletes a
     # whole tree, and a big one can hide a recent write past newest_file_age_min's cap.
     if touched_since(s, IDLE_MIN_OK / (24 * 60)):
-        return "touched in the last 90 minutes"
-    if tree_in_use(s):
-        return "held open"
+        return "touched in the last 90 minutes", False
     verdict = holds_keep_sentinel(s, probe_timeout(60.0))
     if verdict.found or not verdict.known:
-        return "holds a keep marker, or the look failed"
+        return "holds a keep marker, or the look failed", False
     # xcode-scratch can report an unpublished dependency within this base.
     # The older checkout-wide rule must honor the same Git proof.
-    clone = _clone_refusal(d, check_all=True)
-    return clone.reason if clone is not None else None
+    clone = _clone_refusal(d, require_complete=True)
+    if clone is not None:
+        return clone.reason, clone.incomplete_walk
+    if tree_in_use(s):
+        return "held open", False
+    return None, False
 
 
 def _xcode_scratch_idle_min(free_gb: float | None = None) -> tuple[float, str]:
@@ -2062,7 +2064,14 @@ def rule_xcode_artifacts() -> list[Candidate]:
                 _SCAN_BUDGET_EXHAUSTED = True
                 return cands
             s = str(d)
-            if _hoghunter_lane_refusal(s) is not None:
+            refusal, incomplete_walk = _hoghunter_lane_finding(s)
+            if refusal is not None:
+                if incomplete_walk:
+                    cands.append(Candidate(
+                        category="xcode-artifacts", path=s, bytes=dir_bytes(s),
+                        reason=f"Hog Hunter checkout's Debug builds (report only; {refusal})",
+                        tier="ask-first", op="report",
+                    ))
                 continue
 
             def recheck(s: str = s, identity=path_identity(s)) -> str | None:
@@ -2070,7 +2079,8 @@ def rule_xcode_artifacts() -> list[Candidate]:
                     return "the path now holds something else"
                 if _build_running():
                     return "a build is running"
-                return _hoghunter_lane_refusal(s)
+                refusal, _ = _hoghunter_lane_finding(s)
+                return refusal
 
             cands.append(Candidate(
                 category="xcode-artifacts", path=s, bytes=dir_bytes(s),
@@ -3199,9 +3209,11 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess | None:
 class _CloneRefusal(NamedTuple):
     reason: str
     unproven_history: bool = False
+    incomplete_walk: bool = False
 
 
-def _clone_refusal(target: Path, *, check_all: bool = False) -> _CloneRefusal | None:
+def _clone_refusal(target: Path, *, require_complete: bool = False,
+                   check_all: bool = False) -> _CloneRefusal | None:
     """Why a nested git entry keeps this tree, or None when none does.
 
     Playbook rule 3: git never looks inside an ignored folder, so a clone there
@@ -3219,9 +3231,10 @@ def _clone_refusal(target: Path, *, check_all: bool = False) -> _CloneRefusal | 
     """
     try:
         args = [str(target), "-iname", ".git", "-prune"]
-        gits = find_paths(args, timeout=probe_timeout(60.0), require_complete=check_all)
+        gits = find_paths(args, timeout=probe_timeout(60.0), require_complete=require_complete or check_all)
     except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
-        return _CloneRefusal(f"could not walk it for nested repositories ({type(exc).__name__})")
+        return _CloneRefusal(f"could not complete the nested repository walk ({type(exc).__name__})",
+                             incomplete_walk=True)
     if len(gits) > _MAX_NESTED_CLONES:
         return _CloneRefusal(f"holds {len(gits)} nested repositories")
     history_refusal = None
@@ -3767,9 +3780,9 @@ def _test_cache_base_delete_refusal(base: Path) -> str | None:
     marker = holds_keep_sentinel(s, probe_timeout(60.0))
     if marker.found or not marker.known:
         return "holds a keep marker, or the look failed"
-    nested = regenerable_clones_only(base)
+    nested = _clone_refusal(base, require_complete=True)
     if nested:
-        return nested
+        return nested.reason
     if tree_in_use(s):
         return "held open"
     if repo_has_process_cwd(s):
@@ -3960,8 +3973,8 @@ def _xcode_scratch_refusal(tree: Path) -> str | None:
 
 
 def _test_cache_scratch_finding(tree: Path) -> tuple[str | None, bool]:
-    """Whether checked-out package history is the only whole-tree refusal."""
-    refusal = _xcode_scratch_content_refusal(tree) or _xcode_scratch_use_refusal(tree)
+    """Check content and Git before asking about processes or open files."""
+    refusal = _xcode_scratch_content_refusal(tree)
     if refusal:
         return refusal, False
     clone = _clone_refusal(tree, check_all=True)
@@ -3997,7 +4010,7 @@ def _test_cache_intermediates_candidate(child: Path, tree: Path) -> Candidate | 
     if identity is None or _build_running() or _test_cache_intermediates_refusal(output) is not None:
         return None
     size = dir_bytes(str(output))
-    if size < MIN_CANDIDATE_BYTES:
+    if size < MIN_CANDIDATE_BYTES or _xcode_scratch_use_refusal(tree) is not None:
         return None
 
     def recheck() -> str | None:
@@ -4006,10 +4019,12 @@ def _test_cache_intermediates_candidate(child: Path, tree: Path) -> Candidate | 
         scope = _test_cache_scope(child)
         if scope is None or scope[0] != tree or path_identity(str(output)) != identity:
             return "the intermediates scope changed"
+        if scope[2] is not None:
+            return scope[2]
         refusal, unproven_history = _test_cache_scratch_finding(tree)
         if not unproven_history:
             return refusal or "the SwiftPM history finding changed"
-        refusal = _test_cache_intermediates_refusal(output)
+        refusal = _test_cache_intermediates_refusal(output) or _xcode_scratch_use_refusal(tree)
         if refusal:
             return refusal
         if _build_running():
@@ -4094,8 +4109,11 @@ def rule_xcode_scratch() -> list[Candidate]:
                 size = dir_bytes(str(delete))
                 if size < MIN_CANDIDATE_BYTES:
                     continue
-                refusal, unproven_history = _test_cache_scratch_finding(identify)
-                refusal = base_refusal or refusal
+                refusal, unproven_history = base_refusal, False
+                if refusal is None:
+                    refusal, unproven_history = _test_cache_scratch_finding(identify)
+                    if refusal is None:
+                        refusal = _xcode_scratch_use_refusal(identify)
                 if refusal is None and delete != identify:
                     # The whole base was offered; it must pass its own
                     # delete-safety gates, and a refusal shrinks the delete
@@ -4112,7 +4130,7 @@ def rule_xcode_scratch() -> list[Candidate]:
                         reason=f"Xcode derived data in {root} (report only; {refusal})",
                         tier="ask-first", op="report",
                     ))
-                    if base_refusal is None and unproven_history:
+                    if unproven_history:
                         intermediates = _test_cache_intermediates_candidate(child, identify)
                         if intermediates is not None:
                             cands.append(intermediates)
@@ -4125,14 +4143,21 @@ def rule_xcode_scratch() -> list[Candidate]:
                     scope = _test_cache_scope(child)
                     if scope is None:
                         return "the checkout base no longer holds Xcode's tree"
-                    identify2, delete2, _ = scope
+                    identify2, delete2, base_refusal = scope
+                    if base_refusal is not None:
+                        return base_refusal
+                    refusal, _ = _test_cache_scratch_finding(identify2)
+                    if refusal is not None:
+                        return refusal
                     if delete2 != identify2:
-                        base_ref = _test_cache_base_delete_refusal(delete2)
-                        if base_ref is not None:
+                        base_refusal = _test_cache_base_delete_refusal(delete2)
+                        if base_refusal is not None:
+                            if delete2 == delete:
+                                return base_refusal
                             delete2 = identify2
                     if delete2 != delete:
                         return "the delete scope changed"
-                    return _xcode_scratch_refusal(identify2)
+                    return _xcode_scratch_use_refusal(identify2)
 
                 cands.append(Candidate(
                     category="xcode-scratch", path=str(delete), bytes=size,

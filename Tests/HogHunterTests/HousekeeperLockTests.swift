@@ -593,6 +593,52 @@ final class HousekeeperLockTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: lockPath.path))
     }
 
+    func testDeinitRetriesReleaseAfterTheGuardBecomesAvailable() throws {
+        let files = FileManager.default
+        var lock: HousekeeperLock? = HousekeeperLock(path: lockPath)
+        XCTAssertEqual(lock?.acquire(), .acquired)
+        let ownerBefore = try Data(contentsOf: ownerPath)
+
+        let savedGuard = root.appendingPathComponent("saved.guard")
+        try files.moveItem(at: guardURL, to: savedGuard)
+        try files.createDirectory(at: guardURL, withIntermediateDirectories: false)
+        lock?.release()
+
+        XCTAssertTrue(files.fileExists(atPath: lockPath.path))
+        XCTAssertEqual(try Data(contentsOf: ownerPath), ownerBefore)
+
+        try files.removeItem(at: guardURL)
+        try files.moveItem(at: savedGuard, to: guardURL)
+        lock = nil
+
+        XCTAssertFalse(files.fileExists(atPath: lockPath.path))
+        XCTAssertFalse(files.fileExists(atPath: ownerPath.path))
+    }
+
+    func testRetryLeavesAReplacementLockAndOwnerRecordUntouched() throws {
+        let files = FileManager.default
+        let lock = HousekeeperLock(path: lockPath)
+        XCTAssertEqual(lock.acquire(), .acquired)
+
+        let savedGuard = root.appendingPathComponent("saved.guard")
+        try files.moveItem(at: guardURL, to: savedGuard)
+        try files.createDirectory(at: guardURL, withIntermediateDirectories: false)
+        XCTAssertFalse(lock.release(waitForGuard: false))
+        try files.removeItem(at: guardURL)
+        try files.moveItem(at: savedGuard, to: guardURL)
+
+        let old = Date().addingTimeInterval(-(HousekeeperLock.defaultStaleMinutes + 5) * 60)
+        try files.setAttributes([.modificationDate: old], ofItemAtPath: lockPath.path)
+        let replacement = HousekeeperLock(path: lockPath)
+        XCTAssertEqual(replacement.acquire(), .acquired)
+        let replacementOwner = try Data(contentsOf: ownerPath)
+
+        XCTAssertTrue(lock.release(waitForGuard: false))
+        XCTAssertTrue(files.fileExists(atPath: lockPath.path))
+        XCTAssertEqual(try Data(contentsOf: ownerPath), replacementOwner)
+        replacement.release()
+    }
+
     func testTheGuardIsASiblingFileBesideTheLock() {
         let lock = HousekeeperLock(path: lockPath)
         XCTAssertEqual(lock.acquire(), .acquired)

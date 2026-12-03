@@ -4572,6 +4572,48 @@ def test_xcode_artifacts_rechecks_nested_history_before_removing_a_checkout(hh):
         assert clone.is_dir()
 
 
+def test_test_cache_incomplete_git_walk_reports_and_refuses_both_rules(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        rules = (hh.rule_xcode_artifacts, hh.rule_xcode_scratch)
+        candidates = [next(c for c in rule() if c.path == str(base) and c.op == "delete") for rule in rules]
+        actual_run = subprocess.run
+
+        def partial_walk(argv, *args, **kwargs):
+            if argv[0] == "/usr/bin/find" and argv[2:5] == ["-iname", ".git", "-prune"]:
+                return subprocess.CompletedProcess(argv, 1, b"", b"find: unreadable directory")
+            return actual_run(argv, *args, **kwargs)
+
+        with mock.patch.object(hh.subprocess, "run", side_effect=partial_walk), \
+                mock.patch.object(hh, "tree_in_use", side_effect=AssertionError("probed open files")):
+            for rule, candidate in zip(rules, candidates):
+                report, = (c for c in rule() if c.path == str(base))
+                assert report.op == "report" and report.tier == "ask-first", report
+                assert "could not complete the nested repository walk" in report.reason, report
+                hh.apply_candidate(candidate)
+                assert not candidate.applied and "nested repository walk" in candidate.refused, candidate
+        assert base.is_dir() and tree.is_dir()
+
+
+def test_test_cache_existing_base_refusal_skips_clone_proof(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        with mock.patch.object(hh, "_test_cache_scope", return_value=(tree, base, "base refused")), \
+                mock.patch.object(hh, "_test_cache_scratch_finding", side_effect=AssertionError("proved clones")):
+            report, = hh.rule_xcode_scratch()
+        assert report.op == "report" and "base refused" in report.reason, report
+
+
+def test_test_cache_active_build_skips_open_file_probe_for_intermediates(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _, _, output, _, _ = _test_cache_with_unproven_history(home)
+        with mock.patch.object(hh, "_build_running", return_value=True), \
+                mock.patch.object(hh, "tree_in_use", side_effect=AssertionError("probed open files")):
+            report, = hh.rule_xcode_scratch()
+        assert report.op == "report" and "no remote holds" in report.reason, report
+        assert output.is_dir()
+
+
 def test_test_cache_intermediates_preserve_other_refusals(hh):
     for obstruction in ("dirty-clone", "foreign-repo", "link", "marker", "recent"):
         with fake_home(hh) as home, gates_open(hh):

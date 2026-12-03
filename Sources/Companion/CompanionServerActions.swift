@@ -181,6 +181,13 @@ final class CompanionServerActions {
         case .failure(let refusal): return refusal
         case .success((_, let configuredHost)): host = configuredHost
         }
+        guard mode != "run" || targetID != nil else {
+            let response = CompanionServerActionResponse(
+                status: "changed",
+                error: "Server cleanup needs a current server identity.\u{00A0} Update Hog Hunter on this iPhone, then refresh the server reading and review your choices again."
+            )
+            return Self.answer(409, response, row: row, outcome: "changed")
+        }
         guard targetID == nil || targetID == vps.maintenanceTargetID else {
             return Self.answer(409, CompanionServerActionResponse(status: "changed", error: "The configured server changed. Refresh its reading and review your choices again."), row: row, outcome: "changed")
         }
