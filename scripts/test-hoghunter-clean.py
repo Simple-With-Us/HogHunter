@@ -4745,10 +4745,15 @@ def test_git_answers_for_the_repo_it_was_asked_about(hh):
 # the report carries an early warning.  Owner decision of Nov 5.
 # --------------------------------------------------------------------------
 
-def clean_main(hh, argv, free, apply_free=None):
+def clean_main(hh, argv, free, apply_free=None, pause=0.0):
     """Run main() for real against a fake home, with the band at `free` GB and
-    df at the delete reading `apply_free`.  Returns the parsed JSON."""
-    band = hh.Band(free, 90.0, 0.0, 1.0, False, cpu_idle_pct=50.0)
+    df at the delete reading `apply_free`.  Returns the parsed JSON.
+
+    `pause` is the band's pause between chunks.  It is 0 here because these
+    tests pin what is deleted, not the pacing, and a run of more than one
+    chunk would otherwise sleep 5 s of real time; the pacing tests drive the
+    pause through calm_band and FakeClock."""
+    band = hh.Band(free, 90.0, 0.0, 1.0, False, cpu_idle_pct=50.0, chunk_pause_sec=pause)
     out, err = io.StringIO(), io.StringIO()
     with mock.patch.object(hh, "read_band", return_value=band), \
             mock.patch.object(hh, "read_disk_free", return_value=free if apply_free is None else apply_free), \
@@ -6412,7 +6417,10 @@ def test_hh258_recent_activity_keeps_a_nested_cache(hh):
             (caches[key] / rel).write_text("x", encoding="utf-8")
             assert "24 hours" in str(hh._nested_cache_refusal(caches[key], NESTED_KINDS[key])), key
         with mock.patch.object(hh, "changed_age_min", return_value=60.0):
-            assert "24 hours" in str(hh._nested_cache_refusal(caches["deep"], "derived-data")), "moved in an hour ago"
+            # The cache's own ctime, not the holding folder's, whose refusal
+            # also names 24 hours.
+            assert str(hh._nested_cache_refusal(caches["deep"], "derived-data")) == "used in the last 24 hours", \
+                "moved in an hour ago"
         report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
         assert report["applied_count"] == 1, report
         assert not caches["deep"].exists(), "the idle one still goes"
@@ -6868,6 +6876,330 @@ def test_hh258_the_nested_walk_is_bounded(hh):
         with mock.patch.object(hh.os, "lstat", side_effect=holder_on_another_device):
             assert hh._nested_cache_dirs(holder, time.time() + 60) == [], "a mount point is never listed"
         assert {p for p, _ in hh._nested_cache_dirs(holder, time.time() + 60)} == set(caches.values())
+
+
+# Entries a person or an agent might leave at the top of a SwiftPM scratch
+# path, none of which SwiftPM writes there: a file whose text is given, a
+# folder (None) holding a person's own file, or one of SwiftPM's own names as
+# the wrong kind of entry.
+_FOREIGN_SCRATCH_TOP = {
+    "id_ed25519": "a stand-in for a private key, which has no suffix\n",
+    ".netrc": "a stand-in for credentials\n",
+    "notes.txt": "what I tried\n",
+    "fix.patch": "--- a\n+++ b\n",
+    "verify.sh": "#!/bin/sh\n",
+    "mywork": None,
+    "debug": None,                  # SwiftPM's link name, as a real folder
+    "manifest.pif": None,           # one of its file names, as a folder
+    "plugins": "",                  # one of its folder names, as a file
+    "x86_64-apple-macosx": "",      # a build triple, as a file
+}
+
+
+def test_hh258_a_scratch_path_holds_only_what_swiftpm_keeps_at_its_top(hh):
+    """The content walk names only what is on its lists, so a key with no
+    suffix, a patch or a person's folder at the top of a SwiftPM scratch path
+    used to go with the cache.  The top may now hold only the names SwiftPM
+    keeps there, each as the kind of entry it is; anything else keeps the
+    cache as a report row that names it, and nothing is applied.  A scratch
+    path with every name SwiftPM keeps still goes."""
+    with fake_home(hh) as home, gates_open(hh):
+        cases = {}
+        for index, (name, body) in enumerate(_FOREIGN_SCRATCH_TOP.items()):
+            holder = verify_folder(home, f"bf2799-top{index}.Xq3Lp9")
+            spm = swiftpm_scratch(home, holder / ".build")
+            entry = spm / name
+            if os.path.lexists(entry):
+                entry.unlink()
+            if body is None:
+                entry.mkdir()
+                (entry / "Feature.swift").write_text("struct Mine {}\n", encoding="utf-8")
+            else:
+                entry.write_text(body, encoding="utf-8")
+            settle(holder, 3)
+            cases[name] = spm
+        good_holder = verify_folder(home, "bf2799-every-name.Xq3Lp9")
+        good = swiftpm_scratch(home, good_holder / ".build")
+        (good / ".buildSystem_debug").write_text("", encoding="utf-8")
+        (good / ".DS_Store").write_bytes(b"\0")
+        blob(good / "plugins" / "outputs" / "Generated.swift", 3, size=16)
+        blob(good / "x86_64-apple-macosx" / "debug" / "App", 3)
+        (good / "artifacts").mkdir()
+        settle(good_holder, 3)
+        assert hh._nested_cache_refusal(good, "swiftpm-scratch") is None, \
+            hh._nested_cache_refusal(good, "swiftpm-scratch")
+
+        for name, spm in cases.items():
+            want = f"holds {name}, which SwiftPM does not keep at the top of a scratch path"
+            assert hh._nested_shape_refusal(spm, "swiftpm-scratch") is None, "it is still identified"
+            assert hh._nested_cache_refusal(spm, "swiftpm-scratch") == want, \
+                (name, hh._nested_cache_refusal(spm, "swiftpm-scratch"))
+        found = {c.path: c for c in hh.rule_xcode_scratch()}
+        for name, spm in cases.items():
+            row = found.get(str(spm))
+            assert row is not None and row.op == "report" and f"holds {name}," in row.reason, (name, row)
+        assert found[str(good)].op == "delete"
+        report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+        applied = [c["path"] for c in report["candidates"] if c["applied"]]
+        assert applied == [str(good)], applied
+        for name, spm in cases.items():
+            assert spm.is_dir() and os.path.lexists(spm / name), name
+        assert (cases["mywork"] / "mywork" / "Feature.swift").is_file()
+        assert (cases["id_ed25519"] / "id_ed25519").read_text(encoding="utf-8").startswith("a stand-in")
+
+
+def test_hh258_a_folder_swapped_for_a_link_cannot_carry_the_delete_out_of_private_tmp(hh):
+    """The location gates run first, and the slow probes after them read the
+    path by name.  A folder on the path swapped for a link meanwhile made them
+    judge the link's target, and `find <path>` then deleted it, outside
+    /private/tmp.  The recheck now asks last whether each folder is still the
+    one the scan saw, and the delete runs from a descriptor of the cache's
+    parent, reached without following a link, so a swap that lands even after
+    the recheck deletes nothing."""
+    with fake_home(hh) as home, gates_open(hh):
+        def outside_work(name):
+            # Plain work outside /private/tmp in a folder named like the cache.
+            where = home / "apps" / "lanes" / "App" / name
+            (where / ".build" / "mine").mkdir(parents=True)
+            (where / ".build" / "mine" / "work.swift").write_text("mine\n", encoding="utf-8")
+            (where / "DerivedData" / "mine").mkdir(parents=True)
+            (where / "DerivedData" / "mine" / "work.swift").write_text("mine\n", encoding="utf-8")
+            settle(where, 3)
+            return where
+
+        def swap(folder, target):
+            os.rename(folder, folder.with_name(folder.name + ".real"))
+            folder.symlink_to(target)
+
+        # During the recheck: the holder of a cache one level down, and the
+        # folder between for a cache two levels down.
+        for index, (label, swapped_rel) in enumerate(((".build in the holder", ""),
+                                                      ("DerivedData two down", "final-preview-5f2a"))):
+            holder = verify_folder(home, f"bf2799-swap-{index}.Xq3Lp9")
+            if swapped_rel:
+                cache = xcode_tree(home, "DerivedData", root=holder / swapped_rel)
+            else:
+                cache = swiftpm_scratch(home, holder / ".build")
+            settle(holder, 3)
+            outside = outside_work(f"claude-{index}")
+            [c] = [c for c in hh.rule_xcode_scratch() if c.path == str(cache)]
+            assert c.op == "delete" and isinstance(c.pinned, hh.PinnedPath), c
+            assert [p[0] for p in c.pinned.parts] == list(cache.relative_to(home / "private-tmp").parts)
+            moved = holder / swapped_rel if swapped_rel else holder
+            real_walk = hh.holds_keep_sentinel
+            swapped = []
+
+            def walk_after_a_swap(path, timeout, *a, moved=moved, outside=outside, swapped=swapped, **kw):
+                if not swapped:
+                    swap(moved, outside)
+                    swapped.append(path)
+                return real_walk(path, timeout, *a, **kw)
+
+            with mock.patch.object(hh, "holds_keep_sentinel", side_effect=walk_after_a_swap):
+                hh.apply_candidate(c)
+            assert swapped, "the swap landed inside the recheck, after the location gates"
+            assert not c.applied and c.refused == "a folder on its path is not the one the scan saw", \
+                (label, c.refused, c.error)
+            assert (outside / cache.name / "mine" / "work.swift").is_file(), label
+            real_moved = moved.with_name(moved.name + ".real")
+            assert (real_moved / cache.relative_to(moved)).is_dir(), "the real cache is kept too"
+
+        # After the recheck, right before find: only the pinned delete stops it.
+        holder = verify_folder(home, "bf2799-late-swap.Xq3Lp9")
+        cache = swiftpm_scratch(home, holder / ".build")
+        settle(holder, 3)
+        outside = outside_work("claude-late")
+        [c] = [c for c in hh.rule_xcode_scratch() if c.path == str(cache)]
+        real_recheck, real_marker = c.recheck, hh.has_keep_sentinel
+        rechecked, swapped = [], []
+
+        def recheck_then_note():
+            answer = real_recheck()
+            rechecked.append(answer)
+            return answer
+
+        def marker_after_the_recheck(path):
+            if rechecked and not swapped:
+                swap(holder, outside)
+                swapped.append(path)
+            return real_marker(path)
+
+        c.recheck = recheck_then_note
+        with mock.patch.object(hh, "has_keep_sentinel", side_effect=marker_after_the_recheck):
+            hh.apply_candidate(c)
+        assert rechecked == [None] and swapped, "the recheck passed and the swap came after it"
+        assert not c.applied and "nothing was deleted" in c.error, (c.refused, c.error)
+        assert (outside / ".build" / "mine" / "work.swift").is_file(), "nothing outside /private/tmp goes"
+        assert (holder.with_name(holder.name + ".real") / ".build").is_dir()
+
+        # A real folder put in the holder's place, with work of its own in a
+        # folder named like the cache: no link anywhere, but it is not the
+        # folder the scan judged, so nothing in it goes either.
+        holder = verify_folder(home, "bf2799-replaced.Xq3Lp9")
+        cache = swiftpm_scratch(home, holder / ".build")
+        settle(holder, 3)
+        [c] = [c for c in hh.rule_xcode_scratch() if c.path == str(cache)]
+        real_recheck = c.recheck
+        rechecked, swapped = [], []
+        c.recheck = recheck_then_note
+
+        def replace_after_the_recheck(path):
+            if rechecked and not swapped:
+                os.rename(holder, holder.with_name(holder.name + ".real"))
+                (holder / ".build" / "mine").mkdir(parents=True)
+                (holder / ".build" / "mine" / "work.swift").write_text("mine\n", encoding="utf-8")
+                swapped.append(path)
+            return real_marker(path)
+
+        with mock.patch.object(hh, "has_keep_sentinel", side_effect=replace_after_the_recheck):
+            hh.apply_candidate(c)
+        assert swapped and not c.applied and "not the one the scan saw" in c.error, (c.refused, c.error)
+        assert (holder / ".build" / "mine" / "work.swift").is_file(), "the folder put in its place keeps its work"
+        assert (holder.with_name(holder.name + ".real") / ".build").is_dir()
+
+
+def test_hh258_a_marker_walk_that_fails_keeps_every_nested_cache(hh):
+    """The candidate tells apply_delete the recheck walked for a marker, so the
+    delete does not walk again.  A walk that could not finish, at the scan or
+    only at the recheck, must therefore keep the cache."""
+    failed = hh.MarkerVerdict(False, False, "probe timed out")
+    with fake_home(hh) as home, gates_open(hh):
+        holder, caches = nested_caches(home)
+        with mock.patch.object(hh, "holds_keep_sentinel", return_value=failed):
+            for key, path in caches.items():
+                assert hh._nested_cache_refusal(path, NESTED_KINDS[key]) == \
+                    "holds a keep marker, or the look failed", key
+            assert {c.op for c in hh.rule_xcode_scratch()} == {"report"}
+            report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+        assert report["applied_count"] == 0, report
+        assert all(p.is_dir() for p in caches.values())
+        # The scan's walk answers and only the recheck's fails.
+        real_walk, real_recheck = hh.holds_keep_sentinel, hh._run_recheck
+        rechecking = []
+
+        def walk(path, timeout, *a, **kw):
+            return failed if rechecking else real_walk(path, timeout, *a, **kw)
+
+        def recheck(c):
+            rechecking.append(c.path)
+            return real_recheck(c)
+
+        with mock.patch.object(hh, "holds_keep_sentinel", side_effect=walk), \
+                mock.patch.object(hh, "_run_recheck", side_effect=recheck):
+            report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+        assert sorted(rechecking) == sorted(str(p) for p in caches.values()), rechecking
+        assert report["applied_count"] == 0 and report["refused_count"] == 4, report
+        assert all(p.is_dir() for p in caches.values())
+
+
+def test_hh258_a_write_deep_inside_a_nested_cache_keeps_it(hh):
+    """The idle clock reads the whole tree, not only its top two levels.  A
+    build writing into a folder three levels down moves no time the shallow
+    walk reads, so each cache here gets one such write and nothing shallower,
+    and the shallow walk is shown to miss it first."""
+    deep_writes = {
+        "derived-data": "Build/Intermediates.noindex/XCBuildData/fresh.db",
+        "deep": "Build/Products/Debug/fresh.o",
+        "swiftpm-scratch": "out/Products/Debug/fresh.o",
+        "source-packages": "artifacts/swift-collections/Collections.xcframework/fresh.bin",
+    }
+    with fake_home(hh) as home, gates_open(hh), \
+            mock.patch.object(hh, "read_disk_free", return_value=30.0):
+        holder, caches = nested_caches(home)
+        for key, rel in deep_writes.items():
+            assert (caches[key] / rel).parent.is_dir(), "a folder that already existed"
+            (caches[key] / rel).write_text("x", encoding="utf-8")
+            assert hh._shallow_newest_age_min(caches[key]) > 24 * 60, key
+            refusal = str(hh._nested_cache_refusal(caches[key], NESTED_KINDS[key]))
+            assert refusal.startswith("used in the last"), (key, refusal)
+        report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+        assert report["applied_count"] == 0, report
+        assert all(p.is_dir() for p in caches.values())
+        rows = [c for c in report["candidates"] if c["op"] == "report"]
+        assert len(rows) == 4 and all("used in the last" in c["reason"] for c in rows), rows
+
+
+def test_hh258_each_identity_condition_of_the_swiftpm_kinds_is_needed(hh):
+    """Each fixture breaks one condition that identifies a SwiftPM scratch path
+    or a package clone folder, and keeps the others, so a gate that dropped it
+    would delete the folder.  None is identified, so none is even a row."""
+    with fake_home(hh) as home, gates_open(hh):
+        fixtures = {}
+
+        def scratch(name):
+            holder = verify_folder(home, f"bf2799-{name}.Xq3Lp9")
+            return holder, swiftpm_scratch(home, holder / ".build")
+
+        def clones(name):
+            holder = verify_folder(home, f"bf2799-{name}.Xq3Lp9")
+            return holder, package_clones(home, holder / "XcodePackages")
+
+        holder, spm = scratch("no-state")
+        (spm / "workspace-state.json").unlink()
+        fixtures["no-state"] = (holder, spm, "swiftpm-scratch", "workspace-state.json is not SwiftPM's")
+        holder, spm = scratch("no-stores")
+        shutil.rmtree(spm / "checkouts")
+        shutil.rmtree(spm / "repositories")
+        fixtures["no-stores"] = (holder, spm, "swiftpm-scratch", "neither checkouts nor repositories")
+        holder, spm = scratch("artifacts-file")
+        blob(spm / "artifacts", 3)
+        fixtures["scratch-artifacts-file"] = (holder, spm, "swiftpm-scratch", "artifacts is not a directory")
+        holder, pkgs = clones("no-checkouts")
+        shutil.rmtree(pkgs / "checkouts")
+        fixtures["no-checkouts"] = (holder, pkgs, "source-packages", "no checkouts folder")
+        holder, pkgs = clones("clone-artifacts-file")
+        shutil.rmtree(pkgs / "artifacts")
+        blob(pkgs / "artifacts", 3)
+        fixtures["clone-artifacts-file"] = (holder, pkgs, "source-packages", "artifacts is not a directory")
+        for holder, *_rest in fixtures.values():
+            settle(holder, 3)
+
+        for name, (_holder, tree, kind, want) in fixtures.items():
+            assert hh._nested_cache_kind(tree) == kind, name
+            assert hh._nested_shape_refusal(tree, kind) == want, (name, hh._nested_shape_refusal(tree, kind))
+        found = rule_paths(hh.rule_xcode_scratch())
+        assert not found & {str(t) for _h, t, _k, _w in fixtures.values()}, sorted(found)
+        report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+        assert report["applied_count"] == 0, report
+        assert all(t.is_dir() for _h, t, _k, _w in fixtures.values())
+
+
+def test_a_reaped_lsof_timeout_is_no_verdict_that_lsof_works(hh):
+    """A run whose every lsof timed out and was reaped asked lsof (lsof_probed)
+    but learned nothing, so it must not report lsof as working: the engine
+    would record 0 and post "can check open files again" while every check
+    read as in use.  lsof_answered says whether any lsof gave an answer."""
+    clock = FakeClock()
+
+    def scan_that_asks_lsof(*_a, **_kw):
+        hh.open_handles("/x")
+        return []
+
+    def run_report(run_side_effect):
+        _reset_open_snapshot(hh)
+        out, err = io.StringIO(), io.StringIO()
+        with fake_time(hh, clock), \
+                mock.patch.object(hh, "scan", side_effect=scan_that_asks_lsof), \
+                mock.patch.object(hh, "read_band", return_value=calm_band(hh)), \
+                mock.patch.object(hh.subprocess, "run", side_effect=run_side_effect), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            assert hh.main(["--clean", "--json", "--budget-sec=60"]) == 0
+        report = json.loads(out.getvalue())
+        return (report["lsof_wedged"], report["lsof_probed"], report["lsof_answered"])
+
+    try:
+        reaped = subprocess.TimeoutExpired("lsof", 1)
+        assert run_report(reaped) == (False, True, False), "every look timed out and was reaped"
+        listing = completed(0, "p1\nn/y/blob.bin\n")
+        assert run_report(lambda argv, **kw: listing) == (False, True, True), "the listing answered"
+        per_path = {"pfn": completed(1, ""), "/x": completed(1, "")}
+        assert run_report(lambda argv, **kw: per_path[argv[-1]]) == (False, True, True), \
+            "the listing failed and the per-path look answered nothing open"
+        bad = {"pfn": completed(1, ""), "/x": completed(2, "")}
+        assert run_report(lambda argv, **kw: bad[argv[-1]]) == (False, True, False), \
+            "a per-path look that exited badly is no answer"
+    finally:
+        _reset_open_snapshot(hh)
 
 
 def main() -> int:

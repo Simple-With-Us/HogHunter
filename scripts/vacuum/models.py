@@ -72,11 +72,12 @@ class StepResult:
     duration_ms: int = 0
     incomplete: bool = False
     # Set only by a step that ran hoghunter-clean and read its report (HH-258).
-    # 0: the cleaner asked lsof and its open-file checks worked.  N > 0: they were unavailable,
+    # 0: the cleaner asked lsof, lsof answered, and its open-file checks worked.  N > 0: they were unavailable,
     # because N lsof processes are stuck on a filesystem that is not answering,
     # so nothing that needed a check was deleted.  None: no report says either
-    # way (an older cleaner, or a run that reached no open-file check and so
-    # never asked lsof), and the key is left out of the record.
+    # way (an older cleaner, a run that reached no open-file check and so
+    # never asked lsof, or one in which no lsof answered, as when every look
+    # timed out and was reaped), and the key is left out of the record.
     stuck_lsof: Optional[int] = None
 
     def as_dict(self) -> dict[str, Any]:

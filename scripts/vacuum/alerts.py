@@ -22,9 +22,15 @@ LAUNCHD_LABEL = "com.simplewithus.hoghunter.robotic-vacuum"
 # and nobody was told.  `alerts.reclaim_stalled_hours` in the config overrides it.
 RECLAIM_STALLED_HOURS = 6.0
 
-# Steps that only look at the host or report on the lock.  A run made only of
-# these, like the quiet five-minute check, cleaned nothing.
-_NOT_CLEANING_STEPS = frozenset({"resource_sample", "housekeeper_lock", "child_shutdown"})
+# The steps that reclaim disk space under pressure: the two that run the
+# hoghunter-clean engine, and the one that clears idle lanes' build folders,
+# which reports ran only when it acted.  A run counts as cleaning when one of
+# them ran, or when any step freed bytes.  Every other step is left out on
+# purpose: pm2_logs and vitest_temp_dbs report ran in every janitor run, and
+# grok_sessions in every pressure run, even when they do nothing, so a run
+# whose reclaim failed or was skipped every time still looked like cleaning,
+# and the alert never spoke.
+_RECLAIM_STEPS = frozenset({"hoghunter_reclaim", "janitor_cache_reclaim", "pressure_apps_deps"})
 
 # Set to any value but 0, false, no, off, or empty and notify_macos posts nothing.  Tests and dry runs set it
 # so that a Mac never shows a real banner from code that was only meant to be exercised.
@@ -149,9 +155,9 @@ def evaluate_alerts(
     )
 
     # Reclaim stopped, whatever the cause: a peer holding the lock for hours,
-    # a tick that never finishes, a step that fails every time.  The overdue
-    # alerts above say a cadence is late; this one says the disk is low and
-    # nothing is cleaning it.
+    # a tick that never finishes, a reclaim that fails or is skipped every
+    # time.  The overdue alerts above say a cadence is late; this one says the
+    # disk is low and nothing is cleaning it.
     stalled = reclaim_stalled(store, cfg, now, history)
     free_gb, hours = stalled if stalled is not None else (0.0, 0)
     decisions.append(
@@ -190,10 +196,14 @@ def evaluate_alerts(
 
 
 def _ran_cleaning(raw: Any) -> bool:
-    """True for a real run that finished and in which a cleaning step ran.
+    """True for a real run that finished and in which a reclaim step ran
+    (_RECLAIM_STEPS), or any step freed bytes.
 
-    A lock skip, a dry run, an unfinished record and a run of check steps only
-    (the quiet five-minute watch) do not count."""
+    A lock skip, a dry run, an unfinished record, a run of check steps only
+    (the quiet five-minute watch), and a janitor run whose reclaim failed or
+    was skipped while its log and test-database steps reported ran, do not
+    count.  It goes by status, not bytes: a healthy disk under the line whose
+    reclaim ran and found nothing to remove is still being cleaned."""
     if not _is_real_tick(raw) or VacuumStore.is_lock_skip(raw):
         return False
     try:
@@ -201,8 +211,17 @@ def _ran_cleaning(raw: Any) -> bool:
             return False
     except (TypeError, ValueError):
         return False
-    return any(isinstance(s, dict) and s.get("status") == "ran" and s.get("step_id") not in _NOT_CLEANING_STEPS
-               for s in raw.get("steps") or [])
+    for step in raw.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        if step.get("status") == "ran" and step.get("step_id") in _RECLAIM_STEPS:
+            return True
+        try:
+            if int(step.get("bytes_freed") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
 
 
 def _stall_hours(cfg: dict[str, Any]) -> float:
@@ -262,9 +281,10 @@ def reclaim_stalled(
 def last_stuck_lsof(history: list[dict[str, Any]]) -> int | None:
     """What the newest cleaner report said about lsof (StepResult.stuck_lsof), or None when none said.
 
-    0 means the cleaner asked lsof and the open-file checks worked, more than 0
-    is how many lsof processes were stuck.  A run that never asked lsof records
-    no value, so it neither clears nor raises this."""
+    0 means the cleaner asked lsof, lsof answered, and the open-file checks
+    worked, more than 0 is how many lsof processes were stuck.  A run that never
+    asked lsof, or one in which no lsof answered, records no value, so it
+    neither clears nor raises this."""
     for raw in reversed(history):
         if not _is_real_tick(raw):
             continue

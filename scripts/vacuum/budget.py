@@ -146,10 +146,16 @@ HARMLESS_LINGERING_EXECUTABLES = frozenset({"lsof"})
 def _group_rows(stdout: str, pgid) -> list[tuple[str, str]]:
     """(state, executable name) for every process in the group, from `ps -axo pgid=,stat=,ucomm=`.
 
-    ucomm is the name the kernel took from the executed file at exec, at most
-    16 characters and never argument text.  comm is not used: on macOS it is
-    argv[0] as the process left it, which any process can set, and a node
-    process's title.  A name can hold spaces, so a row is split at most twice."""
+    On macOS ucomm is the name the kernel took from the executed file at exec,
+    at most 16 characters and never argument text.  comm is not used: on macOS
+    it is argv[0] as the process left it, which any process can set, and a
+    node process's title.  On Linux procps reads ucomm from the task's comm,
+    which a process can rewrite itself (prctl PR_SET_NAME, /proc/self/comm, a
+    node process.title), so there a running process can name itself lsof and
+    have its group counted stopped.  That is not reached in production: the
+    engine runs no step but resource_sample off macOS (engine._dispatch), and
+    the server's own maintenance does not use this module.  A name can hold
+    spaces, so a row is split at most twice."""
     rows = []
     for row in stdout.splitlines():
         parts = row.split(None, 2)
@@ -279,8 +285,10 @@ def stuck_on_host(executable: str) -> int:
                               text=True, timeout=2, start_new_session=True)
         if rows.returncode == 0:
             for row in rows.stdout.splitlines():
-                # ucomm is the executed file's name, never argv (see
-                # _group_rows), and can hold spaces, so it is split off last.
+                # ucomm is the executed file's name on macOS, never argv;
+                # on Linux a process can set it (see _group_rows), which
+                # here can only make the lane check fail closed.  It can hold
+                # spaces, so it is split off last.
                 parts = row.split(None, 3)
                 if len(parts) != 4 or parts[1][:1] not in ("U", "D"):
                     continue

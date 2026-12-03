@@ -431,6 +431,15 @@ def load_report(
     exe = argv[0]
     if os.sep in exe and not os.path.exists(exe):
         return _fail(f"doctor command missing: {exe}", command=tuple(argv))
+    if budget.stuck("lsof"):
+        # HH-258.  The doctor runs its own `lsof -d cwd -Fpcn` in a session of
+        # its own on every report, and walks away from it after a kill it
+        # cannot deliver, so each doctor run during a wedge leaves one more
+        # lsof stuck outside every group this tick owns.  Its report would say
+        # lsof is unavailable and be refused below anyway, and the cached one
+        # is no better: the live re-check of each lane needs lsof too.
+        return _fail("lsof is stuck on a filesystem that is not answering; lane doctor not started",
+                     command=tuple(argv))
     runner = doctor_runner or run_doctor_process
     started = clock()
     timeout = budget.timeout(adaptive_doctor_timeout(settings, cache_file))

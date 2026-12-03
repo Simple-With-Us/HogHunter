@@ -365,6 +365,35 @@ class TestReportGates(unittest.TestCase):
         self.assertTrue(scan.ok, scan.reason)
         self.assertEqual([c.path for c in scan.choices], [str(self.lane)])
 
+    def test_a_stuck_lsof_starts_no_lane_doctor(self) -> None:
+        """HH-258: the doctor runs its own `lsof -d cwd -Fpcn` in a session of
+        its own for every report and walks away from one it cannot kill, so
+        each doctor run during a wedge left one more lsof stuck outside every
+        group the tick owns, for a report that says lsof is unavailable and is
+        refused anyway.  Once lsof is known to hang, the doctor is not started
+        and nothing is removable."""
+        for stuck_here, on_host in (({"lsof"}, 0), (set(), 3)):
+            calls = []
+
+            def runner(argv, timeout, calls=calls):
+                calls.append(list(argv))
+                raise AssertionError("the lane doctor was started")
+
+            with patch.object(lanes.budget, "_stuck_executables", stuck_here), \
+                 patch.object(lanes.budget, "_stuck_on_host", {"lsof": on_host}):
+                rep = lanes.load_report(self.sb.settings(), self.sb.home, runner, time.time)
+                scan = lanes.removable_lanes(rep, self.sb.ctx())
+            self.assertEqual(calls, [], (stuck_here, on_host))
+            self.assertFalse(rep.ok)
+            self.assertIn("lsof is stuck on a filesystem that is not answering; lane doctor not started", rep.reason)
+            self.assert_nothing(scan, "lane doctor not started")
+        # Two stuck on the host is not yet a pile: the doctor still runs.
+        with patch.object(lanes.budget, "_stuck_executables", set()), \
+             patch.object(lanes.budget, "_stuck_on_host", {"lsof": 2}):
+            rep = lanes.load_report(self.sb.settings(), self.sb.home,
+                                    doctor_returning(self.sb.report([self.row])), time.time)
+        self.assertTrue(rep.ok, rep.reason)
+
     def test_stale_report_yields_nothing(self) -> None:
         old = time.time() - 3600
         _rep, scan = self.scan(self.sb.report([self.row], now=old))

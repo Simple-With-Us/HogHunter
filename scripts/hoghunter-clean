@@ -396,6 +396,12 @@ class Candidate:
     refused: str = ""
     # The run has too little time left for this delete.  The next run retries.
     deferred: bool = False
+    # Set for a cache nested inside a /private/tmp folder (HH-258): the folders
+    # the scan saw from /private/tmp down to it (PinnedPath).  The delete then
+    # opens each of them without following a link, checks it is the same one,
+    # and deletes relative to the cache's parent, so a folder swapped for a
+    # link after the gates cannot carry the delete out of /private/tmp.
+    pinned: object = field(default=None, compare=False, repr=False)
 
     @property
     def mib(self) -> float:
@@ -405,6 +411,7 @@ class Candidate:
         d = asdict(self)
         d.pop("keep_verdict", None)
         d.pop("recheck", None)
+        d.pop("pinned", None)
         d["mib"] = round(self.mib, 1)
         return d
 
@@ -751,6 +758,10 @@ _LSOF_ABANDONED = 0
 # Stuck lsof processes the probe found before this run started any; None
 # until the probe has run.
 _STUCK_LSOF_SEEN: int | None = None
+# True once an lsof this run gave a usable answer: a system-wide listing that
+# passed every check, or a per-path look that exited cleanly or named a pid.
+# A look that timed out and was reaped asked lsof but learned nothing.
+_LSOF_ANSWERED = False
 
 
 class ChildAbandoned(subprocess.TimeoutExpired):
@@ -825,10 +836,11 @@ def _count_stuck_lsof() -> int:
         return 0
     stuck = 0
     for row in (p.stdout or "").splitlines():
-        # ucomm is the name the kernel took from the executed file, at most 16
-        # characters and never argument text; comm is not, because on macOS it
-        # is argv[0] as the process left it.  A name can hold spaces, so it is
-        # split off last.
+        # On macOS ucomm is the name the kernel took from the executed file,
+        # at most 16 characters and never argument text; comm is not, because
+        # there it is argv[0] as the process left it.  On Linux a process can
+        # set its own ucomm, which here can only count one more stuck lsof
+        # and so start fewer.  A name can hold spaces, so it is split off last.
         parts = row.split(None, 3)
         if len(parts) != 4:
             continue
@@ -843,10 +855,11 @@ def _count_stuck_lsof() -> int:
 
 def _reset_lsof_state() -> None:
     """A new run asks the probe again and may use lsof again."""
-    global _LSOF_WEDGED, _LSOF_ABANDONED, _STUCK_LSOF_SEEN
+    global _LSOF_WEDGED, _LSOF_ABANDONED, _STUCK_LSOF_SEEN, _LSOF_ANSWERED
     _LSOF_WEDGED = False
     _LSOF_ABANDONED = 0
     _STUCK_LSOF_SEEN = None
+    _LSOF_ANSWERED = False
 
 
 def _lsof_allowed() -> bool:
@@ -893,6 +906,13 @@ def lsof_asked() -> bool:
     starts an lsof, so its lsof_wedged False says nothing about whether lsof
     works, and a reader must not take it as "working again"."""
     return _STUCK_LSOF_SEEN is not None or _LSOF_WEDGED or _LSOF_ABANDONED > 0
+
+
+def lsof_answered() -> bool:
+    """True once an lsof this run gave a usable answer, so a lsof_wedged False
+    says lsof works.  A run whose every look timed out and was reaped asked
+    lsof (lsof_asked) and still learned nothing about it."""
+    return _LSOF_ANSWERED
 
 
 # One system-wide lsof pass answers "is this path in use" for every candidate
@@ -960,7 +980,7 @@ def _load_open_snapshot() -> set[str] | None:
     DARWIN_USER_TEMP_DIR` hands back the symlink).  Matching the two by string
     would read every open handle in TMPDIR as absent.
     """
-    global _OPEN_SNAPSHOT, _OPEN_SNAPSHOT_AT, _OPEN_INDEX, _OPEN_CWDS
+    global _OPEN_SNAPSHOT, _OPEN_SNAPSHOT_AT, _OPEN_INDEX, _OPEN_CWDS, _LSOF_ANSWERED
     if _OPEN_SNAPSHOT is not None and time.monotonic() - _OPEN_SNAPSHOT_AT < _OPEN_SNAPSHOT_MAX_AGE_SEC:
         return _OPEN_SNAPSHOT
     if not _lsof_allowed():
@@ -1028,6 +1048,7 @@ def _load_open_snapshot() -> set[str] | None:
     _OPEN_SNAPSHOT = paths
     _OPEN_INDEX = _build_open_index(paths)
     _OPEN_CWDS = cwds
+    _LSOF_ANSWERED = True
     return _OPEN_SNAPSHOT
 
 
@@ -1055,6 +1076,7 @@ def open_handles(path: str) -> int:
     caller leaves the path alone.  lsof exits 1 for "nothing found", so the
     exit code does not decide it: the pids on stdout do.
     """
+    global _LSOF_ANSWERED
     snapshot = _load_open_snapshot()
     if snapshot is not None:
         # Canonicalised for the same reason the snapshot is: the candidate may
@@ -1091,6 +1113,7 @@ def open_handles(path: str) -> int:
     if not pids and p.returncode not in (0, 1):
         log(f"lsof exited {p.returncode} for {path!r}; treating it as open")
         return 1
+    _LSOF_ANSWERED = True
     return len(pids)
 
 
@@ -1395,8 +1418,100 @@ def dir_bytes(path: str, max_depth: int = 8, deadline_cap: float | None = None) 
 # result is verified against a fresh df by the caller, never the exit code.
 # --------------------------------------------------------------------------
 
+class PinnedPath(NamedTuple):
+    """A delete target as the scan saw it: the root it hangs from and each
+    folder from there down to it, every one as (name, st_dev, st_ino) read
+    without following a link.  The root's own name is its whole path."""
+    root: tuple
+    parts: tuple
+
+
+def pin_path(root: Path, tree: Path) -> PinnedPath | None:
+    """The PinnedPath of `tree` below `root`, or None when the root, a folder
+    between, or the tree itself is not a real directory."""
+    steps = []
+    here = root
+    for name in (None,) + tree.relative_to(root).parts:
+        if name is not None:
+            here = here / name
+        try:
+            st = os.lstat(here)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        steps.append((str(root) if name is None else name, st.st_dev, st.st_ino))
+    return PinnedPath(steps[0], tuple(steps[1:]))
+
+
+def pinned_path_refusal(pin: PinnedPath) -> str | None:
+    """Why the folders on this path are no longer the ones the scan saw, or
+    None.  Each is read by name without following a link, so a folder swapped
+    for a link, or a new folder put in its place, is caught."""
+    here = Path(pin.root[0])
+    for index, (name, dev, ino) in enumerate((pin.root,) + pin.parts):
+        if index:
+            here = here / name
+        try:
+            st = os.lstat(here)
+        except OSError:
+            return "a folder on its path is gone"
+        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (dev, ino):
+            return "a folder on its path is not the one the scan saw"
+    return None
+
+
+# Run with the pinned parent's descriptor: change into it and become find.
+# A thread-safe stand-in for preexec_fn, which can deadlock a child forked
+# while another thread (an abandoned lsof's) holds a lock.
+_FCHDIR_EXEC = "import os, sys; os.fchdir(int(sys.argv[1])); os.execv(sys.argv[2], sys.argv[2:])"
+
+
+def _delete_pinned(pin: PinnedPath) -> str:
+    """Delete the pinned tree relative to its parent's descriptor.  Returns an
+    error, or "" once find ran.
+
+    Each folder from the root down is opened by name with O_NOFOLLOW and must
+    be the one the scan saw, so no link on the path, and nothing put in a
+    folder's place after the gates, can lead the delete anywhere else.  find
+    then starts from `./<name>` inside that descriptor, and find follows no
+    link, so a link in the tree's own place would only be unlinked."""
+    if not sys.executable:
+        return "no interpreter to run the pinned delete; nothing was deleted"
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    fd = -1
+    try:
+        fd = os.open(pin.root[0], flags)
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != pin.root[1:]:
+            return "its root is not the folder the scan saw; nothing was deleted"
+        for name, dev, ino in pin.parts[:-1]:
+            nxt = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != (dev, ino):
+                return f"the folder {name} is not the one the scan saw; nothing was deleted"
+        leaf, dev, ino = pin.parts[-1]
+        st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (dev, ino):
+            return "it is not the folder the scan saw; nothing was deleted"
+        subprocess.run(
+            [sys.executable, "-I", "-S", "-c", _FCHDIR_EXEC, str(fd),
+             "/usr/bin/find", "./" + leaf, "-xdev", "-depth", "-delete"],
+            pass_fds=(fd,), capture_output=True, timeout=op_timeout(600),
+        )
+    except OSError as exc:
+        return f"could not open the path the scan saw ({type(exc).__name__}); nothing was deleted"
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return ""
+
+
 def apply_delete(path: str, known_bytes: int | None = None,
-                 keep_verdict: object = None, unlock: bool = False) -> tuple[int, str]:
+                 keep_verdict: object = None, unlock: bool = False,
+                 pinned: PinnedPath | None = None) -> tuple[int, str]:
     """Delete a file or tree for real.  Returns (bytes_freed, error).
 
     known_bytes is the size the scan already measured; passing it spares a second walk of a big tree.  The
@@ -1415,7 +1530,12 @@ def apply_delete(path: str, known_bytes: int | None = None,
     read-only, and `find -delete` cannot empty a folder it may not write.
     Files are left as they are, because a hardlinked inode is shared with
     whatever else links it.  Both walks stay on the tree's own volume
-    (`-xdev`), so a disk image or share mounted inside is never emptied."""
+    (`-xdev`), so a disk image or share mounted inside is never emptied.
+
+    pinned (a PinnedPath) is what the scan saw of every folder from the
+    tree's root down to it.  The delete then runs from a descriptor of the
+    tree's parent, reached without following a link and checked folder by
+    folder, rather than from the path as a string (_delete_pinned)."""
     p = Path(path)
     if is_forbidden(path):
         return 0, "forbidden path"
@@ -1451,10 +1571,15 @@ def apply_delete(path: str, known_bytes: int | None = None,
                                capture_output=True, timeout=op_timeout(120))
             # -depth so children go before parents; -delete removes empty
             # dirs.  Do NOT use `rm -rf` -- mavis-trash swallows it.
-            subprocess.run(
-                ["/usr/bin/find", str(p), "-xdev", "-depth", "-delete"],
-                capture_output=True, timeout=op_timeout(600),
-            )
+            if pinned is not None:
+                pinned_error = _delete_pinned(pinned)
+                if pinned_error:
+                    return 0, pinned_error
+            else:
+                subprocess.run(
+                    ["/usr/bin/find", str(p), "-xdev", "-depth", "-delete"],
+                    capture_output=True, timeout=op_timeout(600),
+                )
         else:
             p.unlink()
     except (OSError, subprocess.SubprocessError) as exc:
@@ -3505,11 +3630,25 @@ def tree_content_refusal(tree: Path, entry_refusal: Callable[[str, str, str, boo
                          top_stores: bool = False) -> str | None:
     """Why something inside this tree keeps it, or None after seeing every entry.
 
-    For the report rules only.  This is a list of what to name, not proof of what
-    a tree holds, which is why no rule deletes on its answer.  An unreadable
-    folder, too many entries or no time left are named too.  A proven SwiftPM
-    clone's own files are not judged: they are checked in, and
-    regenerable_clones_only has already compared them with the remote.
+    The report rules use it to name what keeps a tree.  xcode-scratch deletes
+    use it too, as one required gate among several: a DerivedData root through
+    _derived_data_precious_refusal, and the HH-258 nested SwiftPM scratch paths
+    and package clone folders directly, with `top_stores`.  It is a list of
+    what to name, not proof of what a tree holds, so a None is necessary for
+    such a delete and never enough: what the tree is comes from its positive
+    identification (_xcode_shape_refusal, _nested_shape_refusal and
+    _nested_top_refusal), not from here.  An unreadable folder, too many
+    entries or no time left are named too.
+
+    SwiftPM's own stores are judged as stores: a `checkouts` or
+    `repositories` folder at the top of a `.build`, or under `SourcePackages`,
+    may hold only clones and `<name>-<8 hex>` mirrors, and what is inside
+    those is not judged here.  regenerable_clones_only, a separate gate the
+    caller also asks, proves each clone in `checkouts` clean and held in full
+    by a remote; a mirror in `repositories` has no `.git` entry, so neither
+    gate looks inside it.  `top_stores` says the tree is itself a positively
+    identified SwiftPM store root, whatever its name, so `checkouts` and
+    `repositories` at its top are SwiftPM's stores too.
     """
     limit = probe_timeout(60.0)
     if limit <= 0:
@@ -4310,6 +4449,38 @@ def _nested_shape_refusal(tree: Path, kind: str) -> str | None:
 # every real scratch path, so refusing every link at the top reclaimed none.
 _SWIFTPM_TOP_LINKS = frozenset({"debug", "release"})
 
+# Everything else SwiftPM keeps at the top of a scratch path, each with the
+# kind of entry it is.  Read on the owner's Mac on 2026-12-03 (Swift 6.4,
+# Swift Build): CACHEDIR.TAG, .lock, .buildSystem_debug, workspace-state.json
+# and manifest.pif as plain files, checkouts, repositories, artifacts, out
+# and sometimes plugins as folders, and the debug link.  The classic layout
+# adds the <arch>-<vendor>-<os>[-<env>] folder its build link points into.
+# Any other entry at the top keeps the cache, as a report row that names it:
+# a key, a note or a person's folder left there does not come back with a
+# rebuild, and the content walk below the top only names what is on its
+# lists.  A name SwiftPM writes that is missing here fails safe the same way.
+_SWIFTPM_TOP_FILES = frozenset({"CACHEDIR.TAG", ".lock", "workspace-state.json", "manifest.pif",
+                                ".buildSystem_debug", ".buildSystem_release", ".DS_Store"})
+_SWIFTPM_TOP_DIRS = frozenset({"checkouts", "repositories", "artifacts", "plugins", "out"})
+_SWIFTPM_TRIPLE_RE = re.compile(
+    r"(?:arm64|arm64e|arm64_32|aarch64|x86_64|i686|armv7|armv7k|wasm32|riscv64)"
+    r"-(?:apple|unknown|pc|none)-[a-z][a-z0-9.]*(?:-[a-z][a-z0-9.]*)?")
+
+
+def _swiftpm_top_entry_refusal(name: str, mode: int) -> str | None:
+    """Why this entry, which is not a link, at the top of a SwiftPM scratch
+    path is not one SwiftPM keeps there, or None.  A keep marker passes here,
+    so the marker gate is the one that names it."""
+    if name.lower() == KEEP_SENTINEL:
+        return None
+    if name in _SWIFTPM_TOP_FILES:
+        if stat.S_ISREG(mode):
+            return None
+    elif name in _SWIFTPM_TOP_DIRS or _SWIFTPM_TRIPLE_RE.fullmatch(name):
+        if stat.S_ISDIR(mode):
+            return None
+    return f"holds {name}, which SwiftPM does not keep at the top of a scratch path"
+
 
 def _swiftpm_top_link_refusal(tree: Path, name: str) -> str | None:
     """Why this link at the top of a SwiftPM scratch path is not SwiftPM's own
@@ -4347,7 +4518,10 @@ def _nested_top_refusal(tree: Path, kind: str) -> str | None:
     not a mount point, on the home folder's volume, with no link and no other
     owner's entry at its top.  A SwiftPM scratch path may also carry SwiftPM's
     own `debug` and `release` build links (_swiftpm_top_link_refusal); a
-    package clone folder may carry none."""
+    package clone folder may carry none.  Every other entry at the top of a
+    SwiftPM scratch path must be one SwiftPM keeps there, of the kind it keeps
+    (_swiftpm_top_entry_refusal), as a package clone folder's shape already
+    allows only its own names."""
     s = str(tree)
     try:
         st = os.lstat(s)
@@ -4369,6 +4543,10 @@ def _nested_top_refusal(tree: Path, kind: str) -> str | None:
                 link_refusal = _swiftpm_top_link_refusal(tree, name)
                 if link_refusal:
                     return link_refusal
+            elif kind == "swiftpm-scratch":
+                entry_refusal = _swiftpm_top_entry_refusal(name, child.st_mode)
+                if entry_refusal:
+                    return entry_refusal
     except OSError as exc:
         return f"could not read it ({type(exc).__name__})"
     return None
@@ -4734,8 +4912,11 @@ def rule_xcode_scratch() -> list[Candidate]:
                 continue
             label = _NESTED_CACHE_LABELS[kind]
             refusal = _nested_cache_refusal(nested, kind)
+            pin = pin_path(XCODE_SCRATCH_ROOT, nested)
+            if refusal is None and pin is None:
+                refusal = "a folder on its path is not a real directory"
             if refusal is None:
-                def recheck(nested: Path = nested, kind: str = kind,
+                def recheck(nested: Path = nested, kind: str = kind, pin: PinnedPath = pin,
                             identity=path_identity(str(nested))) -> str | None:
                     if path_identity(str(nested)) != identity:
                         return "the path now holds something else"
@@ -4743,7 +4924,13 @@ def rule_xcode_scratch() -> list[Candidate]:
                         return "it no longer looks like the same cache"
                     # A cache deleted beside this one moved the holding
                     # folder's ctime; the scan already asked it.
-                    return _nested_cache_refusal(nested, kind, rechecking=True)
+                    refusal = _nested_cache_refusal(nested, kind, rechecking=True)
+                    if refusal:
+                        return refusal
+                    # Last, after the slow probes: the gates read the path by
+                    # name, and a folder on it swapped for a link meanwhile
+                    # would have had them judge the link's target.
+                    return pinned_path_refusal(pin)
 
                 cands.append(Candidate(
                     category="xcode-scratch", path=str(nested), bytes=size,
@@ -4753,6 +4940,7 @@ def rule_xcode_scratch() -> list[Candidate]:
                     # The recheck walks for a marker right before the delete.
                     keep_verdict=MarkerVerdict(False, True),
                     recheck=recheck,
+                    pinned=pin,
                 ))
                 continue
             cands.append(Candidate(
@@ -5732,7 +5920,8 @@ def apply_candidate(c: Candidate) -> None:
         if c.op == "delete":
             freed, err = apply_delete(c.path, known_bytes=c.bytes,
                                       keep_verdict=c.keep_verdict,
-                                      unlock=c.category in UNLOCK_BEFORE_DELETE)
+                                      unlock=c.category in UNLOCK_BEFORE_DELETE,
+                                      pinned=c.pinned)
         elif c.op == "truncate":
             keep = _KEEP_MIB_RE.search(c.detail or "")
             freed, err = apply_truncate(c.path, keep_mib=int(keep.group(1)) if keep else 16)
@@ -6048,9 +6237,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             # `lsof_probed` is False when no candidate reached an open-file
             # check, so the run never asked lsof anything: its lsof_wedged
             # False is then no verdict, and the engine records none.
+            # `lsof_answered` is True only when an lsof gave a usable answer
+            # this run; a run whose every look timed out and was reaped asked
+            # lsof but learned nothing, so it is no verdict either.
             "lsof_wedged": _LSOF_WEDGED,
             "stuck_lsof": stuck_lsof_count(),
             "lsof_probed": lsof_asked(),
+            "lsof_answered": lsof_answered(),
         }
         warning = top_report_only(cands, band)
         if warning is not None:
