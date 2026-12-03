@@ -80,11 +80,12 @@ struct HogHunterWidgetEntry: TimelineEntry {
     var opensTab: WidgetTab = .overview
 
     /// The snapshot's rows in this instance's chosen order.  Both ranks
-    /// are the shared total orders the phone Overview uses, so a widget
+    /// are the shared total orders the phone Overview uses, over the
+    /// authoritative shortlist for the chosen metric (HH-255), so a widget
     /// and the app never disagree about what busiest means.
     var busyRows: [CompanionRow] {
         guard let snapshot else { return [] }
-        return busyRank == .memory ? snapshot.rows.rankedByMemory() : snapshot.rows.rankedByActivity()
+        return snapshot.macActivityRows(memoryFirst: busyRank == .memory)
     }
 }
 
