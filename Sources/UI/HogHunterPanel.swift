@@ -496,10 +496,12 @@ struct HogHunterPanel: View {
         if store.lastNotice != nil || store.lastError != nil {
             VStack(alignment: .leading, spacing: 3) {
                 if let notice = store.lastNotice {
-                    Text(notice).foregroundStyle(.secondary).lineLimit(2)
+                    // Two lines bound the layout budget; the tooltip keeps
+                    // the full message reachable (Kody, HH#431).
+                    Text(notice).foregroundStyle(.secondary).lineLimit(2).help(notice)
                 }
                 if let error = store.lastError {
-                    Text(error).foregroundStyle(.red).lineLimit(2)
+                    Text(error).foregroundStyle(.red).lineLimit(2).help(error)
                 }
             }
             .font(.system(size: 10.5))

@@ -656,11 +656,13 @@ final class StorageGrowthLayoutTests: XCTestCase {
         // The render's top edge carries a black margin (display rows 0..<16
         // are black) while the bottom edge is white to the frame, so the
         // margin pins down which end of the rep's y axis is the display top.
+        let scale = Self.quickViewPixelScale(rep)
+        func px(_ points: CGFloat) -> Int { Int((points * scale).rounded()) }
         let flipY = !Self.repYIsDisplayTop(rep)
         func displayY(_ y: Int) -> Int { flipY ? rep.pixelsHigh - 1 - y : y }
-        let topLo = min(displayY(20), displayY(36)), topHi = max(displayY(20), displayY(36))
-        let bottomLo = min(displayY(1248), displayY(1276)), bottomHi = max(displayY(1248), displayY(1276))
-        let feedbackLo = min(displayY(1100), displayY(1252)), feedbackHi = max(displayY(1100), displayY(1252))
+        let topLo = min(displayY(px(10)), displayY(px(18))), topHi = max(displayY(px(10)), displayY(px(18)))
+        let bottomLo = min(displayY(px(624)), displayY(px(638))), bottomHi = max(displayY(px(624)), displayY(px(638)))
+        let feedbackLo = min(displayY(px(550)), displayY(px(626))), feedbackHi = max(displayY(px(550)), displayY(px(626)))
         XCTAssertLessThan(Self.stripDeviatingFraction(rep, yRange: topLo..<topHi), 0.001, "Content is clipped off the top of the quick view")
         XCTAssertLessThan(Self.stripDeviatingFraction(rep, yRange: bottomLo..<bottomHi), 0.001, "Content is clipped off the bottom of the quick view")
         XCTAssertGreaterThan(Self.redPixelCount(rep, yRange: feedbackLo..<feedbackHi), 50, "The probe error line is missing from the bottom of the quick view")
@@ -716,9 +718,11 @@ final class StorageGrowthLayoutTests: XCTestCase {
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("hh165-render").path
         let png = URL(fileURLWithPath: renderDir).appendingPathComponent("hh431-common-case-quick.png")
         let rep = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: png)), "The common-case render must exist to check for clipping")
+        let scale = Self.quickViewPixelScale(rep)
+        func px(_ points: CGFloat) -> Int { Int((points * scale).rounded()) }
         let flipY = !Self.repYIsDisplayTop(rep)
         func displayY(_ y: Int) -> Int { flipY ? rep.pixelsHigh - 1 - y : y }
-        let topLo = min(displayY(20), displayY(36)), topHi = max(displayY(20), displayY(36))
+        let topLo = min(displayY(px(10)), displayY(px(18))), topHi = max(displayY(px(10)), displayY(px(18)))
         XCTAssertLessThan(Self.stripDeviatingFraction(rep, yRange: topLo..<topHi), 0.001, "Content is clipped off the top of the quick view")
     }
 
@@ -760,6 +764,35 @@ final class StorageGrowthLayoutTests: XCTestCase {
         host.frame = CGRect(origin: .zero, size: CGSize(width: 720, height: 640))
         Self.awaitQuickViewSettled(host)
         XCTAssertNil(Self.fallbackScrollView(in: host), "A short summary must not be capped just because many processes are listed")
+    }
+
+    /// The pixel helpers must work at a 1x backing store, not just on the
+    /// Retina display this Mac renders at: the CI runner's virtual display
+    /// is 1x, and hard-coded 2x rows would miss the image there (Kody,
+    /// HH#431).  Synthetic reps, so no screen scale is involved.
+    func testQuickViewPixelChecksWorkAtOneXScale() {
+        func whiteRep(width: Int, height: Int) -> NSBitmapImageRep {
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: width * 4, bitsPerPixel: 32)!
+            rep.bitmapData?.initialize(repeating: 255, count: height * width * 4)
+            return rep
+        }
+        let oneX = whiteRep(width: 720, height: 640)
+        XCTAssertEqual(Self.quickViewPixelScale(oneX), 1, "A 720-wide rep is 1x")
+        XCTAssertLessThan(Self.stripDeviatingFraction(oneX, yRange: 10..<18), 0.001, "A uniform strip is uniform at 1x")
+        // Red error text in the feedback zone (550..626pt): every pixel of
+        // the band, so the sampler finds it at any stride.
+        for y in 560..<620 {
+            for x in 60..<660 {
+                var pixel = [220, 40, 40, 255]
+                oneX.setPixel(&pixel, atX: x, y: y)
+            }
+        }
+        XCTAssertGreaterThan(Self.redPixelCount(oneX, yRange: 0..<640), 50, "Red text pixels are found at 1x")
+        let twoX = whiteRep(width: 1440, height: 1280)
+        XCTAssertEqual(Self.quickViewPixelScale(twoX), 2, "A 1440-wide rep is 2x")
+        XCTAssertLessThan(Self.stripDeviatingFraction(twoX, yRange: 20..<36), 0.001, "A uniform strip is uniform at 2x")
     }
 
     private static func scrollViewFrames(in view: NSView) -> [CGRect] {
@@ -824,8 +857,19 @@ final class StorageGrowthLayoutTests: XCTestCase {
     /// carries a black margin (display rows 0..<16 are black) while the
     /// bottom edge is white to the frame.
     private static func repYIsDisplayTop(_ rep: NSBitmapImageRep) -> Bool {
-        guard let color = rep.colorAt(x: rep.pixelsWide / 2, y: 8) else { return true }
+        // Sample inside the black top margin (~8pt tall) at any backing
+        // scale: 4pt is 8px at 2x and 4px at 1x.
+        let y = max(1, rep.pixelsHigh / 160)
+        guard let color = rep.colorAt(x: rep.pixelsWide / 2, y: y) else { return true }
         return color.redComponent < 0.1 && color.greenComponent < 0.1 && color.blueComponent < 0.1
+    }
+
+    /// Device scale of a 720pt-wide quick-view render, derived from the
+    /// rep itself — never assumed to be Retina (Kody, HH#431: a 1x backing
+    /// store, including a hosted CI runner's virtual display, makes
+    /// hard-coded 2x pixel rows miss the image entirely).
+    private static func quickViewPixelScale(_ rep: NSBitmapImageRep) -> CGFloat {
+        max(1, CGFloat(rep.pixelsWide) / 720)
     }
 
     /// Fraction of sampled pixels in a horizontal strip that deviate from
@@ -835,9 +879,13 @@ final class StorageGrowthLayoutTests: XCTestCase {
     /// The strip avoids the rounded corners and the menu-bar beak.
     private static func stripDeviatingFraction(_ rep: NSBitmapImageRep, yRange: Range<Int>) -> Double {
         let width = rep.pixelsWide
+        let scale = quickViewPixelScale(rep)
+        let x0 = Int((30 * scale).rounded())
+        let x1 = min(width - x0, Int((690 * scale).rounded()))
+        let step = max(1, Int((2.5 * scale).rounded()))
         var rs: [Int] = [], gs: [Int] = [], bs: [Int] = []
         for y in yRange {
-            for x in stride(from: 60, to: min(width - 60, 1380), by: 5) {
+            for x in stride(from: x0, to: x1, by: step) {
                 guard let color = rep.colorAt(x: x, y: y) else { continue }
                 var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
                 color.getRed(&r, green: &g, blue: &b, alpha: nil)
@@ -858,9 +906,13 @@ final class StorageGrowthLayoutTests: XCTestCase {
     /// band. Distinguishes "feedback present and fully visible" from
     /// "feedback clipped away", which a uniformity check alone cannot.
     private static func redPixelCount(_ rep: NSBitmapImageRep, yRange: Range<Int>) -> Int {
+        let scale = quickViewPixelScale(rep)
+        let x0 = Int((30 * scale).rounded())
+        let x1 = min(rep.pixelsWide - x0, Int((650 * scale).rounded()))
+        let step = max(1, Int((1.5 * scale).rounded()))
         var count = 0
         for y in yRange {
-            for x in stride(from: 60, to: min(rep.pixelsWide - 60, 1300), by: 3) {
+            for x in stride(from: x0, to: x1, by: step) {
                 guard let color = rep.colorAt(x: x, y: y) else { continue }
                 if color.redComponent > 0.59 && color.greenComponent < 0.43 && color.blueComponent < 0.43 { count += 1 }
             }
