@@ -484,7 +484,16 @@ class Maintenance:
             used = self.container_image_ids()
         if identity in used:
             return False, size
-        if self.image_tags(record):
+        tags = self.image_tags(record)
+        if tags:
+            # Removal is by exact identity without force, and Docker refuses
+            # a by-ID removal when an image carries more than one tag
+            # reference ("referenced in multiple repositories"); a failed
+            # mutation would leave uncertain dispatch evidence behind.  A
+            # multi-tagged image is therefore never eligible — untagging the
+            # extra references first is a separate, deliberate act.
+            if len(tags) > 1:
+                return False, size
             if retained is None:
                 retained = self.retained_image_ids(
                     {image: self.image_metadata(image) for image in self.image_ids()})
