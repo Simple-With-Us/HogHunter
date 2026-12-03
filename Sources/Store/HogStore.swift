@@ -459,7 +459,7 @@ final class HogStore: ObservableObject {
     private var historyRows: [HogRow] = []
     private var coverage = HistoryStore.Coverage(tickCount: 0, sampledSeconds: 0, firstTimestamp: nil)
     /// The full, untruncated snapshot from the last tick -- not display-sorted
-    /// or cut to 25 -- so `menuBarTopHog` can find the true busiest row even
+    /// or cut to 25 -- so `currentTopHog` can find the true busiest row even
     /// when it would not have made the panel's own list.
     private(set) var lastProcesses: [ProcessSample] = []
     private var lastGroups: [Grouping.Group] = []
@@ -975,55 +975,36 @@ final class HogStore: ObservableObject {
     }
 
     private func processOrderDescending(_ a: ProcessSample, _ b: ProcessSample) -> Bool {
-        switch sort {
-        case .cpu:
-            let aCpu = a.cpuPercent
-            let bCpu = b.cpuPercent
-            if abs(aCpu - bCpu) < 0.05 {
-                if a.footprintBytes != b.footprintBytes {
-                    return a.footprintBytes > b.footprintBytes
-                }
-                return a.name.localizedStandardCompare(b.name) == .orderedAscending
-            }
-            return aCpu > bCpu
-        case .memory:
-            if HogFormat.memoryBucket(a.footprintBytes) == HogFormat.memoryBucket(b.footprintBytes) {
-                if abs(a.cpuPercent - b.cpuPercent) >= 0.05 {
-                    return a.cpuPercent > b.cpuPercent
-                }
-                if a.footprintBytes != b.footprintBytes {
-                    return a.footprintBytes > b.footprintBytes
-                }
-                return a.name.localizedStandardCompare(b.name) == .orderedAscending
-            }
-            return a.footprintBytes > b.footprintBytes
+        if let order = resourceOrder(a.cpuPercent, a.footprintBytes, b.cpuPercent, b.footprintBytes) {
+            return order
         }
+        let nameOrder = a.name.localizedStandardCompare(b.name)
+        if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+        if a.key.pid != b.key.pid { return a.key.pid < b.key.pid }
+        return a.key.startTime < b.key.startTime
     }
 
     private func groupOrderDescending(_ a: Grouping.Group, _ b: Grouping.Group) -> Bool {
-        switch sort {
-        case .cpu:
-            let aCpu = a.cpuPercent
-            let bCpu = b.cpuPercent
-            if abs(aCpu - bCpu) < 0.05 {
-                if a.memoryBytes != b.memoryBytes {
-                    return a.memoryBytes > b.memoryBytes
-                }
-                return a.name.localizedStandardCompare(b.name) == .orderedAscending
-            }
-            return aCpu > bCpu
-        case .memory:
-            if HogFormat.memoryBucket(a.memoryBytes) == HogFormat.memoryBucket(b.memoryBytes) {
-                if abs(a.cpuPercent - b.cpuPercent) >= 0.05 {
-                    return a.cpuPercent > b.cpuPercent
-                }
-                if a.memoryBytes != b.memoryBytes {
-                    return a.memoryBytes > b.memoryBytes
-                }
-                return a.name.localizedStandardCompare(b.name) == .orderedAscending
-            }
-            return a.memoryBytes > b.memoryBytes
+        if let order = resourceOrder(a.cpuPercent, a.memoryBytes, b.cpuPercent, b.memoryBytes) {
+            return order
         }
+        let nameOrder = a.name.localizedStandardCompare(b.name)
+        if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+        return a.key < b.key
+    }
+
+    private func resourceOrder(_ aCpu: Double, _ aBytes: UInt64, _ bCpu: Double, _ bBytes: UInt64) -> Bool? {
+        // Fixed buckets keep near ties transitive across the entire list.
+        if sort == .memory {
+            let aMemory = HogFormat.memoryBucket(aBytes)
+            let bMemory = HogFormat.memoryBucket(bBytes)
+            if aMemory != bMemory { return aMemory > bMemory }
+        }
+        let aCpuBucket = ((aCpu.isFinite ? aCpu : 0) * 10).rounded(.toNearestOrEven)
+        let bCpuBucket = ((bCpu.isFinite ? bCpu : 0) * 10).rounded(.toNearestOrEven)
+        if aCpuBucket != bCpuBucket { return aCpuBucket > bCpuBucket }
+        if aBytes != bBytes { return aBytes > bBytes }
+        return nil
     }
 
     // MARK: - History rows
@@ -1062,9 +1043,12 @@ final class HogStore: ObservableObject {
         let groupByApp = grouping == .apps
         let sort = self.sort
         let ascending = self.sortAscending
+        let limit = Self.rowLimit
         let secondsPerTick = refreshInterval * Double(Self.recordEvery)
         queue.async {
-            let aggregates = history.aggregates(lookback: lookback, groupByApp: groupByApp, sort: sort, ascending: ascending)
+            let aggregates = history.aggregates(
+                lookback: lookback, groupByApp: groupByApp, sort: sort, ascending: ascending, limit: limit
+            )
             let coverage = history.coverage(lookback: lookback, secondsPerTick: secondsPerTick)
             let error = history.lastError
             DispatchQueue.main.async { [weak self] in
@@ -1080,7 +1064,7 @@ final class HogStore: ObservableObject {
     ) {
         self.coverage = coverage
         historyError = error
-        historyRows = aggregates.prefix(Self.rowLimit).map { item in
+        historyRows = aggregates.map { item in
             HogRow(
                 id: "h-\(item.key)",
                 keys: [],
@@ -1187,7 +1171,7 @@ final class HogStore: ObservableObject {
         if pulse.visibleCpuPercent <= 0,
            pulse.invisibleCpuPercent <= 0,
            unreadable == 0 { return nil }
-        var pieces = ["\(visible) attributed to \(HogFormat.count(pulse.readableProcessCount)) visible processes (shown below)"]
+        var pieces = ["\(visible) attributed to \(HogFormat.count(pulse.readableProcessCount)) visible processes"]
         if pulse.invisibleCpuPercent > 0 || unreadable > 0 {
             pieces.append("\(rest) other users, root and kernel (\(HogFormat.count(unreadable)) not readable)")
         }
@@ -1214,11 +1198,8 @@ final class HogStore: ObservableObject {
         return "Sampled \(HogFormat.duration(coverage.sampledSeconds)) of the last \(windowLabel)."
     }
 
-    /// A process or app's name and CPU, resolved just for the menu bar label.
-    /// Deliberately not a `HogRow`: the menu bar only ever reads these two
-    /// fields, so there is no reason to build a whole row -- with its icon,
-    /// quit eligibility and the rest -- just to name the busiest one.
-    private struct TopHog {
+    /// The process or app name and CPU used by the live summaries.
+    struct TopHog {
         var name: String
         var cpuPercent: Double
     }
@@ -1226,13 +1207,9 @@ final class HogStore: ObservableObject {
     /// The busiest process or app, or nil when nothing is busy enough --
     /// including before the first two samples, when every row still reads 0%.
     ///
-    /// Computed from the last full snapshot (`lastProcesses` / `lastGroups`),
-    /// not from `liveRows`: `liveRows` is sorted by the user's chosen Sort and
-    /// truncated to 25, so with Sort set to Memory a process burning six cores
-    /// but holding little memory could sit outside that list and the menu bar
-    /// would silently miss it.  Only the winning key's name is resolved, the
-    /// same one-key call `resolve` already supports for exactly this reason.
-    private var menuBarTopHog: TopHog? {
+    /// The latest full snapshot keeps this independent of Activity's sort,
+    /// time window and row limit.  Only the winning key's name is resolved.
+    var currentTopHog: TopHog? {
         if grouping == .processes {
             guard let top = lastProcesses.max(by: { $0.cpuPercent < $1.cpuPercent }), top.cpuPercent >= 1 else {
                 return nil
@@ -1261,7 +1238,7 @@ final class HogStore: ObservableObject {
         case .historyBars, .machinePercent, .sparkline:
             return machinePercentLabel
         case .topHogName:
-            guard let top = menuBarTopHog else { return machinePercentLabel }
+            guard let top = currentTopHog else { return machinePercentLabel }
             let name = Self.truncated(top.name)
             return "\(name) \(HogFormat.cpu(top.cpuPercent, scale: cpuScale, coreCount: pulse.coreCount))"
         }
@@ -1279,7 +1256,7 @@ final class HogStore: ObservableObject {
             // The label silently falls back to the machine percentage when no
             // row is busy, so the help has to fall back with it or it names a
             // scale the number is not on.
-            guard menuBarTopHog != nil else { return machinePercentHelp }
+            guard currentTopHog != nil else { return machinePercentHelp }
             switch cpuScale {
             case .perCore: return "Busiest app, as % of one core."
             case .machineShare: return "Busiest app, as % of all \(pulse.coreCount) cores."
@@ -1295,7 +1272,7 @@ final class HogStore: ObservableObject {
         case .historyBars, .machinePercent, .sparkline:
             return machinePercentLabel
         case .topHogName:
-            guard let top = menuBarTopHog else { return machinePercentLabel }
+            guard let top = currentTopHog else { return machinePercentLabel }
             return "\(top.name) \(HogFormat.cpu(top.cpuPercent, scale: cpuScale, coreCount: pulse.coreCount))"
         }
     }

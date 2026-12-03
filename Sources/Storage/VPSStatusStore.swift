@@ -66,6 +66,7 @@ final class VPSStatusStore: ObservableObject {
     /// SwiftUI keeps showing the reading as current until the next poll.
     @Published private(set) var stalenessRevision = 0
 
+    private var latestSnapshotCpuAt: Date?
     private let history: SizeGrowthHistory
     private let fetcher: Fetcher
     private let liveCpuFetcher: LiveCpuFetcher
@@ -109,6 +110,7 @@ final class VPSStatusStore: ObservableObject {
         lastReadError = nil
         cancelStalenessTimer()
         cancelLiveStalenessTimer()
+        latestSnapshotCpuAt = nil
         cpuHistory = CpuMinuteHistory()
         liveCpu = nil
         liveCpuAt = nil
@@ -128,18 +130,12 @@ final class VPSStatusStore: ObservableObject {
         timer != nil
     }
 
-    /// Whether the snapshot on screen is an old reading rather than the
-    /// server's state now: a snapshot exists, but the latest refresh failed,
-    /// or none has landed within two poll cycles.  Views mark the server's
-    /// numbers stale while this holds, so an old reading cannot present as
-    /// live data — the failure mode of 2026-11-04, when a dead SSH socket
-    /// froze the panel on a full-disk reading taken during an incident,
-    /// hours after the space had been freed.
+    /// The collector dates its own readings.  Reopening its status file only
+    /// establishes when transport last succeeded.
     var isStale: Bool {
-        guard snapshot != nil else { return false }
-        if errorMessage != nil { return true }
-        guard let lastFetchDate else { return true }
-        return Date().timeIntervalSince(lastFetchDate) > 150
+        guard let snapshot else { return false }
+        return lastReadError != nil ||
+            CompanionServerStatus.readingState(generatedAt: snapshot.generatedAtDate, now: Date()) != .ok
     }
 
     /// Whether the live CPU reading on screen is an old one: a reading
@@ -304,14 +300,23 @@ final class VPSStatusStore: ObservableObject {
                 }.value
                 guard !Task.isCancelled, self.configuredHost == host else { return }
                 self.snapshot = snap
-                if let cpu = snap.cpu {
-                    self.cpuHistory.record(percent: cpu.pct, at: Date())
+                let fetchedAt = Date()
+                let sampledAt = snap.generatedAtDate
+                if let cpu = snap.cpu, let sampledAt, sampledAt <= fetchedAt,
+                   self.latestSnapshotCpuAt.map({ sampledAt > $0 }) ?? true {
+                    self.cpuHistory.record(percent: cpu.pct, at: sampledAt)
+                    self.latestSnapshotCpuAt = sampledAt
                 }
                 self.errorMessage = nil
                 self.lastReadError = nil
-                let fetchedAt = Date()
                 self.lastFetchDate = fetchedAt
-                self.scheduleStalenessFlip(after: fetchedAt.addingTimeInterval(150).timeIntervalSinceNow)
+                self.cancelStalenessTimer()
+                if let sampledAt {
+                    let deadline = sampledAt.addingTimeInterval(CompanionServerStatus.staleAfter)
+                    if deadline >= fetchedAt {
+                        self.scheduleStalenessFlip(after: deadline.timeIntervalSinceNow)
+                    }
+                }
             case .failure(let err):
                 // The error itself is published, so observers re-render and
                 // read `isStale` as true without waiting for the timer.

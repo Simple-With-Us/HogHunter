@@ -217,6 +217,85 @@ final class VPSStatusTests: XCTestCase {
         XCTAssertEqual(store.errorMessage, "Connection refused")
     }
 
+    private actor SnapshotFixture {
+        var reading: VPSStatusSnapshot?
+
+        init(_ reading: VPSStatusSnapshot) { self.reading = reading }
+
+        func set(_ reading: VPSStatusSnapshot?) { self.reading = reading }
+
+        func read() throws -> VPSStatusSnapshot {
+            guard let reading else { throw CocoaError(.fileReadUnknown) }
+            return reading
+        }
+    }
+
+    @MainActor
+    private func waitForRead(_ store: VPSStatusStore) async throws {
+        for _ in 0..<100 where store.isLoading { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(store.isLoading)
+    }
+
+    @MainActor
+    func testCollectorReplayKeepsItsOriginalAgeAndCpuMinute() async throws {
+        let oldDate = Date().addingTimeInterval(-1_200)
+        let cpu = VPSCPU(pct: 12, load1: 1, cores: 4, source: "snapshot")
+        let old = VPSStatusSnapshot(generatedAt: oldDate.ISO8601Format(), host: "fixture", devices: [:], cpu: cpu)
+        let live = VPSCPU(pct: 65, load1: 2, cores: 4, source: "live")
+        let fixture = SnapshotFixture(old)
+        let store = VPSStatusStore(initialHost: "fixture", fetcher: { _ in try await fixture.read() },
+                                   liveCpuFetcher: { _ in live })
+        defer { store.stopPolling() }
+
+        for _ in 0..<2 {
+            store.fetch(force: true)
+            try await waitForRead(store)
+            XCTAssertTrue(store.isStale)
+            XCTAssertNotNil(store.lastFetchDate)
+            XCTAssertEqual(store.cpuHistory.buckets.map(\.count), [1])
+            XCTAssertEqual(store.cpuHistory.buckets.first?.minute, Int(oldDate.timeIntervalSince1970 / 60))
+        }
+
+        store.fetchLiveCpu()
+        for _ in 0..<100 where store.liveCpu == nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(store.isStale)
+        XCTAssertTrue(store.displayCpuWithSource.isLive)
+        XCTAssertEqual(store.displayCpu, live)
+        XCTAssertEqual(store.cpuHistory.buckets.last?.average, live.pct)
+
+        let fresh = VPSStatusSnapshot(generatedAt: Date().ISO8601Format(), host: "fixture", devices: [:], cpu: cpu)
+        await fixture.set(fresh)
+        store.fetch(force: true)
+        try await waitForRead(store)
+        XCTAssertFalse(store.isStale)
+        XCTAssertEqual(store.snapshot?.generatedAt, fresh.generatedAt)
+    }
+
+    @MainActor
+    func testRetryRetainsFailedReadStateUntilSuccess() async throws {
+        let fresh = VPSStatusSnapshot(generatedAt: Date().ISO8601Format(), host: "fixture", devices: [:])
+        let fixture = SnapshotFixture(fresh)
+        let store = VPSStatusStore(initialHost: "fixture", fetcher: { _ in try await fixture.read() })
+        defer { store.stopPolling() }
+        store.fetch(force: true)
+        try await waitForRead(store)
+        XCTAssertFalse(store.isStale)
+
+        await fixture.set(nil)
+        store.fetch(force: true)
+        try await waitForRead(store)
+        XCTAssertTrue(store.isStale)
+
+        await fixture.set(fresh)
+        store.fetch(force: true)
+        XCTAssertTrue(store.isLoading)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertTrue(store.isStale)
+        try await waitForRead(store)
+        XCTAssertNil(store.lastReadError)
+        XCTAssertFalse(store.isStale)
+    }
+
     @MainActor
     func testStopPollingResetsIsLoading() async throws {
         let store = VPSStatusStore(initialHost: "coolify", fetcher: { _ in
