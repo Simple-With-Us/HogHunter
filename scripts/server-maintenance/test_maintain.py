@@ -126,6 +126,21 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result["filesystem_mismatches"], [])
         self.assertNotIn("filesystem_mismatches", item)
 
+    def test_symlinked_fleet_extra_mount_is_measured_by_its_resolved_path(self):
+        # ismount answers False for any symlink, so detection must run on
+        # the resolved path or a symlinked fleet anchor is never measured.
+        volume = self.root / "fleetvol"
+        volume.mkdir()
+        link = self.root / "mnt/fleet-extra"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(volume)
+        self.fake_devices({"mnt/fleet-extra": 424242})
+        with patch.object(m.os.path, "ismount", lambda p: "fleetvol" in str(p)):
+            extra = self.tool.measure_fleet_extra()
+        self.assertIsNotNone(extra)
+        self.assertEqual(extra["device"], 424242)
+        self.assertEqual(extra["mount"], "/mnt/fleet-extra")
+
     def test_fleet_extra_name_resolving_to_root_device_is_not_the_fleet_volume(self):
         # The mount name is present but the resolved path lands on the root
         # device, so reporting it as fleet-extra would credit the wrong disk.
