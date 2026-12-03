@@ -4754,14 +4754,21 @@ def _nested_repository_refusal(tree: Path) -> str | None:
     mirror and `git gc`, push URLs, insteadOf rules, stale remote-tracking
     refs, loopback spellings, transport helpers).  So for the nested caches
     any repository keeps the cache, and no git command is run: a `.git`
-    anywhere inside, or anything in a `repositories/` store, where SwiftPM
-    keeps its bare mirrors, which have no `.git` to find."""
+    anywhere inside; a bare repository anywhere inside (a `HEAD` file with
+    `objects/` and `refs/` beside it, which has no `.git` to find); or
+    anything in a `repositories/` store, where SwiftPM keeps its bare
+    mirrors."""
     try:
-        gits = find_paths([str(tree), "-iname", ".git", "-prune"], probe_timeout(60.0))
+        found = find_paths([str(tree), "(", "-iname", ".git", "-prune", "-o", "-type", "f", "-name", "HEAD", ")"],
+                           probe_timeout(60.0))
     except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
         return f"could not walk it for repositories ({type(exc).__name__})"
-    if gits:
-        return f"holds a git repository at {os.path.relpath(sorted(gits)[0], tree)}"
+    for path in sorted(found):
+        if os.path.basename(path).lower() == ".git":
+            return f"holds a git repository at {os.path.relpath(path, tree)}"
+        bare = os.path.dirname(path)
+        if os.path.isdir(os.path.join(bare, "objects")) and os.path.isdir(os.path.join(bare, "refs")):
+            return f"holds a git repository at {os.path.relpath(bare, tree)}"
     for store in (tree / "repositories", tree / "SourcePackages" / "repositories"):
         try:
             with os.scandir(store) as entries:

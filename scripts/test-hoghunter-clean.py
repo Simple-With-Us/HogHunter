@@ -6550,7 +6550,20 @@ def test_hh258_any_repository_or_mirror_keeps_a_nested_cache(hh):
         swiftpm_shared_checkout(home, dd / "SourcePackages")
         assert hh._nested_repository_refusal(dd) == "holds a git repository at SourcePackages/checkouts/Foo/.git"
         shutil.rmtree(dd / "SourcePackages" / "checkouts")
+        assert hh._nested_repository_refusal(dd) == \
+            "holds a git repository at SourcePackages/repositories/Foo-1a2b3c4d", "the mirror is a bare repository"
+        shutil.rmtree(dd / "SourcePackages" / "repositories" / "Foo-1a2b3c4d")
+        (dd / "SourcePackages" / "repositories" / "Foo-1a2b3c4d" / "objects").mkdir(parents=True)
         assert hh._nested_repository_refusal(dd) == "holds a mirror in SourcePackages/repositories/"
+        # A bare repository has no .git to find: HEAD with objects/ and refs/.
+        bare_cache = swiftpm_scratch(home, home / "private-tmp" / "bf2799-bare.Xq3Lp9" / ".build")
+        subprocess.run(["/usr/bin/git", "init", "-q", "--bare", str(bare_cache / "checkouts" / "Bar")],
+                       check=True, capture_output=True)
+        assert hh._nested_repository_refusal(bare_cache) == "holds a git repository at checkouts/Bar"
+        (bare_cache / "out" / "notes").mkdir(parents=True)
+        (bare_cache / "out" / "notes" / "HEAD").write_text("not a repository\n", encoding="utf-8")
+        shutil.rmtree(bare_cache / "checkouts" / "Bar")
+        assert hh._nested_repository_refusal(bare_cache) is None, "a file named HEAD alone is not a repository"
         with mock.patch.object(hh, "_git", side_effect=AssertionError("a git command was run")):
             assert hh._nested_repository_refusal(spm) is not None
             assert hh._nested_repository_refusal(dd) is not None
