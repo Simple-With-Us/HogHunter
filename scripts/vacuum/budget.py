@@ -13,7 +13,7 @@ import subprocess
 import time
 import threading
 from contextlib import contextmanager
-from typing import Callable
+from typing import Callable, Optional
 
 
 class BudgetExceeded(Exception):
@@ -116,7 +116,13 @@ def kill_group(proc) -> bool:
             pass
     try:
         proc.wait(timeout=5)
-    except (subprocess.TimeoutExpired, OSError, ValueError):
+    except subprocess.TimeoutExpired:
+        # SIGKILL did not end the leader: it is stuck in the kernel.  That is
+        # only safe to walk away from when nothing in the group can change
+        # the disk, and group_stopped decides that from the members' states
+        # and executables (an lsof leader on a dead mount, HH-258).
+        pass
+    except (OSError, ValueError):
         return False
     if group_stopped(proc.pid):
         close_output_pipes(proc)
@@ -124,6 +130,32 @@ def kill_group(proc) -> bool:
             _children.pop(proc.pid, None)
         return True
     return False
+
+
+# Executables that may outlive their group's shutdown without holding the
+# housekeeper lock.  lsof only reads the open-file tables: it cannot unlink,
+# truncate or write anything, so a cleaner that overlaps it cannot race it.
+# It is also the one tool that gets stuck where SIGKILL cannot reach it: on a
+# filesystem that stops answering it sits in uninterruptible wait for good.
+# 2026-12-03 one such lsof kept a group "alive", and the tick's watchdog held
+# the lock for 13 hours waiting on it.  Any other live member still holds the
+# lock, exactly as before: a deleting child must never overlap a peer.
+HARMLESS_LINGERING_EXECUTABLES = frozenset({"lsof"})
+
+
+def _group_rows(stdout: str, pgid) -> list[tuple[str, str]]:
+    """(state, executable name) for every process in the group, from `ps -axo pgid=,stat=,ucomm=`.
+
+    ucomm is the name the kernel took from the executed file at exec, at most
+    16 characters and never argument text.  comm is not used: on macOS it is
+    argv[0] as the process left it, which any process can set, and a node
+    process's title.  A name can hold spaces, so a row is split at most twice."""
+    rows = []
+    for row in stdout.splitlines():
+        parts = row.split(None, 2)
+        if len(parts) >= 2 and parts[0] == str(pgid):
+            rows.append((parts[1], parts[2].strip() if len(parts) == 3 else ""))
+    return rows
 
 
 def group_stopped(pgid) -> bool:
@@ -134,16 +166,17 @@ def group_stopped(pgid) -> bool:
     except OSError:
         return False
     # Reparented zombies cannot execute or touch the filesystem, but kill(0)
-    # continues to see them until init reaps them.  Inspect states, never argv.
+    # continues to see them until init reaps them.  Inspect states and
+    # executable names, never argv.
     try:
-        states = subprocess.run(["ps", "-axo", "pgid=,stat="], capture_output=True,
+        states = subprocess.run(["ps", "-axo", "pgid=,stat=,ucomm="], capture_output=True,
                                 text=True, timeout=2, start_new_session=True)
         if states.returncode != 0:
             return False
-        matches = [row.split()[1] for row in states.stdout.splitlines()
-                   if len(row.split()) == 2 and row.split()[0] == str(pgid)]
+        matches = _group_rows(states.stdout, pgid)
         if matches:
-            return all(state.startswith("Z") for state in matches)
+            return all(state.startswith("Z") or executable in HARMLESS_LINGERING_EXECUTABLES
+                       for state, executable in matches)
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
@@ -199,8 +232,86 @@ def terminate_all() -> bool:
     return all([kill_group(proc) for proc in children])
 
 
+# Executables this process saw survive SIGKILL: stuck in the kernel, where
+# every later copy would get stuck beside them.  Per process, and a tick is
+# one process.  HH-258: each lane check used to start a fresh lsof after the
+# last one stuck, and they piled up.
+_stuck_executables: set[str] = set()
+
+# The line hoghunter-clean draws too: a process in uninterruptible wait this
+# long is stuck, not slow, and with this many of one executable already stuck
+# on the host, another copy would only join them.  That catches the copies
+# earlier ticks left behind, which the per-process set above cannot see.
+STUCK_MIN_AGE_SEC = 600
+STUCK_PILE_LIMIT = 3
+# What the host probe found, per executable.  Asked once per process.
+_stuck_on_host: dict[str, int] = {}
+
+
+def _etime_seconds(text: str) -> Optional[int]:
+    """ps etime ([[dd-]hh:]mm:ss) in seconds, or None when it does not parse."""
+    rest = text.strip()
+    days = 0
+    if "-" in rest:
+        day_text, rest = rest.split("-", 1)
+        if not day_text.isdigit():
+            return None
+        days = int(day_text)
+    parts = rest.split(":")
+    if not 2 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
+        return None
+    hours, minutes, seconds = [0] * (3 - len(parts)) + [int(p) for p in parts]
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def stuck_on_host(executable: str) -> int:
+    """How many processes of this executable have sat in uninterruptible wait for STUCK_MIN_AGE_SEC or more.
+
+    Names and states only, never argv.  macOS marks uninterruptible wait U and
+    Linux marks it D.  A probe that fails answers 0, so the caller goes on to
+    its own bounded run rather than skip on a guess."""
+    with _children_lock:
+        if executable in _stuck_on_host:
+            return _stuck_on_host[executable]
+    count = 0
+    try:
+        rows = subprocess.run(["ps", "-axo", "pid=,stat=,etime=,ucomm="], capture_output=True,
+                              text=True, timeout=2, start_new_session=True)
+        if rows.returncode == 0:
+            for row in rows.stdout.splitlines():
+                # ucomm is the executed file's name, never argv (see
+                # _group_rows), and can hold spaces, so it is split off last.
+                parts = row.split(None, 3)
+                if len(parts) != 4 or parts[1][:1] not in ("U", "D"):
+                    continue
+                if parts[3].strip() != executable:
+                    continue
+                age = _etime_seconds(parts[2])
+                if age is not None and age >= STUCK_MIN_AGE_SEC:
+                    count += 1
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        count = 0
+    with _children_lock:
+        _stuck_on_host[executable] = count
+    return count
+
+
+def stuck(executable: str) -> bool:
+    """True when another child running this executable would only get stuck.
+
+    That is once a child running it could not be stopped in this process, or
+    when the host already has STUCK_PILE_LIMIT of them stuck in the kernel."""
+    with _children_lock:
+        if executable in _stuck_executables:
+            return True
+    return stuck_on_host(executable) >= STUCK_PILE_LIMIT
+
+
 def run_process(argv, **kwargs):
-    """subprocess.run subset used by lane probes, with descendant containment."""
+    """subprocess.run subset used by lane probes, with descendant containment.
+
+    Bounded: a child that overruns is killed and given 5 s to go, and then the
+    caller gets its TimeoutExpired whether or not the child went."""
     seconds = timeout(float(kwargs.pop("timeout", 60)))
     capture = kwargs.pop("capture_output", False)
     if capture:
@@ -211,6 +322,9 @@ def run_process(argv, **kwargs):
         out, err = proc.communicate(timeout=seconds)
     except BaseException:
         kill_group(proc)
+        if isinstance(proc, subprocess.Popen) and proc.poll() is None:
+            with _children_lock:
+                _stuck_executables.add(os.path.basename(str(argv[0])))
         raise
     unregister(proc)
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)

@@ -626,6 +626,16 @@ class LaneContext:
         if self._cwds is not None or self._cwds_err:
             if now - self._cwds_at < LSOF_CACHE_SECONDS:
                 return self._cwds, self._cwds_err
+        if budget.stuck("lsof"):
+            # An lsof this tick started survived SIGKILL, or the host already has
+            # STUCK_PILE_LIMIT of them stuck in the kernel: lsof is hanging on a
+            # filesystem that is not answering.  Another one would only get stuck
+            # beside them (HH-258), so the check fails as any failed lsof does and
+            # the lane is left alone.
+            self._cwds_at = now
+            self._cwds = None
+            self._cwds_err = "lsof is stuck on a filesystem that is not answering"
+            return self._cwds, self._cwds_err
         res, err = call(self.runner, ["lsof", "-d", "cwd", "-Fn"], 60.0)
         self._cwds_at = now
         self._cwds = None

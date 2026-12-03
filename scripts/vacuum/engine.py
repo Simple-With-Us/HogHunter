@@ -168,6 +168,32 @@ def _subprocess_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProces
     return work.run_process(cmd, **kwargs)
 
 
+def _lsof_report(report: dict[str, Any]) -> tuple[Optional[int], str]:
+    """What a hoghunter-clean report says about lsof: (StepResult.stuck_lsof, sentence for the reason).
+
+    HH-258: an lsof stuck on a filesystem that is not answering makes every
+    open-file check unavailable, and the cleaner then deletes nothing that
+    needed one.  The sentence uses the report's numbers only, never a path.  A
+    cleaner older than the keys, or a run that never asked lsof (lsof_probed
+    not True), says nothing either way: (None, "")."""
+    if "lsof_wedged" not in report:
+        return None, ""
+    if report.get("lsof_wedged") is not True:
+        # Only a run that reached an open-file check asked lsof anything.  A
+        # run with no such candidate is no verdict, and recording 0 for it
+        # would tell the alert that lsof works again while it is still stuck.
+        return (0, "") if report.get("lsof_probed") is True else (None, "")
+    try:
+        stuck = int(report.get("stuck_lsof") or 0)
+    except (TypeError, ValueError):
+        stuck = 0
+    stuck = max(1, stuck)
+    return stuck, (
+        "open-file checks were unavailable because lsof is stuck on a filesystem that is not answering "
+        f"({stuck} stuck), so nothing needing that check was deleted"
+    )
+
+
 def _disk_free_bytes() -> int:
     """Free bytes on the data volume, or 0 when it cannot be measured.
 
@@ -267,6 +293,8 @@ class VacuumEngine:
         self._active_record = None
         self._step_freed = 0
         self._step_incomplete = False
+        # What the step's hoghunter-clean report said about lsof (StepResult.stuck_lsof).
+        self._step_stuck_lsof: Optional[int] = None
         # Called after every step with the run so far, so a tick the watchdog
         # kills still leaves a record of what it reclaimed.
         self._on_step = on_step
@@ -582,6 +610,7 @@ class VacuumEngine:
         started = self._monotonic()
         self._step_freed = 0
         self._step_incomplete = False
+        self._step_stuck_lsof = None
         if self._active_record is not None:
             self._active_record.current_step = step_id
             self._active_record.current_target = ""
@@ -592,13 +621,15 @@ class VacuumEngine:
             if result is None:
                 freed, reason, status = self._dispatch(step_id, pressure, band, sample, mode, dry_run)
                 result = StepResult(step_id, title, status, reason=reason, bytes_freed=freed,
-                                    incomplete=self._step_incomplete)
+                                    incomplete=self._step_incomplete, stuck_lsof=self._step_stuck_lsof)
         except work.BudgetExceeded as exc:
             result = StepResult(step_id, title, StepStatus.FAILED, reason=str(exc),
-                                bytes_freed=self._step_freed, incomplete=self._step_incomplete)
+                                bytes_freed=self._step_freed, incomplete=self._step_incomplete,
+                                stuck_lsof=self._step_stuck_lsof)
         except Exception as exc:  # noqa: BLE001 — step boundary; record failure
             result = StepResult(step_id, title, StepStatus.FAILED, reason=str(exc)[:200],
-                                bytes_freed=self._step_freed, incomplete=self._step_incomplete)
+                                bytes_freed=self._step_freed, incomplete=self._step_incomplete,
+                                stuck_lsof=self._step_stuck_lsof)
         result.duration_ms = self._elapsed_ms(started)
         if self._active_record is not None:
             self._active_record.steps.append(result)
@@ -1051,9 +1082,16 @@ class VacuumEngine:
             reason += "; scan incomplete, unscanned remainder unknown"
         if report.get("budget_exhausted"):
             reason += f"; {int(report.get('remaining_count') or 0)} discovered candidates left for the next run"
-        self._step_incomplete = bool(report.get("scan_truncated") or report.get("budget_exhausted") or failed)
+        stuck_lsof, lsof_note = _lsof_report(report)
+        self._step_stuck_lsof = stuck_lsof
+        self._step_incomplete = bool(report.get("scan_truncated") or report.get("budget_exhausted") or failed
+                                     or lsof_note)
         if failed:
             reason += f"; {failed} could not be removed"
+        if lsof_note:
+            # First, so the 200-character cut below can never take it: it is
+            # why this run deleted less than it found.
+            reason = f"{lsof_note}; {reason}"
         if failed and not applied:
             return 0, reason[:200], StepStatus.FAILED
         return freed, reason[:200], StepStatus.RAN

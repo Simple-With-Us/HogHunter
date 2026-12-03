@@ -68,6 +68,54 @@ from vacuum import budget as work_budget  # noqa: E402
 
 _watchdog_armed = False
 
+# While the watchdog waits for owned cleanup processes to stop, it says so at
+# most once a minute.  2026-12-03 it said so once a second for 13 hours, 1.7 MB
+# of the same line, and nobody read it.
+_WATCHDOG_WAIT_LINE_SEC = 60.0
+# A tick the watchdog stops never reaches its own alert check, and launchd
+# starts no other tick while this one waits, so the watchdog checks the alerts
+# itself: when it fires, and then once an hour for as long as it waits.  On
+# 2026-12-03 nothing else was alive to notice, and nobody was told for 14 hours.
+_WATCHDOG_ALERT_EVERY_SEC = 3600.0
+# The alert check runs in a thread of its own and is never waited on longer
+# than this.  A tick that wedged in an import holds the import lock, and an
+# import from the watchdog would wait on it forever.
+_WATCHDOG_ALERT_JOIN_SEC = 30.0
+
+
+def _watchdog_alerts(join_seconds: float = _WATCHDOG_ALERT_JOIN_SEC) -> None:
+    """Run the alert check without letting it hold up the watchdog.
+
+    Every failure is swallowed: the watchdog's one job is the lock barrier, and
+    an alert that cannot be posted must never delay or break it.  The check
+    itself, `_check_alerts_now`, is defined below the vacuum imports and uses
+    them as they are, so it never imports anything.  A watchdog that fires
+    while those imports are still wedged finds it undefined, and that failure
+    is swallowed too."""
+    def run() -> None:
+        try:
+            _check_alerts_now()
+        except BaseException:  # noqa: BLE001 -- observability must never break the barrier
+            pass
+
+    try:
+        worker = threading.Thread(target=run, name="hoghunter-watchdog-alerts", daemon=True)
+        worker.start()
+        worker.join(join_seconds)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _waited_text(seconds: float) -> str:
+    """How long the watchdog has waited, for its log line: 45s, 12m, 3h 05m."""
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    minutes = total // 60
+    if minutes < 60:
+        return f"{minutes}m"
+    return f"{minutes // 60}h {minutes % 60:02d}m"
+
 
 def _watchdog_exit(seconds: float) -> None:
     """Exit the process once the tick has overrun its budget."""
@@ -80,16 +128,29 @@ def _watchdog_exit(seconds: float) -> None:
     # Stop/reap owned process groups before handing serialization back.
     # A dead parent is not proof its deleting child is gone.  If a kernel
     # operation cannot yet be killed, keep the owner alive and hold the lock
-    # rather than let the next cleaner overlap it.
+    # rather than let the next cleaner overlap it.  (An lsof stuck in the
+    # kernel does not count: it cannot change the disk, HH-258.)
+    started = time.monotonic()
+    last_line: float | None = None
+    last_alerts: float | None = None
     while True:
         try:
             stopped = work_budget.terminate_all()
         except Exception:
             stopped = False
+        now = time.monotonic()
+        if last_alerts is None or now - last_alerts >= _WATCHDOG_ALERT_EVERY_SEC:
+            last_alerts = now
+            _watchdog_alerts()
         if stopped:
             break
-        sys.stderr.write("[hoghunter] waiting for owned cleanup processes to stop; lock retained\n")
-        sys.stderr.flush()
+        if last_line is None or now - last_line >= _WATCHDOG_WAIT_LINE_SEC:
+            last_line = now
+            sys.stderr.write(
+                "[hoghunter] waiting for owned cleanup processes to stop "
+                f"({_waited_text(now - started)} so far); lock retained\n"
+            )
+            sys.stderr.flush()
         time.sleep(1)
     # Keep the owner record until this PID actually dies.  Releasing here
     # would let a peer enter while the main thread can still unlink files.
@@ -252,6 +313,19 @@ from vacuum.scheduler import (  # noqa: E402
 )
 from vacuum.script_registry import bootstrap_registry  # noqa: E402
 from vacuum.store import VacuumStore  # noqa: E402
+
+
+def _check_alerts_now(store: VacuumStore | None = None) -> list:
+    """Evaluate the alerts and post what is due: what `--check-alerts` runs, and
+    what the tick watchdog runs for a tick that never reached its own check."""
+    store = store or VacuumStore.open()
+    # The same view the tick uses, so a cadence that is only waiting its
+    # turn does not raise a banner here either.
+    alerts = evaluate_alerts(occupancy_view(store, current_occupancy(store, store.cfg)), store.cfg)
+    for alert in alerts:
+        if alert.should_notify:
+            notify_macos("Hog Hunter", alert.message)
+    return alerts
 
 
 def ensure_standard_mac_paths() -> None:
@@ -428,14 +502,7 @@ def main(argv: list[str] | None = None) -> int:
         return record.exit_code
 
     if args.check_alerts:
-        # The same view the tick uses, so a cadence that is only waiting its
-        # turn does not raise a banner here either.
-        alerts = evaluate_alerts(
-            occupancy_view(store, current_occupancy(store, store.cfg)), store.cfg
-        )
-        for alert in alerts:
-            if alert.should_notify:
-                notify_macos("Hog Hunter", alert.message)
+        alerts = _check_alerts_now(store)
         if args.as_json:
             print(json.dumps([a.__dict__ for a in alerts if a.should_notify], indent=2))
         return 0

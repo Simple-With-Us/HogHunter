@@ -90,6 +90,15 @@ from vacuum.config import default_keep_worktree_regex, load_config, step_enabled
 from vacuum.engine import VacuumEngine  # noqa: E402
 from vacuum.janitor import apply_retire_worktrees, plan_retire_worktrees, retire_worktrees  # noqa: E402
 from vacuum.models import StepStatus, TriggerKind  # noqa: E402
+from vacuum import budget as _vacuum_budget  # noqa: E402
+
+# The lane check asks ps once per process whether the host already has stuck lsof
+# processes (HH-258).  This pins that probe's answer to "none", so its ps never runs
+# here and stuck lsof on the host cannot change what the probe says; the probe's own
+# tests replace this answer.  It pins only the probe: TestCliDryRun still reaches the
+# lane check's real `lsof -d cwd -Fn`, which on a Mac with a wedged mount would sit
+# out its 60 s timeout.
+_vacuum_budget._stuck_on_host["lsof"] = 0
 
 
 def install_notify_leak_guard() -> None:
@@ -887,6 +896,19 @@ class TestRecheck(unittest.TestCase):
         self.assertGreater(choice.size_bytes or 0, 0)
         self.assertEqual(choice.command, ["git", "-C", str(self.sb.main), "worktree", "remove", str(self.lane)])
         self.assertIn("PR MERGED #7", choice.reasons)
+
+    def test_a_stuck_lsof_is_not_started_again_and_the_lane_is_left_alone(self) -> None:
+        """HH-258: once an lsof this tick started has survived SIGKILL, or the
+        host already has three stuck from earlier ticks, the next check would
+        only get stuck beside them.  The check fails the way a failed lsof
+        always has, so the lane is skipped, and no lsof is started."""
+        for stuck_here, on_host in (({"lsof"}, 0), (set(), 3)):
+            runner = Runner()
+            with patch.object(lanes.budget, "_stuck_executables", stuck_here), \
+                 patch.object(lanes.budget, "_stuck_on_host", {"lsof": on_host}):
+                scan = self.removable(runner=runner)
+            self.assert_blocked(scan, "process check failed: lsof is stuck on a filesystem that is not answering")
+            self.assertEqual([c for c in runner.calls if c[0] == "lsof"], [], runner.calls)
 
     def test_configured_retention_controls_actual_retirement_boundary(self) -> None:
         settings = self.sb.settings(retire_min_days=3)
@@ -2922,6 +2944,127 @@ class TestBoundedWork(unittest.TestCase):
             budget.terminate_all()
             # This test's watchdog simulation must not poison other tests.
             budget._shutdown = False
+
+    # HH-258.  2026-12-03 an lsof stuck in the kernel on a dead FSKit mount kept
+    # its group "alive", and the tick's watchdog held the lock 13 hours for it.
+
+    @staticmethod
+    def _ps(rows: str):
+        return subprocess.CompletedProcess(["ps"], 0, rows, "")
+
+    def _stopped(self, rows: str) -> bool:
+        from vacuum import budget
+        with patch("vacuum.budget.os.killpg"), \
+             patch("vacuum.budget.subprocess.run", return_value=self._ps(rows)) as ps:
+            answer = budget.group_stopped(4242)
+        # ucomm, the name the kernel took from the executed file, never comm:
+        # on macOS comm is argv[0], which a process sets itself.
+        self.assertEqual(ps.call_args.args[0], ["ps", "-axo", "pgid=,stat=,ucomm="])
+        return answer
+
+    def test_a_group_of_only_stuck_lsof_counts_as_stopped(self):
+        self.assertTrue(self._stopped("4242 U lsof            \n4242 U+ lsof\n77 S zsh\n"))
+        self.assertTrue(self._stopped("4242 S lsof\n"), "lsof cannot change the disk in any state")
+
+    def test_stuck_lsof_beside_any_other_live_process_still_holds_the_lock(self):
+        for other in ("4242 S python3", "4242 R rm", "4242 U rm", "4242 S", "4242 U lsof-helper"):
+            self.assertFalse(self._stopped(f"4242 U lsof\n{other}\n"), other)
+
+    def test_zombies_still_count_as_stopped(self):
+        self.assertTrue(self._stopped("4242 Z (python3)\n4242 Z+ <defunct>\n"))
+        self.assertTrue(self._stopped("4242 Z rm\n4242 U lsof\n"))
+
+    def test_a_name_with_spaces_parses_and_only_lsof_itself_is_let_go(self):
+        self.assertTrue(self._stopped("4242 U lsof\n42420 S zsh\n"))
+        self.assertFalse(self._stopped("4242 S Some App Helper \n"))
+        self.assertFalse(self._stopped("4242 S lsof Tools\n"))
+        # What comm can show (argv[0] or a process title), never ucomm: a
+        # field like these is not lsof's own name, so it keeps the lock.
+        for spoof in ("/usr/sbin/lsof", "npm exec lsof", "/tmp/x/lsof"):
+            self.assertFalse(self._stopped(f"4242 U {spoof}\n"), spoof)
+
+    def _stuck_leader(self, executable: str):
+        from vacuum import budget
+        proc = unittest.mock.Mock()
+        proc.pid = 4242
+        proc.wait.side_effect = subprocess.TimeoutExpired(executable, 5)
+        with patch.object(budget, "_children", {proc.pid: proc}), \
+             patch("vacuum.budget.os.killpg"), \
+             patch("vacuum.budget.subprocess.run", return_value=self._ps(f"4242 U {executable}\n")):
+            released = budget.kill_group(proc)
+            still_owned = proc.pid in budget._children
+        return released, still_owned, proc
+
+    def test_a_stuck_lsof_leader_is_let_go_once_sigkill_cannot_end_it(self):
+        """The lane check's lsof is its own group's leader, and proc.wait timed
+        out before group_stopped was ever asked, so the barrier looped forever."""
+        released, still_owned, proc = self._stuck_leader("lsof")
+        self.assertTrue(released)
+        self.assertFalse(still_owned)
+        proc.stdout.close.assert_called_once()
+
+    def test_a_stuck_leader_that_could_delete_still_holds_the_lock(self):
+        released, still_owned, proc = self._stuck_leader("rm")
+        self.assertFalse(released)
+        self.assertTrue(still_owned)
+        proc.stdout.close.assert_not_called()
+
+    def test_run_process_returns_and_remembers_a_child_sigkill_could_not_end(self):
+        """run_process is bounded: the caller gets its TimeoutExpired after the
+        kill and a 5 s wait whether or not the child went.  A child that did not
+        go is remembered, so the next lane check does not start another."""
+        from vacuum import budget
+        for poll, expect_stuck in ((None, True), (-9, False)):
+            proc = unittest.mock.Mock(spec=subprocess.Popen)
+            proc.pid = 4242
+            proc.stdout, proc.stderr = unittest.mock.Mock(), unittest.mock.Mock()
+            proc.communicate.side_effect = subprocess.TimeoutExpired("lsof", 1)
+            proc.wait.side_effect = subprocess.TimeoutExpired("lsof", 5)
+            proc.poll.return_value = poll
+            with patch.object(budget, "_stuck_executables", set()), \
+                 patch.object(budget, "_children", {}), \
+                 patch("vacuum.budget.spawn", return_value=proc), \
+                 patch("vacuum.budget.os.killpg"), \
+                 patch("vacuum.budget.subprocess.run", return_value=self._ps("4242 U lsof\n")):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    budget.run_process(["lsof", "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=1)
+                self.assertEqual(budget.stuck("lsof"), expect_stuck, poll)
+
+    def test_the_host_probe_counts_old_lsof_in_uninterruptible_wait(self):
+        """Every tick used to leave one more lsof behind, and a new tick cannot
+        see the last one's in its own memory.  ps can: names, states and ages
+        only, never arguments."""
+        from vacuum import budget
+        rows = "\n".join((
+            "  101 U    14:02:33 lsof            ",
+            "  102 U+   1-02:00:00 lsof",
+            "  103 U    09:59 lsof",
+            "  104 S    20:00 lsof",
+            "  105 U    30:00 Some App Helper ",
+            "  106 D    10:00 lsof",
+            "  107 U    25:00 lsof",
+            "  108 Z    40:00 (lsof)",
+            "  109 U    30:00 /usr/sbin/lsof",
+            "  110 U    30:00 npm exec lsof",
+            "garbage",
+        )) + "\n"
+        with patch.object(budget, "_stuck_on_host", {}), \
+             patch("vacuum.budget.subprocess.run", return_value=self._ps(rows)) as ps:
+            self.assertEqual(budget.stuck_on_host("lsof"), 4, "a path or argument text is not lsof's name")
+            self.assertEqual(budget.stuck_on_host("lsof"), 4)
+            self.assertEqual(ps.call_count, 1, "asked once per process")
+            self.assertEqual(ps.call_args.args[0], ["ps", "-axo", "pid=,stat=,etime=,ucomm="])
+        for failure in (OSError("no ps"), subprocess.TimeoutExpired("ps", 2)):
+            with patch.object(budget, "_stuck_on_host", {}), \
+                 patch("vacuum.budget.subprocess.run", side_effect=failure):
+                self.assertEqual(budget.stuck_on_host("lsof"), 0, "a failed probe is not a pile")
+
+    def test_three_stuck_on_the_host_mean_another_would_only_join_them(self):
+        from vacuum import budget
+        for seen, expected in ((3, True), (2, False), (0, False)):
+            with patch.object(budget, "_stuck_on_host", {"lsof": seen}), \
+                 patch.object(budget, "_stuck_executables", set()):
+                self.assertEqual(budget.stuck("lsof"), expected, seen)
 
 
 if __name__ == "__main__":
