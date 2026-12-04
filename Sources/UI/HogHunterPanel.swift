@@ -533,6 +533,7 @@ struct HogHunterPanel: View {
             summarySection(capped: capped)
             CompactActivityLists(vps: store.maintain.vpsStore, isOverview: false)
                 .frame(minHeight: 100, maxHeight: .infinity, alignment: .topLeading)
+            panelActionFeedback
         }
         .font(.system(size: 11))
         .padding(.horizontal, 14)
@@ -571,6 +572,8 @@ struct HogHunterPanel: View {
         .padding(.top, 18)
         .fixedSize(horizontal: false, vertical: true)
         .hidden()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { newHeight in
             if quickViewFixedContentHeight != newHeight { quickViewFixedContentHeight = newHeight }
         }
@@ -667,25 +670,25 @@ struct HogHunterPanel: View {
                         Text("Flagged Issues")
                             .font(.system(size: 11, weight: .semibold))
                         Spacer()
-                        if issues.count > 3 {
-                            Button("View All \(issues.count) Alerts") {
-                                HogActions.hidePanels()
-                                DetachedWindowManager.shared.openActivity(store: store)
-                            }
-                            .buttonStyle(.link)
-                            .font(.system(size: 9.5))
-                        } else {
-                            Text("\(issues.count) \(issues.count == 1 ? "Alert" : "Alerts")")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        }
+                        Text("\(issues.count) \(issues.count == 1 ? "Alert" : "Alerts")")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
                     }
 
                     // The top 3 issues by priority; View All lists the rest.
                     VStack(alignment: .leading, spacing: 3) {
                         ForEach(Array(issues.prefix(3))) { issue in
-                            flaggedIssueRow(issue, compact: true)
+                            flaggedIssueRow(issue)
                         }
+                    }
+                    if issues.count > 3 {
+                        Button("View All \(issues.count) Alerts") {
+                            HogActions.hidePanels()
+                            DetachedWindowManager.shared.openActivity(store: store)
+                        }
+                        .buttonStyle(.link)
+                        .font(.system(size: 9.5))
+                        .padding(.top, 2)
                     }
                 }
                 .padding(8)
@@ -701,13 +704,8 @@ struct HogHunterPanel: View {
         }
     }
 
-    private func flaggedIssueRow(_ issue: FlaggedIssue, compact: Bool = false) -> some View {
-        let title = Text(issue.title).font(.system(size: 9.5, weight: .semibold)).lineLimit(1)
-        let message = Text(issue.message)
-            .font(.system(size: 8.5))
-            .foregroundStyle(.secondary)
-            .lineLimit(compact ? 1 : 2)
-        return HStack(alignment: compact ? .center : .top, spacing: 5) {
+    private func flaggedIssueRow(_ issue: FlaggedIssue) -> some View {
+        HStack(alignment: .top, spacing: 5) {
             // The shared chip, not yellow ink on a yellow wash, which fell
             // far below 4.5:1 in Light.  Fixed widths line the titles up
             // down the list whatever the badge and host say.
@@ -725,18 +723,14 @@ struct HogHunterPanel: View {
             .foregroundStyle(.secondary)
             .frame(width: 44, alignment: .leading)
 
-            if compact {
-                HStack(spacing: 6) {
-                    title.layoutPriority(1)
-                    message
-                }
-                .accessibilityElement(children: .combine)
-                .help(issue.message)
-            } else {
-                VStack(alignment: .leading, spacing: 1) {
-                    title
-                    message
-                }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(issue.title)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .lineLimit(1)
+                Text(issue.message)
+                    .font(.system(size: 8.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
             }
 
             Spacer(minLength: 4)
