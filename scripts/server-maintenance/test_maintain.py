@@ -514,8 +514,12 @@ class MaintenanceTests(unittest.TestCase):
             if 'rm' in argv:
                 removed.append(argv[-1])
                 return 0, ''
-            created, tags = images[argv[-1].split(':')[1][0]]
-            return 0, json.dumps(dict(created=created, size=1024, tags=tags, labels={}))
+            entry = images[argv[-1].split(':')[1][0]]
+            created, tags = entry[0], entry[1]
+            record = dict(created=created, size=1024, tags=tags, labels={})
+            if len(entry) > 2 and entry[2] is not None:
+                record['parent'] = identities[entry[2]]
+            return 0, json.dumps(record)
         return runner, removed
 
     def test_tagged_unused_old_generation_is_selected_and_removed(self):
@@ -587,6 +591,25 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result['status'], 'skipped')
         self.assertEqual(removed, [])
         self.assertEqual(result['strategies'][0]['candidate_count'], 0)
+
+    def test_image_with_dependent_child_is_never_selected(self):
+        # Docker refuses a by-ID removal without force when another image
+        # was built from the candidate ("image has dependent child
+        # images"), and a refused removal is an unconfirmed dispatch, so
+        # a parent image stays while any child exists -- even a dangling
+        # parent of a dangling child.  The child itself, once it is the
+        # oldest generation with no children of its own, stays eligible.
+        runner, removed = self.image_fixture({
+            'a': ('2020-01-01T00:00:00Z', ['app:v1']),
+            'b': ('2020-06-01T00:00:00Z', ['app:v2'], 'a'),
+            'c': ('2020-12-01T00:00:00Z', ['app:v3']),
+            'd': ('2020-01-01T00:00:00Z', []),
+            'e': ('2020-06-01T00:00:00Z', [], 'd'),
+        })
+        self.tool.runner = runner
+        result = self.tool.execute('run', ['docker-images'], True)
+        self.assertEqual(removed, ['sha256:' + 'e' * 64])
+        self.assertEqual(result['strategies'][0]['attempted_count'], 1)
 
     def test_image_inventory_bound_is_the_tool_limit_not_the_old_dangling_cap(self):
         # The pre-HH-242 cap of 100 bounded only the dangling subset; the
