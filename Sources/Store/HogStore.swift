@@ -714,8 +714,8 @@ final class HogStore: ObservableObject {
         lastProcesses = snapshot.processes
         lastGroups = groups
         liveRows = buildLiveRows(snapshot.processes, groups: groups)
-        liveCPURows = buildLiveRows(snapshot.processes, groups: groups, order: .cpu, ascending: false)
-        liveMemoryRows = buildLiveRows(snapshot.processes, groups: groups, order: .memory, ascending: false)
+        liveCPURows = buildLiveRows(snapshot.processes, groups: groups, order: .cpu, ascending: false, authoritative: true)
+        liveMemoryRows = buildLiveRows(snapshot.processes, groups: groups, order: .memory, ascending: false, authoritative: true)
         if window == .now { rows = liveRows }
 
         if alertsEnabled {
@@ -909,12 +909,17 @@ final class HogStore: ObservableObject {
     /// displayed rows while the Mac's own sort stays untouched.
     /// A CPU-ranked build ignores that order, keeps only the heaviest few,
     /// and answers "who is burning the most CPU in this sample".
-    private func buildLiveRows(_ processes: [ProcessSample], groups: [Grouping.Group], order: HogSort, ascending: Bool, cpuRanked: Bool = false) -> [HogRow] {
+    private func buildLiveRows(_ processes: [ProcessSample], groups: [Grouping.Group], order: HogSort, ascending: Bool, cpuRanked: Bool = false, authoritative: Bool = false) -> [HogRow] {
         if grouping == .processes {
             // Sorted before truncation, so the top 25 really are the top 25.
+            // An authoritative build orders by the raw metric, so the
+            // bucketed near-tie ordering used for display can never push
+            // the true leader out of a shortlist at the cutoff (Kody, HH#437).
             let ordered = cpuRanked
                 ? processes.sorted { $0.cpuPercent > $1.cpuPercent }
-                : processes.sorted { processOrderDescending($0, $1, order: order) }
+                : authoritative
+                    ? processes.sorted { processOrderRaw($0, $1, order: order) }
+                    : processes.sorted { processOrderDescending($0, $1, order: order) }
             let top = ordered.prefix(cpuRanked ? Self.runawayHogLimit : Self.rowLimit)
             let ranked = !cpuRanked && ascending ? Array(top.reversed()) : Array(top)
             let metadata = resolver.resolve(ranked.map(\.key), samples: samples)
@@ -944,7 +949,9 @@ final class HogStore: ObservableObject {
 
         let orderedGroups = cpuRanked
             ? groups.sorted { $0.cpuPercent > $1.cpuPercent }
-            : groups.sorted { groupOrderDescending($0, $1, order: order) }
+            : authoritative
+                ? groups.sorted { groupOrderRaw($0, $1, order: order) }
+                : groups.sorted { groupOrderDescending($0, $1, order: order) }
         let top = orderedGroups.prefix(cpuRanked ? Self.runawayHogLimit : Self.rowLimit)
         let ranked = !cpuRanked && ascending ? Array(top.reversed()) : Array(top)
         let anchors = ranked.map(Self.anchorKey)
@@ -1004,6 +1011,42 @@ final class HogStore: ObservableObject {
         return a.key.startTime < b.key.startTime
     }
 
+    /// Raw-metric order for the authoritative shortlists: the true
+    /// leader always ranks first, because no bucketing rounds its
+    /// reading into a tie that the other metric then breaks.  The
+    /// stable tail matches the display order's, so equal rows keep a
+    /// deterministic order.
+    private func processOrderRaw(_ a: ProcessSample, _ b: ProcessSample, order: HogSort) -> Bool {
+        let aCpu = a.cpuPercent.isFinite ? a.cpuPercent : 0
+        let bCpu = b.cpuPercent.isFinite ? b.cpuPercent : 0
+        if order == .memory {
+            if a.footprintBytes != b.footprintBytes { return a.footprintBytes > b.footprintBytes }
+            if aCpu != bCpu { return aCpu > bCpu }
+        } else {
+            if aCpu != bCpu { return aCpu > bCpu }
+            if a.footprintBytes != b.footprintBytes { return a.footprintBytes > b.footprintBytes }
+        }
+        let nameOrder = a.name.localizedStandardCompare(b.name)
+        if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+        if a.key.pid != b.key.pid { return a.key.pid < b.key.pid }
+        return a.key.startTime < b.key.startTime
+    }
+
+    private func groupOrderRaw(_ a: Grouping.Group, _ b: Grouping.Group, order: HogSort) -> Bool {
+        let aCpu = a.cpuPercent.isFinite ? a.cpuPercent : 0
+        let bCpu = b.cpuPercent.isFinite ? b.cpuPercent : 0
+        if order == .memory {
+            if a.memoryBytes != b.memoryBytes { return a.memoryBytes > b.memoryBytes }
+            if aCpu != bCpu { return aCpu > bCpu }
+        } else {
+            if aCpu != bCpu { return aCpu > bCpu }
+            if a.memoryBytes != b.memoryBytes { return a.memoryBytes > b.memoryBytes }
+        }
+        let nameOrder = a.name.localizedStandardCompare(b.name)
+        if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
+        return a.key < b.key
+    }
+
     private func groupOrderDescending(_ a: Grouping.Group, _ b: Grouping.Group, order: HogSort) -> Bool {
         if let order = resourceOrder(a.cpuPercent, a.memoryBytes, b.cpuPercent, b.memoryBytes, order: order) {
             return order
@@ -1047,8 +1090,8 @@ final class HogStore: ObservableObject {
             historyError = nil
             if !lastProcesses.isEmpty {
                 liveRows = buildLiveRows(lastProcesses, groups: lastGroups)
-                liveCPURows = buildLiveRows(lastProcesses, groups: lastGroups, order: .cpu, ascending: false)
-                liveMemoryRows = buildLiveRows(lastProcesses, groups: lastGroups, order: .memory, ascending: false)
+                liveCPURows = buildLiveRows(lastProcesses, groups: lastGroups, order: .cpu, ascending: false, authoritative: true)
+                liveMemoryRows = buildLiveRows(lastProcesses, groups: lastGroups, order: .memory, ascending: false, authoritative: true)
             }
             rows = liveRows
             publishCompanion()
