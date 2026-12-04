@@ -226,14 +226,15 @@ struct CompanionRootView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Menu {
-                            Button("Connect Remotely…", systemImage: "network") {
-                                model.remoteHostDraft = model.saved?.remoteHost ?? ""
-                                model.remotePortDraft = "\(model.saved?.remotePort ?? 24240)"
-                                model.remoteTokenDraft = model.saved?.token ?? ""
-                                model.remoteNameDraft = model.saved?.name ?? ""
-                                model.remoteConnectError = nil
-                                model.isRemoteSheetPresented = true
+                        Button(action: model.presentRemoteConnect) {
+                            Image(systemName: "network.badge.shield.half.filled")
+                        }
+                        .accessibilityLabel("Connect Remotely")
+                    }
+                    if model.saved != nil {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button { model.showForgetConfirm = true } label: {
+                                Image(systemName: "link")
                             }
                             if model.saved != nil {
                                 Button("Forget Mac…", systemImage: "link.badge.minus", role: .destructive) {
@@ -303,13 +304,13 @@ struct CompanionRootView: View {
             MacListView(model: model)
         case .offline:
             StatusPage(
-                title: "Mac Offline or Not Found",
-                message: offlineDetail(status: model.statusLine),
+                title: model.remotePairingRequired ? "Pair Your Mac Again" : "Mac Offline or Not Found",
+                message: model.remotePairingRequired
+                    ? "Use the current pairing code from Hog Hunter Settings, or approve this iPhone on the Mac."
+                    : offlineDetail(status: model.statusLine),
                 isOnWiFi: model.isOnWiFi,
-                onRemoteConnect: {
-                    model.remoteConnectError = nil
-                    model.isRemoteSheetPresented = true
-                },
+                remoteConnectTitle: model.remotePairingRequired ? "Reconnect by Address…" : "Connect by Tailscale or Address…",
+                onRemoteConnect: model.presentRemoteConnect,
                 onDemoMode: {
                     model.enterDemoMode()
                 }
@@ -319,10 +320,7 @@ struct CompanionRootView: View {
                 title: "Looking for Your Mac",
                 message: "Open Hog Hunter on your Mac, then turn on Share With iPhone in Settings.\u{00A0} Both devices need the same Wi-Fi, or Tailscale.\u{00A0} Away from Wi-Fi?\u{00A0} Enter your Mac's Tailscale name or address.",
                 isOnWiFi: model.isOnWiFi,
-                onRemoteConnect: {
-                    model.remoteConnectError = nil
-                    model.isRemoteSheetPresented = true
-                },
+                onRemoteConnect: model.presentRemoteConnect,
                 onDemoMode: {
                     model.enterDemoMode()
                 }
@@ -390,6 +388,7 @@ private struct StatusPage: View {
     let title: String
     let message: String
     var isOnWiFi: Bool = true
+    var remoteConnectTitle = "Connect by Tailscale or Address…"
     var onRemoteConnect: (() -> Void)? = nil
     var onDemoMode: (() -> Void)? = nil
 
@@ -424,7 +423,7 @@ private struct StatusPage: View {
                 VStack(spacing: 10) {
                     if let onRemoteConnect {
                         Button(action: onRemoteConnect) {
-                            Label("Connect by Tailscale or Address…", systemImage: "network")
+                            Label(remoteConnectTitle, systemImage: "network")
                                 .font(.subheadline.weight(.semibold))
                         }
                         .buttonStyle(.borderedProminent)
@@ -470,10 +469,7 @@ private struct MacListView: View {
             }
 
             Section {
-                Button {
-                    model.remoteConnectError = nil
-                    model.isRemoteSheetPresented = true
-                } label: {
+                Button(action: model.presentRemoteConnect) {
                     Label("Connect by Tailscale or Address…", systemImage: "network")
                 }
             }
@@ -484,10 +480,7 @@ private struct MacListView: View {
                     title: "Looking for Your Mac",
                     message: "Open Hog Hunter on your Mac, then turn on Share With iPhone in Settings.",
                     isOnWiFi: model.isOnWiFi,
-                    onRemoteConnect: {
-                        model.remoteConnectError = nil
-                        model.isRemoteSheetPresented = true
-                    },
+                    onRemoteConnect: model.presentRemoteConnect,
                     onDemoMode: {
                         model.enterDemoMode()
                     }
@@ -673,6 +666,16 @@ struct DashboardView: View {
         pendingQuitRow = row
         isForceQuit = force
         showQuitConfirm = true
+    }
+
+    private func macIssuesAreCurrent(at date: Date) -> Bool {
+        model.isDemoMode || CompanionFreshness.state(
+            sampledAt: snapshot.sampledAt,
+            lastSuccessfulRefresh: model.lastSuccessfulRefresh,
+            now: date,
+            sampleInterval: snapshot.settings?.backgroundRefreshInterval,
+            throttledUntil: model.snapshotRetryAvailableAt
+        ) == .live
     }
 
     /// Whether a Flagged Issue may show its button: the opt-in its action needs
@@ -924,6 +927,7 @@ struct DashboardView: View {
                     // Overview is where "is anything wrong?" gets asked
                     // first, so the verdict for both machines leads it.
                     FlaggedIssuesSection(snapshot: snapshot, scope: .all,
+                                          macReadingIsCurrent: macIssuesAreCurrent,
                                           canAct: issueActionAllowed, onAction: performIssueAction)
 
                     overviewHostShortcuts
@@ -943,6 +947,7 @@ struct DashboardView: View {
                     // the pane where quit and tame live.
                     if macPane == .activity {
                         FlaggedIssuesSection(snapshot: snapshot, scope: .mac,
+                                          macReadingIsCurrent: macIssuesAreCurrent,
                                           canAct: issueActionAllowed, onAction: performIssueAction)
                     }
 
@@ -1190,7 +1195,18 @@ struct DashboardView: View {
         VStack(spacing: 0) {
             ServerSectionPicker(snapshot: snapshot, selection: serverSectionSelection)
             List {
+                if !model.isDemoMode {
+                    Section {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Mac Connection")
+                                .font(.subheadline.weight(.semibold))
+                            macLinkFreshness
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
+                }
                 FlaggedIssuesSection(snapshot: snapshot, scope: .server,
+                                      macReadingIsCurrent: macIssuesAreCurrent,
                                       canAct: issueActionAllowed, onAction: performIssueAction)
                 ServerTabContent(snapshot: snapshot, model: model, section: selectedServerSection)
             }
@@ -1231,20 +1247,7 @@ struct DashboardView: View {
                     Text("\(snapshot.window) · \(snapshot.grouping) · \(snapshot.cpuScale)")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    if !model.isDemoMode {
-                        TimelineView(.periodic(from: Date(), by: 1)) { context in
-                            Text(CompanionFreshness.freshnessText(sampledAt: snapshot.sampledAt, lastSuccessfulRefresh: model.lastSuccessfulRefresh, now: context.date, throttledUntil: model.snapshotRetryAvailableAt))
-                                .font(.caption)
-                                .foregroundStyle(CompanionFreshness.state(sampledAt: snapshot.sampledAt, lastSuccessfulRefresh: model.lastSuccessfulRefresh, now: context.date, throttledUntil: model.snapshotRetryAvailableAt) == .live ? Color.secondary : Color.orange)
-                                .accessibilityLabel(CompanionFreshness.freshnessText(sampledAt: snapshot.sampledAt, lastSuccessfulRefresh: model.lastSuccessfulRefresh, now: context.date, throttledUntil: model.snapshotRetryAvailableAt))
-                            if let wait = CompanionFreshness.countdownText(remainingSeconds: model.snapshotRetryRemaining(now: context.date)) {
-                                Text(wait)
-                                    .font(.caption)
-                                    .foregroundStyle(Color.orange)
-                                    .accessibilityLabel(wait)
-                            }
-                        }
-                    }
+                    if !model.isDemoMode { macLinkFreshness }
                 }
                 Spacer()
                 if model.saved?.remoteHost != nil {
@@ -1259,6 +1262,26 @@ struct DashboardView: View {
                 }
             }
             .accessibilityElement(children: .combine)
+        }
+    }
+
+    private var macLinkFreshness: some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { context in
+            let date = context.date
+            Text(CompanionFreshness.freshnessText(
+                sampledAt: snapshot.sampledAt,
+                lastSuccessfulRefresh: model.lastSuccessfulRefresh,
+                now: date,
+                sampleInterval: snapshot.settings?.backgroundRefreshInterval,
+                throttledUntil: model.snapshotRetryAvailableAt
+            ))
+            .font(.caption)
+            .foregroundStyle(macIssuesAreCurrent(at: date) ? Color.secondary : Color.orange)
+            if let wait = CompanionFreshness.countdownText(remainingSeconds: model.snapshotRetryRemaining(now: date)) {
+                Text(wait)
+                    .font(.caption)
+                    .foregroundStyle(Color.orange)
+            }
         }
     }
 
@@ -2681,7 +2704,7 @@ struct RemoteConnectSheet: View {
                         .textContentType(.URL)
 
                     LabeledContent("Port") {
-                        TextField("\(CompanionModel.defaultPort)", text: $model.remotePortDraft)
+                        TextField("\(model.remoteUseTLS ? 443 : CompanionModel.defaultPort)", text: $model.remotePortDraft)
                             .keyboardType(.numberPad)
                             .multilineTextAlignment(.trailing)
                             .font(.body.monospacedDigit())
@@ -2695,7 +2718,8 @@ struct RemoteConnectSheet: View {
                 }
 
                 Section {
-                    TextField("Leave Blank to Approve on Mac", text: $model.remoteTokenDraft)
+                    SecureField("Leave Blank to Approve on Mac", text: $model.remoteCodeDraft)
+                        .accessibilityLabel("Pairing Code")
                         .textInputAutocapitalization(.characters)
                         .autocorrectionDisabled()
                         .font(.system(.body, design: .monospaced))
@@ -2723,21 +2747,30 @@ struct RemoteConnectSheet: View {
                 }
 
                 Section {
-                    Button {
-                        model.startRemoteConnect()
-                    } label: {
-                        HStack {
-                            Spacer()
-                            if model.isConnectingRemote {
-                                ProgressView()
-                                    .padding(.trailing, 6)
+                    TimelineView(.periodic(from: Date(), by: 1)) { context in
+                        let retrySeconds = model.codeRetryRemaining(now: context.date)
+                        Button {
+                            model.startRemoteConnect()
+                        } label: {
+                            HStack {
+                                Spacer()
+                                if model.isConnectingRemote {
+                                    ProgressView()
+                                        .padding(.trailing, 6)
+                                }
+                                Text(model.isWaitingForApproval ? "Waiting for Mac…" : (model.isConnectingRemote ? "Connecting…" : "Connect to Mac"))
+                                    .font(.body.weight(.semibold))
+                                Spacer()
                             }
-                            Text(model.isWaitingForApproval ? "Waiting for Mac…" : (model.isConnectingRemote ? "Connecting…" : "Connect to Mac"))
-                                .font(.body.weight(.semibold))
-                            Spacer()
+                        }
+                        .disabled(model.isConnectingRemote || retrySeconds > 0 ||
+                                  model.remoteHostDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if let countdown = CompanionFreshness.countdownText(remainingSeconds: retrySeconds) {
+                            Text(countdown)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                     }
-                    .disabled(model.isConnectingRemote || model.remoteHostDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .navigationTitle("Connect by Address")
