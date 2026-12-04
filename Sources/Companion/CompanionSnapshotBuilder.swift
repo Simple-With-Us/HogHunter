@@ -40,6 +40,8 @@ enum CompanionSnapshotBuilder {
         scale: CpuScale,
         pulse: MachinePulse,
         rows: [HogRow],
+        cpuRows: [HogRow]? = nil,
+        memoryRows: [HogRow]? = nil,
         storage: CompanionStorageSummary? = nil,
         network: [CompanionNetworkRow]? = nil,
         networkNote: String? = nil,
@@ -80,27 +82,9 @@ enum CompanionSnapshotBuilder {
                 isCharging: pulse.isCharging,
                 powerSource: pulse.powerSource
             ),
-            rows: rows.map { row in
-                let display = displayedCPU(row.cpuPercent, scale: scale, coreCount: cores)
-                let severity = Severity.forProcessCpu(display, scale: scale, coreCount: cores)
-                return CompanionRow(
-                    id: row.id,
-                    name: row.name,
-                    detail: row.detail,
-                    cpuText: HogFormat.cpu(row.cpuPercent, scale: scale, coreCount: cores),
-                    memoryText: HogFormat.memory(row.memoryBytes),
-                    severity: severityName(severity),
-                    isApp: row.isApp,
-                    cpuPercent: row.cpuPercent,
-                    memoryBytes: row.memoryBytes,
-                    pid: row.keys.first?.pid,
-                    canQuit: row.canQuit,
-                    quitBlockReason: row.quitBlockReason,
-                    isTamed: row.isTamed,
-                    isSleepBlocker: row.isSleepBlocker,
-                    canTame: row.canTame
-                )
-            },
+            rows: rows.map { companionRow($0, scale: scale, cores: cores) },
+            cpuRows: cpuRows?.map { companionRow($0, scale: scale, cores: cores) },
+            memoryRows: memoryRows?.map { companionRow($0, scale: scale, cores: cores) },
             storage: storage ?? currentStorageSummary(),
             network: network,
             networkNote: networkNote,
@@ -113,6 +97,31 @@ enum CompanionSnapshotBuilder {
             settings: settings,
             remoteMaintainAllowed: remoteMaintainAllowed,
             maintain: maintain
+        )
+    }
+
+    /// One Mac row in the phone's shape.  Shared by the active rows and both
+    /// authoritative shortlists, so a row carries the same readings and the
+    /// same action flags in every list it appears in.
+    private static func companionRow(_ row: HogRow, scale: CpuScale, cores: Int) -> CompanionRow {
+        let display = displayedCPU(row.cpuPercent, scale: scale, coreCount: cores)
+        let severity = Severity.forProcessCpu(display, scale: scale, coreCount: cores)
+        return CompanionRow(
+            id: row.id,
+            name: row.name,
+            detail: row.detail,
+            cpuText: HogFormat.cpu(row.cpuPercent, scale: scale, coreCount: cores),
+            memoryText: HogFormat.memory(row.memoryBytes),
+            severity: severityName(severity),
+            isApp: row.isApp,
+            cpuPercent: row.cpuPercent,
+            memoryBytes: row.memoryBytes,
+            pid: row.keys.first?.pid,
+            canQuit: row.canQuit,
+            quitBlockReason: row.quitBlockReason,
+            isTamed: row.isTamed,
+            isSleepBlocker: row.isSleepBlocker,
+            canTame: row.canTame
         )
     }
 

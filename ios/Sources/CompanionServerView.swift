@@ -272,6 +272,9 @@ struct ServerTabContent: View {
     /// The screenshot lane's flag.  The rows are far down a lazy list, so the
     /// frame's confirmation hangs off the top card instead.
     @State private var previewProcess: PendingServerProcessAction?
+    /// The same ranking preference the process sections render with, so
+    /// the preview confirmation targets a row from the list on screen.
+    @AppStorage(ServerProcessRankingPicker.storageKey) private var processRanking = CompanionServerProcess.Ranking.cpu
 
     static let optInNote = "Server status on iPhone is off.\u{00A0} Turn on Allow iPhone to See Server Status in Hog Hunter Settings > iPhone on your Mac."
     static let linkNote = "Server status is on, but it reaches only a phone paired with its own token on your local network or Tailscale.\u{00A0} Connect that way, or pair this phone again, to see it."
@@ -355,7 +358,7 @@ struct ServerTabContent: View {
             .modifier(ServerProcessConfirmation(pending: $previewProcess, host: server?.host, model: model))
             .onAppear {
                 guard ProcessInfo.processInfo.arguments.contains("-HogHunterServerConfirm"), previewProcess == nil,
-                      let row = server?.processes?.first else { return }
+                      let row = server?.processes(for: processRanking)?.first else { return }
                 previewProcess = PendingServerProcessAction(row: row, action: "quit")
             }
         } header: {
@@ -709,7 +712,7 @@ private struct ServerReadings: View {
 
     @ViewBuilder
     private var processesSection: some View {
-        if let processes = server.processes {
+        if let processes = server.processes(for: processRanking) {
             Section("Top Server Processes") {
                 if processes.isEmpty {
                     Text("No processes in the server's latest reading.")
@@ -948,7 +951,7 @@ struct ServerOverviewActivity: View {
     @AppStorage(ServerProcessRankingPicker.storageKey) private var processRanking = CompanionServerProcess.Ranking.cpu
 
     var body: some View {
-        if let processes = server.processes, !processes.isEmpty {
+        if let processes = server.processes(for: processRanking), !processes.isEmpty {
             let ranked = processRanking.ranked(processes)
             Section("Server Top Activity") {
                 ServerProcessRankingPicker(title: "Rank Server Activity By", ranking: $processRanking)

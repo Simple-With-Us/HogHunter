@@ -899,6 +899,14 @@ struct CompanionSnapshot: Codable, Equatable {
     var cpuScale: String
     var pulse: CompanionPulse
     var rows: [CompanionRow]
+    /// The authoritative top rows by CPU from the same sample, window and
+    /// grouping as `rows` (HH-255).  `rows` keeps the Mac's active sort, so
+    /// it can omit the true leader in the other metric; a current phone
+    /// ranks within this shortlist when the person picks CPU locally.
+    /// Nil from an older Mac, and the phone then ranks `rows` as before.
+    var cpuRows: [CompanionRow]? = nil
+    /// The same authoritative shortlist by Memory.  Nil from an older Mac.
+    var memoryRows: [CompanionRow]? = nil
     var storage: CompanionStorageSummary? = nil
     var network: [CompanionNetworkRow]? = nil
     /// Why `network` is empty ("still looking", "lsof denied"), so the phone
@@ -1516,6 +1524,12 @@ struct CompanionServerStatus: Codable, Equatable, Sendable {
     /// The busiest processes.  `processCount` is how many the server listed,
     /// which can be more than travel here.
     var processes: [CompanionServerProcess]? = nil
+    /// The authoritative Memory shortlist from the same collector sample as
+    /// `processes` (HH-255): `processes` is the CPU shortlist, and a true
+    /// Memory leader outside it would otherwise be absent from the phone
+    /// entirely.  Nil from an older Mac, and the phone then ranks
+    /// `processes` for both choices as before.
+    var memoryProcesses: [CompanionServerProcess]? = nil
     var processCount: Int? = nil
     var workloads: [CompanionServerWorkload]? = nil
     /// The server's own maintenance record: the pressure gate its scheduled
@@ -1534,6 +1548,16 @@ struct CompanionServerStatus: Codable, Equatable, Sendable {
         case .noReading, nil: return .noReading
         case .error: return .error
         case .stale, .ok: return Self.readingState(generatedAt: generatedAt, now: now)
+        }
+    }
+
+    /// The sample to rank for one choice: the Memory shortlist when the
+    /// person picks Memory and the Mac sent one, the CPU shortlist
+    /// (`processes`) otherwise.
+    func processes(for ranking: CompanionServerProcess.Ranking) -> [CompanionServerProcess]? {
+        switch ranking {
+        case .cpu: return processes
+        case .memory: return memoryProcesses ?? processes
         }
     }
 
@@ -1894,6 +1918,36 @@ extension CompanionSnapshot {
         )
         return copy
     }
+
+    /// Every Mac row this snapshot advertises: the active rows plus both
+    /// authoritative shortlists, first occurrence winning.  Actions and
+    /// Flagged Issue lookups resolve only against this set.
+    var advertisedRows: [CompanionRow] {
+        var seen = Set<String>()
+        return (rows + (cpuRows ?? []) + (memoryRows ?? [])).filter { seen.insert($0.id).inserted }
+    }
+
+    /// The rows to rank for one local choice: the authoritative shortlist
+    /// for that metric when the Mac sent one, otherwise the active rows an
+    /// older Mac sent.  The ranking itself is the existing total order, so
+    /// the local choice works the same with Edit off.
+    /// The authoritative shortlist for one metric, or the active rows
+    /// when the Mac sent no usable shortlist for it.  An empty shortlist
+    /// counts as no shortlist: a history aggregate that returned nothing
+    /// (a read or prepare failure on the Mac) must not hide the active
+    /// rows the Mac is showing.
+    func shortlistRows(memoryFirst: Bool) -> [CompanionRow] {
+        let shortlist = memoryFirst ? memoryRows : cpuRows
+        return shortlist?.isEmpty == false ? shortlist! : rows
+    }
+
+    func macActivityRows(memoryFirst: Bool) -> [CompanionRow] {
+        if memoryFirst {
+            return shortlistRows(memoryFirst: true).rankedByMemory()
+        }
+        return shortlistRows(memoryFirst: false).rankedByActivity()
+    }
+
 }
 
 enum CompanionJSON {
