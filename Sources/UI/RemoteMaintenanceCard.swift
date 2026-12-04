@@ -119,40 +119,28 @@ struct RemoteMaintenanceCard: View {
     /// for this Mac: the schedule's gate and the last finished runs.  Counts
     /// and measured bytes only; the audit never sends paths or names here.
     @ViewBuilder private var serverHistory: some View {
-        if let maintenance = vps.snapshot?.maintenance {
-            if let thresholds = maintenance.thresholds {
-                Text("The server's own schedule wakes at \(Int(thresholds.usedPercentAtOrAbove))% used or \(HogFormat.memory(UInt64(max(0, thresholds.freeBytesAtOrBelow)))) free.")
-                    .foregroundStyle(.secondary)
-            }
-            let runs = maintenance.history ?? []
+        let maintenance = vps.snapshot?.maintenance.map(CompanionServerStatusBuilder.maintenance)
+        if let percent = maintenance?.thresholdUsedPercent, let free = maintenance?.thresholdFreeBytes {
+            Text("The server's own schedule wakes at \(Int(percent))% used or \(HogFormat.memory(UInt64(max(0, free)))) free.")
+                .foregroundStyle(.secondary)
+        }
+        if let runs = maintenance?.history {
             if runs.isEmpty {
-                Text("No finished server maintenance runs yet.").foregroundStyle(.secondary)
+                Text("No finished server maintenance yet.").foregroundStyle(.secondary)
             } else {
-                Text("Last Runs on the Server").font(.system(size: 11, weight: .semibold))
+                Text("Recent Server Maintenance").font(.system(size: 11, weight: .semibold))
                 ForEach(Array(runs.prefix(5).enumerated()), id: \.offset) { _, run in
                     HStack(alignment: .firstTextBaseline) {
-                        Text(run.finishedAtDate.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Time unknown")
+                        Text(run.finishedAt.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Time Unknown")
                         Spacer()
-                        Text(historyDetail(run))
+                        Text(run.historySummary)
                     }
                     .foregroundStyle(.secondary)
                 }
             }
         } else {
-            Text("The server has not published its maintenance history yet.").foregroundStyle(.secondary)
+            Text("Maintenance history is unavailable for this reading.").foregroundStyle(.secondary)
         }
-    }
-
-    private func historyDetail(_ run: VPSMaintenance.Run) -> String {
-        let mode = run.mode == "scheduled" ? "Scheduled" : "Run"
-        var parts = [mode, run.status.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? "Status unknown"]
-        if let delta = run.observedFreeDeltaBytes {
-            if delta > 0 { parts.append("\(HogFormat.memory(UInt64(max(0, delta)))) freed") }
-            else if delta < 0 { parts.append("space shrank") }
-        }
-        if let removed = run.removedCount, removed > 0 { parts.append("\(removed) removed") }
-        else if let candidates = run.candidateCount, candidates > 0 { parts.append("\(candidates) eligible") }
-        return parts.joined(separator: " · ")
     }
 
     private func signedBytes(_ bytes: Int64) -> String {
