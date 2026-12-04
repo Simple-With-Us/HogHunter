@@ -114,6 +114,7 @@ final class CompanionModel {
     /// understand.  The banner, not a silent decode, answers a version the
     /// phone has never seen.
     private func adoptSnapshot(_ fetched: CompanionSnapshot) {
+        lastSuccessfulRefresh = Date()
         snapshot = fetched
         snapshotVersionMismatch = (fetched.version != CompanionService.version)
         // A fresh snapshot in hand retires any poll throttle, including one
@@ -216,12 +217,13 @@ final class CompanionModel {
     var isRemoteSheetPresented = false
     var showForgetConfirm = false
     var remoteHostDraft = ""
-    var remotePortDraft = "24240"
-    var remoteTokenDraft = ""
+    var remotePortDraft = ""
+    var remoteCodeDraft = ""
     var remoteNameDraft = ""
     var remoteUseTLS = false
     var remoteConnectError: String?
     var isConnectingRemote = false
+    private(set) var remotePairingRequired = false
 
     /// Whether this saved Mac or remote connection uses HTTPS/TLS.
     func isUsingTLS(for saved: SavedMac?) -> Bool {
@@ -354,21 +356,6 @@ final class CompanionModel {
         // Only a real cancel of the pairing sheet.  SwiftUI also calls this
         // when submitCode() flips phase to .live and the sheet dismisses.
         pairingDismissed = true
-        // A manual host is not in the Bonjour list, so reconcile would return
-        // without leaving the pairing sheet.
-        if let saved, CompanionReach.keepsManualHost(saved.remoteHost) {
-            if wasUnauthorized {
-                phase = .offline
-                statusLine = "The code for \(saved.name) no longer matches.\u{00A0} Reconnect to pair again."
-            } else if snapshot != nil {
-                phase = .live
-                statusLine = "\(saved.name) (Remote)"
-            } else {
-                phase = .offline
-                statusLine = "The Mac at \(saved.remoteHost ?? "that address") did not answer."
-            }
-            return
-        }
         if saved == nil {
             phase = discovered.isEmpty ? .looking : .choose
             statusLine = discovered.isEmpty
@@ -567,6 +554,8 @@ final class CompanionModel {
 
     func forget() {
         resetCleaner()
+        refreshGeneration += 1
+        remotePairingRequired = false
         if let peerID = saved?.peerID {
             CompanionKeychain.deleteToken(peerID: peerID)
         }
@@ -603,6 +592,10 @@ final class CompanionModel {
         resetCleaner()
         isDemoMode = false
         snapshot = nil
+        if remotePairingRequired {
+            phase = .offline
+            return
+        }
         // Only say "looking" when nothing is saved.  For a saved Mac that page
         // tells the person to open Hog Hunter and turn on Share With iPhone,
         // which is false: the Mac is still paired and the next poll refills
@@ -706,10 +699,8 @@ final class CompanionModel {
     /// wins here even while the local one is in use for everything else.  Nil
     /// when this phone has no way to reach the Mac over Tailscale.
     func serverControlEndpoint(for saved: SavedMac) -> NWEndpoint? {
-        if let host = saved.remoteHost, let port = NWEndpoint.Port(rawValue: UInt16(saved.remotePort ?? 24240)) {
-            let remote = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: port)
-            if CompanionPeer.isTailscaleEndpoint(remote, usesTLS: isUsingTLS(for: saved)) { return remote }
-        }
+        if let remote = manualEndpoint(for: saved),
+           CompanionPeer.isTailscaleEndpoint(remote, usesTLS: isUsingTLS(for: saved)) { return remote }
         guard let active = activeEndpoint(for: saved),
               CompanionPeer.isTailscaleEndpoint(active, usesTLS: isUsingTLS(for: saved)) else { return nil }
         return active
@@ -1260,10 +1251,14 @@ final class CompanionModel {
         if let mac = discovered.first(where: { $0.id == saved.peerID }) {
             return mac.endpoint
         }
-        if let host = saved.remoteHost, let port = NWEndpoint.Port(rawValue: UInt16(saved.remotePort ?? 24240)) {
-            return NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: port)
-        }
-        return nil
+        return manualEndpoint(for: saved)
+    }
+
+    private func manualEndpoint(for saved: SavedMac) -> NWEndpoint? {
+        guard let host = saved.remoteHost, CompanionReach.keepsManualHost(host),
+              let portNumber = UInt16(exactly: saved.remotePort ?? Self.defaultPort),
+              portNumber > 0, let port = NWEndpoint.Port(rawValue: portNumber) else { return nil }
+        return NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: port)
     }
 
     /// True when the active link is one the Mac takes controls on: the local
@@ -1286,8 +1281,19 @@ final class CompanionModel {
 
     private var remoteConnectTask: Task<Void, Never>?
 
+    func presentRemoteConnect() {
+        guard !isRemoteSheetPresented else { return }
+        remoteHostDraft = saved?.remoteHost ?? ""
+        remotePortDraft = saved?.remoteHost == nil ? "" : String(saved?.remotePort ?? Self.defaultPort)
+        remoteCodeDraft = ""
+        remoteNameDraft = saved?.name ?? ""
+        remoteUseTLS = saved?.remoteHost != nil && isUsingTLS(for: saved)
+        remoteConnectError = nil
+        isRemoteSheetPresented = true
+    }
+
     func startRemoteConnect() {
-        remoteConnectTask?.cancel()
+        guard remoteConnectTask == nil, codeRetryRemaining() == 0 else { return }
         remoteConnectTask = Task { [weak self] in
             await self?.connectRemote()
         }
@@ -1296,100 +1302,91 @@ final class CompanionModel {
     func cancelRemoteConnect() {
         remoteConnectTask?.cancel()
         remoteConnectTask = nil
+        remoteCodeDraft = ""
         isConnectingRemote = false
         isWaitingForApproval = false
     }
 
-    func connectRemote() async {
-        var rawHost = remoteHostDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !rawHost.isEmpty else {
-            remoteConnectError = "Enter a Tailscale MagicDNS name, IP address, or domain."
+    private func connectRemote() async {
+        guard !Task.isCancelled else { return }
+        let attempt = remoteConnectTask
+        defer {
+            if remoteConnectTask == attempt {
+                remoteConnectTask = nil
+                isConnectingRemote = false
+                isWaitingForApproval = false
+            }
+        }
+        let address: CompanionPeer.ManualAddress
+        do {
+            address = try CompanionPeer.parseManualAddress(
+                remoteHostDraft,
+                port: remotePortDraft,
+                useTLS: remoteUseTLS,
+                defaultPort: Self.defaultPort
+            )
+        } catch {
+            switch error {
+            case .invalidHost:
+                remoteConnectError = "Enter a Tailscale MagicDNS name, IP address, or domain."
+            case .invalidPort:
+                remoteConnectError = "Enter a port number from 1 to 65535."
+            }
             return
         }
-        var explicitTLS: Bool? = remoteUseTLS ? true : nil
-        if rawHost.lowercased().hasPrefix("https://") {
-            explicitTLS = true
-            rawHost = String(rawHost.dropFirst("https://".count))
-        } else if rawHost.lowercased().hasPrefix("http://") {
-            explicitTLS = false
-            rawHost = String(rawHost.dropFirst("http://".count))
-        }
-        if let slashIdx = rawHost.firstIndex(of: "/") {
-            rawHost = String(rawHost[..<slashIdx])
-        }
 
-        var resolvedPort = Int(remotePortDraft.trimmingCharacters(in: .whitespacesAndNewlines)) ?? (explicitTLS == true ? 443 : Self.defaultPort)
-        // A bare IPv6 literal keeps all its groups; it takes a port only in
-        // brackets (see `CompanionPeer.splitHostAndPort`).
-        let split = CompanionPeer.splitHostAndPort(rawHost)
-        let host = split.host
-        if let typedPort = split.port { resolvedPort = typedPort }
-        guard !host.isEmpty else {
-            remoteConnectError = "Enter a Tailscale MagicDNS name, IP address, or domain."
-            return
-        }
-        if resolvedPort == 443 {
-            explicitTLS = true
-        }
-
-        let rawDraft = remoteTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let typed = rawDraft.isEmpty ? "" : CompanionToken.normalizeCode(rawDraft)
-        guard typed.isEmpty || typed.count == 8 else {
+        let rawCode = remoteCodeDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = CompanionToken.normalizeCode(rawCode)
+        guard rawCode.isEmpty || code.count == 8 else {
             remoteConnectError = "The Pairing Code is 8 characters.\u{00A0} Leave it blank to approve on the Mac instead."
-            return
-        }
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(resolvedPort)) else {
-            remoteConnectError = "Invalid port number."
             return
         }
 
         isConnectingRemote = true
         remoteConnectError = nil
-        let previous = remoteConnectTask
-        defer {
-            isConnectingRemote = false
-            //  Only clear the handle if it is still the one this run installed.
-            //  A cancelled run that unwinds late must not nil out the live task
-            //  a later attempt is holding.
-            if remoteConnectTask == previous { remoteConnectTask = nil }
-        }
-
-        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: nwPort)
+        let host = address.host
+        let port = Int(address.port.rawValue)
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: address.port)
         do {
             let token: String
-            if typed.isEmpty {
+            if rawCode.isEmpty {
                 isWaitingForApproval = true
-                defer { isWaitingForApproval = false }
-                token = try await Self.approve(endpoint: endpoint, useTLS: explicitTLS)
+                token = try await Self.approve(endpoint: endpoint, useTLS: address.useTLS)
             } else {
-                token = try await Self.credential(forCode: typed, endpoint: endpoint, useTLS: explicitTLS)
+                token = try await Self.credential(forCode: code, endpoint: endpoint, useTLS: address.useTLS)
             }
             guard !Task.isCancelled else { return }
-            let fetched = try await Self.fetch(endpoint: endpoint, token: token, useTLS: explicitTLS)
+            isWaitingForApproval = false
+            let fetched = try await Self.fetch(endpoint: endpoint, token: token, useTLS: address.useTLS)
             guard !Task.isCancelled else { return }
             let trimmedName = remoteNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             let displayName = trimmedName.isEmpty ? fetched.hostName : trimmedName
-            let peerID = "remote-\(host):\(resolvedPort)"
-            saved = SavedMac(peerID: peerID, name: displayName, token: token, remoteHost: host, remotePort: resolvedPort, useTLS: explicitTLS)
+            let peerID = "remote-\(host):\(port)"
+            refreshGeneration += 1
+            saved = SavedMac(peerID: peerID, name: displayName, token: token, remoteHost: host, remotePort: port, useTLS: address.useTLS)
             persistSaved()
+            remotePairingRequired = false
             pairingDismissed = false
             codeFailure = nil
+            codeRetryAvailableAt = nil
+            snapshotRetryAvailableAt = nil
             adoptSnapshot(fetched)
             phase = .live
             statusLine = "\(displayName) (Remote)"
+            remoteCodeDraft = ""
             isRemoteSheetPresented = false
             storeSnapshotForWidgets(fetched)
-        } catch CompanionClientError.unauthorized {
-            remoteConnectError = "Pairing Code does not match this Mac."
-        } catch let error as CompanionClientError where error != .badResponse {
-            noteCodeThrottled(error)
-            remoteConnectError = Self.approvalMessage(for: error)
         } catch {
             guard !Task.isCancelled else { return }
-            if let hint = Self.transportHint(error) {
+            if let error = error as? CompanionClientError, error != .badResponse {
+                noteCodeThrottled(error)
+                remoteConnectError = error == .unauthorized
+                    ? "Pairing Code does not match this Mac."
+                    : Self.approvalMessage(for: error)
+            } else if let hint = Self.transportHint(error) {
                 remoteConnectError = hint
             } else {
-                remoteConnectError = "Could not reach \(host) on port \(resolvedPort).\u{00A0} Check that Hog Hunter is open on the Mac, Share With iPhone is on, and Tailscale or Cloudflare Tunnel is connected."
+                remoteConnectError = "Could not reach \(host) on port \(port).\u{00A0} Check that Hog Hunter is open on the Mac, Share With iPhone is on, and Tailscale or Cloudflare Tunnel is connected."
             }
         }
     }
@@ -1478,9 +1475,15 @@ final class CompanionModel {
             renewDemoServerIfNeeded()
             return
         }
+        // A rejected manual credential needs a new pairing. Continuing to
+        // send it while the form is open would use up the Mac's retry budget.
+        guard !remotePairingRequired else { return }
         guard let saved, let endpoint = activeEndpoint(for: saved) else {
-            if didBrowse, let saved, saved.remoteHost == nil, discovered.first(where: { $0.id == saved.peerID }) == nil {
-                if phase != .code(saved.peerID) {
+            if let saved, phase != .code(saved.peerID) {
+                if CompanionReach.keepsManualHost(saved.remoteHost) {
+                    phase = .offline
+                    statusLine = "Check the address and port for \(saved.name), then reconnect."
+                } else if didBrowse {
                     phase = .offline
                     statusLine = "Can't see \(saved.name) on this Wi-Fi."
                 }
@@ -1499,7 +1502,6 @@ final class CompanionModel {
             guard generation == refreshGeneration else { return }
             pairingDismissed = false
             codeFailure = nil
-            lastSuccessfulRefresh = Date()
             adoptSnapshot(fetched)
             phase = .live
             statusLine = saved.remoteHost != nil ? "\(saved.name) (Remote)" : saved.name
@@ -1508,7 +1510,10 @@ final class CompanionModel {
         } catch CompanionClientError.unauthorized {
             guard generation == refreshGeneration else { return }
             snapshot = nil
-            if pairingDismissed {
+            if CompanionReach.keepsManualHost(saved.remoteHost) {
+                remotePairingRequired = true
+                phase = .offline
+            } else if pairingDismissed {
                 // The user already cancelled this pairing attempt; the next
                 // poll must not re-present the sheet on every 401.
                 phase = .offline
