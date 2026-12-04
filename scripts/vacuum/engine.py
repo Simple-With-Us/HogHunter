@@ -168,6 +168,50 @@ def _subprocess_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProces
     return work.run_process(cmd, **kwargs)
 
 
+def _cut_reason(text: str, limit: int = 200) -> str:
+    """A step reason as the record keeps it: at most `limit` characters, cut at
+    a space rather than inside a word, and without a separator left dangling."""
+    if len(text) <= limit:
+        return text
+    cut = text[: limit + 1]
+    space = cut.rfind(" ")
+    if space <= 0:
+        return text[:limit]
+    return cut[:space].rstrip(" ;,:")
+
+
+def _lsof_report(report: dict[str, Any]) -> tuple[Optional[int], str]:
+    """What a hoghunter-clean report says about lsof: (StepResult.stuck_lsof, sentence for the reason).
+
+    HH-258: an lsof stuck on a filesystem that is not answering makes every
+    open-file check unavailable, and the cleaner then deletes nothing that
+    needed one.  The sentence uses the report's numbers only, never a path.  A
+    cleaner older than the keys, a run that never asked lsof (lsof_probed not
+    True), or one in which no lsof answered (lsof_answered not True, when the
+    report carries it) says nothing either way: (None, "")."""
+    if "lsof_wedged" not in report:
+        return None, ""
+    if report.get("lsof_wedged") is not True:
+        # Only a run in which lsof answered says lsof works.  A run with no
+        # candidate that needed an open-file check never asked, and a run
+        # whose every look timed out and was reaped asked and learned nothing;
+        # recording 0 for either would tell the alert that lsof works again
+        # while it may still be stuck.  `lsof_answered` says which, and a
+        # cleaner that predates it is read by `lsof_probed`.
+        if "lsof_answered" in report:
+            return (0, "") if report.get("lsof_answered") is True else (None, "")
+        return (0, "") if report.get("lsof_probed") is True else (None, "")
+    try:
+        stuck = int(report.get("stuck_lsof") or 0)
+    except (TypeError, ValueError):
+        stuck = 0
+    stuck = max(1, stuck)
+    return stuck, (
+        "open-file checks were unavailable because lsof is stuck on a filesystem that is not answering "
+        f"({stuck} stuck), so nothing needing that check was deleted"
+    )
+
+
 def _disk_free_bytes() -> int:
     """Free bytes on the data volume, or 0 when it cannot be measured.
 
@@ -267,6 +311,8 @@ class VacuumEngine:
         self._active_record = None
         self._step_freed = 0
         self._step_incomplete = False
+        # What the step's hoghunter-clean report said about lsof (StepResult.stuck_lsof).
+        self._step_stuck_lsof: Optional[int] = None
         # Called after every step with the run so far, so a tick the watchdog
         # kills still leaves a record of what it reclaimed.
         self._on_step = on_step
@@ -582,6 +628,7 @@ class VacuumEngine:
         started = self._monotonic()
         self._step_freed = 0
         self._step_incomplete = False
+        self._step_stuck_lsof = None
         if self._active_record is not None:
             self._active_record.current_step = step_id
             self._active_record.current_target = ""
@@ -592,13 +639,15 @@ class VacuumEngine:
             if result is None:
                 freed, reason, status = self._dispatch(step_id, pressure, band, sample, mode, dry_run)
                 result = StepResult(step_id, title, status, reason=reason, bytes_freed=freed,
-                                    incomplete=self._step_incomplete)
+                                    incomplete=self._step_incomplete, stuck_lsof=self._step_stuck_lsof)
         except work.BudgetExceeded as exc:
             result = StepResult(step_id, title, StepStatus.FAILED, reason=str(exc),
-                                bytes_freed=self._step_freed, incomplete=self._step_incomplete)
+                                bytes_freed=self._step_freed, incomplete=self._step_incomplete,
+                                stuck_lsof=self._step_stuck_lsof)
         except Exception as exc:  # noqa: BLE001 — step boundary; record failure
             result = StepResult(step_id, title, StepStatus.FAILED, reason=str(exc)[:200],
-                                bytes_freed=self._step_freed, incomplete=self._step_incomplete)
+                                bytes_freed=self._step_freed, incomplete=self._step_incomplete,
+                                stuck_lsof=self._step_stuck_lsof)
         result.duration_ms = self._elapsed_ms(started)
         if self._active_record is not None:
             self._active_record.steps.append(result)
@@ -1047,16 +1096,25 @@ class VacuumEngine:
                 reason += f"{lanes.format_size(measured)} measured"
         else:
             reason = f"band={band}: removed {applied} of {_plural(total, 'item')}, {lanes.format_size(freed)}"
-        if report.get("scan_truncated"):
-            reason += "; scan incomplete, unscanned remainder unknown"
-        if report.get("budget_exhausted"):
-            reason += f"; {int(report.get('remaining_count') or 0)} discovered candidates left for the next run"
-        self._step_incomplete = bool(report.get("scan_truncated") or report.get("budget_exhausted") or failed)
+        stuck_lsof, lsof_note = _lsof_report(report)
+        self._step_stuck_lsof = stuck_lsof
+        self._step_incomplete = bool(report.get("scan_truncated") or report.get("budget_exhausted") or failed
+                                     or lsof_note)
+        # Most telling first, so the cut keeps what matters: why this run
+        # deleted less than it found (lsof), then how many items failed (the
+        # only place that count is kept), then what was removed, then the rest.
+        clauses = [lsof_note] if lsof_note else []
         if failed:
-            reason += f"; {failed} could not be removed"
+            clauses.append(f"{failed} could not be removed")
+        clauses.append(reason)
+        if report.get("scan_truncated"):
+            clauses.append("scan incomplete, unscanned remainder unknown")
+        if report.get("budget_exhausted"):
+            clauses.append(f"{int(report.get('remaining_count') or 0)} discovered candidates left for the next run")
+        reason = _cut_reason("; ".join(clauses))
         if failed and not applied:
-            return 0, reason[:200], StepStatus.FAILED
-        return freed, reason[:200], StepStatus.RAN
+            return 0, reason, StepStatus.FAILED
+        return freed, reason, StepStatus.RAN
 
     def _cleanmymac_cli(self) -> tuple[int, str, StepStatus]:
         """Run the CleanMyMac CLI's non-interactive sweeps when installed.  Off by default: the CLI is MacPaw
