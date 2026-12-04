@@ -1323,7 +1323,11 @@ struct DashboardView: View {
     }
 
     private var overviewActivitySection: some View {
-        let rows = snapshot.macActivityRows(memoryFirst: macOverviewRanking == .memory)
+        // The same shortlist the visible list ranks, so the overview can
+        // never name a process the list cannot show; the overview's own
+        // ranking only reorders that shared set (Kody, HH#437).
+        let base = snapshot.shortlistRows(memoryFirst: sortOrder == .memory)
+        let rows = macOverviewRanking == .memory ? base.rankedByMemory() : base.rankedByActivity()
         return Section("Mac Top Activity") {
             if rows.isEmpty {
                 Text(snapshot.hasBaseline ? "Nothing is busy right now." : "Measuring…")
