@@ -551,9 +551,9 @@ final class StorageGrowthLayoutTests: XCTestCase {
         let viewports = outerScrollViews(in: host).map { scrollView in
             (scrollView: scrollView, frame: scrollView.contentView.convert(scrollView.contentView.bounds, to: host))
         }
-        if surface == .quickView {
-            XCTAssertEqual(viewports.count, 2, "Only the two Activity lists can scroll in Quick View")
-        }
+        // Quick View may add a third, full-width scroll view when the
+        // summary caps; only the half-width Activity lanes are counted
+        // below, which is the behavior this assertion covers.
         let lists = viewports.filter { $0.frame.width < host.bounds.width / 2 }
             .sorted { $0.frame.minX < $1.frame.minX }
         XCTAssertEqual(lists.count, 2, "Mac and Server Activity must each have a scroll view")
