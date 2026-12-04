@@ -39,6 +39,7 @@ struct FlaggedIssuesSection: View {
 
     let snapshot: CompanionSnapshot
     var scope: Scope = .all
+    let macReadingIsCurrent: (Date) -> Bool
     /// Whether this phone may offer an action now: its opt-in is on and this
     /// link is one the Mac takes controls on.  Off unless the caller says so.
     var canAct: (CompanionIssueAction) -> Bool = { _ in false }
@@ -63,12 +64,13 @@ struct FlaggedIssuesSection: View {
             if !rows.isEmpty || host == .mac || snapshot.server?.resolvedState() == .ok {
                 Section {
                     if rows.isEmpty {
-                        calmRow(title: host == .mac ? "Mac Is Calm" : "Server Is Calm", note: nil)
+                        currentStatusRow(title: host == .mac ? "Mac Is Calm" : "Server Is Calm",
+                                         note: nil, requiresCurrentServer: host == .server)
                     } else {
                         issueRows(rows)
                     }
                 } header: {
-                    Text(rows.isEmpty ? "Flagged Issues" : "Flagged Issues (\(rows.count))")
+                    issueHeading(count: rows.count)
                 }
             }
         }
@@ -100,23 +102,58 @@ struct FlaggedIssuesSection: View {
                             .foregroundStyle(.secondary)
                     }
                 case .allCalm:
-                    calmRow(title: "All Systems Calm", note: nil)
+                    currentStatusRow(title: "All Systems Calm", note: nil, requiresCurrentServer: true)
                 case .macCalmServerNotShown:
-                    calmRow(title: "Mac Is Calm", note: Self.macOnlyNote)
+                    currentStatusRow(title: "Mac Is Calm", note: Self.macOnlyNote)
                 case .macCalmServerUnknown:
-                    calmRow(title: "Mac Is Calm", note: "The server has no current reading, so it is not counted here.")
+                    currentStatusRow(title: "Mac Is Calm", note: Self.serverUnavailableNote)
                 }
             } header: {
                 if case .issues(let count, _) = summary {
-                    Text("Flagged Issues (\(count))")
+                    issueHeading(count: count)
                 } else {
-                    Text("Flagged Issues")
+                    issueHeading(count: 0)
                 }
             }
         }
     }
 
     private static let macOnlyNote = "These cover this Mac.\u{00A0} See the Server tab for how to include the server."
+    private static let serverUnavailableNote = "The server has no current reading."
+
+    private func issueHeading(count: Int) -> some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { context in
+            if count > 0 {
+                let title = macReadingIsCurrent(context.date) ? "Flagged Issues" : "Last Known Issues"
+                Text("\(title) (\(count))")
+            } else {
+                Text("Flagged Issues")
+            }
+        }
+    }
+
+    private func currentStatusRow(title: String, note: String?, requiresCurrentServer: Bool = false) -> some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { context in
+            if !macReadingIsCurrent(context.date) {
+                Label("Waiting for a Current Mac Reading", systemImage: "clock")
+                    .foregroundStyle(.secondary)
+            } else if requiresCurrentServer, !serverStatusCanSupportCalm(at: context.date) {
+                if scope == .server {
+                    Label("Waiting for a Current Server Reading", systemImage: "clock")
+                        .foregroundStyle(.secondary)
+                } else {
+                    calmRow(title: "Mac Is Calm", note: Self.serverUnavailableNote)
+                }
+            } else {
+                calmRow(title: title, note: note)
+            }
+        }
+    }
+
+    private func serverStatusCanSupportCalm(at date: Date) -> Bool {
+        let status = snapshot.server?.resolvedState(now: date)
+        return status == .ok || (scope == .all && status == .notConfigured)
+    }
 
     private func calmRow(title: String, note: String?) -> some View {
         HStack(alignment: .top, spacing: 8) {
@@ -235,6 +272,9 @@ struct ServerTabContent: View {
     /// The screenshot lane's flag.  The rows are far down a lazy list, so the
     /// frame's confirmation hangs off the top card instead.
     @State private var previewProcess: PendingServerProcessAction?
+    /// The same ranking preference the process sections render with, so
+    /// the preview confirmation targets a row from the list on screen.
+    @AppStorage(ServerProcessRankingPicker.storageKey) private var processRanking = CompanionServerProcess.Ranking.cpu
 
     static let optInNote = "Server status on iPhone is off.\u{00A0} Turn on Allow iPhone to See Server Status in Hog Hunter Settings > iPhone on your Mac."
     static let linkNote = "Server status is on, but it reaches only a phone paired with its own token on your local network or Tailscale.\u{00A0} Connect that way, or pair this phone again, to see it."
@@ -318,7 +358,7 @@ struct ServerTabContent: View {
             .modifier(ServerProcessConfirmation(pending: $previewProcess, host: server?.host, model: model))
             .onAppear {
                 guard ProcessInfo.processInfo.arguments.contains("-HogHunterServerConfirm"), previewProcess == nil,
-                      let row = server?.processes?.first else { return }
+                      let row = server?.processes(for: processRanking)?.first else { return }
                 previewProcess = PendingServerProcessAction(row: row, action: "quit")
             }
         } header: {
@@ -1275,48 +1315,41 @@ private struct ServerMaintenanceSection: View {
     /// its scheduled run uses and the last finished runs.  Counts and
     /// measured bytes only.
     @ViewBuilder private var serverHistory: some View {
-        if let maintenance = snapshot.server?.maintenance {
+        if let server = snapshot.server {
+            let maintenance = server.maintenance
             Section {
-                if let percent = maintenance.thresholdUsedPercent, let free = maintenance.thresholdFreeBytes {
+                if let percent = maintenance?.thresholdUsedPercent, let free = maintenance?.thresholdFreeBytes {
                     Text("The server's own schedule wakes at \(Int(percent))% used or \(Self.bytes(free)) free.")
                         .foregroundStyle(.secondary)
                 }
-                let runs = maintenance.history ?? []
-                if runs.isEmpty {
-                    Text("No finished server maintenance runs yet.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(Array(runs.prefix(5).enumerated()), id: \.offset) { _, run in
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(run.finishedAt.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Time unknown")
-                            Spacer()
-                            Text(Self.detail(run))
-                                .foregroundStyle(.secondary)
+                if let runs = maintenance?.history {
+                    if runs.isEmpty {
+                        Text("No finished server maintenance yet.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(Array(runs.prefix(5).enumerated()), id: \.offset) { _, run in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(run.historySummary)
+                                Text(run.finishedAt.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Time Unknown")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
+                } else {
+                    Text("Maintenance history is unavailable for this reading.")
+                        .foregroundStyle(.secondary)
                 }
             } header: {
-                Text("Recent Server Runs")
+                Text("Recent Server Maintenance")
             } footer: {
-                Text("The server records its own scheduled and manual maintenance.\u{00A0} Times follow this phone's clock.")
+                Text("The server records scans, plans, and runs.\u{00A0} Times follow this phone's clock.")
             }
         }
     }
 
     private static func bytes(_ value: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: max(0, value), countStyle: .memory)
-    }
-
-    private static func detail(_ run: CompanionServerMaintenanceRun) -> String {
-        let mode = run.mode == "scheduled" ? "Scheduled" : "Run"
-        var parts = [mode, run.status.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? "Status unknown"]
-        if let delta = run.observedFreeDeltaBytes {
-            if delta > 0 { parts.append("\(bytes(delta)) freed") }
-            else if delta < 0 { parts.append("space shrank") }
-        }
-        if let removed = run.removedCount, removed > 0 { parts.append("\(removed) removed") }
-        else if let candidates = run.candidateCount, candidates > 0 { parts.append("\(candidates) eligible") }
-        return parts.joined(separator: " · ")
     }
 
     private func run(acknowledged: Bool) {
