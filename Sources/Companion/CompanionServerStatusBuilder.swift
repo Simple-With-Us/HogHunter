@@ -107,7 +107,7 @@ enum CompanionServerStatusBuilder {
         CompanionServerMaintenance(
             thresholdUsedPercent: value.thresholds?.usedPercentAtOrAbove,
             thresholdFreeBytes: value.thresholds?.freeBytesAtOrBelow,
-            history: (value.history ?? []).prefix(CompanionServerMaintenance.historyLimit).map { run in
+            history: value.history?.prefix(CompanionServerMaintenance.historyLimit).map { run in
                 CompanionServerMaintenanceRun(
                     finishedAt: run.finishedAtDate,
                     mode: run.mode,
@@ -121,27 +121,25 @@ enum CompanionServerStatusBuilder {
     }
 
     /// The authoritative CPU shortlist from the collector's full sampled
-    /// rows (HH-255): strictly descending CPU, then Memory, then pid, so the
-    /// order is total and matches what the phone's ranking would choose.
+    /// rows (HH-255): strictly descending CPU, then the same `id`
+    /// tie-break the Mac's own server ranking (`ServerProcessRank.sorted`)
+    /// uses, so the phone and the Mac pick the same rows on a tie.
     static func cpuShortlist(_ processes: [VPSProcess]) -> [VPSProcess] {
         Array(processes.sorted { a, b in
             let aCpu = cpuReading(a), bCpu = cpuReading(b)
             if aCpu != bCpu { return aCpu > bCpu }
-            let aMem = memoryReading(a), bMem = memoryReading(b)
-            if aMem != bMem { return aMem > bMem }
-            return a.pid < b.pid
+            return a.id < b.id
         }.prefix(processLimit))
     }
 
     /// The authoritative Memory shortlist from the same sampled rows:
-    /// strictly descending Memory, then CPU, then pid.
+    /// strictly descending Memory, then the same `id` tie-break as the
+    /// CPU shortlist and the Mac's own server ranking.
     static func memoryShortlist(_ processes: [VPSProcess]) -> [VPSProcess] {
         Array(processes.sorted { a, b in
             let aMem = memoryReading(a), bMem = memoryReading(b)
             if aMem != bMem { return aMem > bMem }
-            let aCpu = cpuReading(a), bCpu = cpuReading(b)
-            if aCpu != bCpu { return aCpu > bCpu }
-            return a.pid < b.pid
+            return a.id < b.id
         }.prefix(processLimit))
     }
 
