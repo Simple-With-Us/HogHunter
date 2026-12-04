@@ -39,6 +39,7 @@ struct FlaggedIssuesSection: View {
 
     let snapshot: CompanionSnapshot
     var scope: Scope = .all
+    let macReadingIsCurrent: (Date) -> Bool
     /// Whether this phone may offer an action now: its opt-in is on and this
     /// link is one the Mac takes controls on.  Off unless the caller says so.
     var canAct: (CompanionIssueAction) -> Bool = { _ in false }
@@ -63,12 +64,13 @@ struct FlaggedIssuesSection: View {
             if !rows.isEmpty || host == .mac || snapshot.server?.resolvedState() == .ok {
                 Section {
                     if rows.isEmpty {
-                        calmRow(title: host == .mac ? "Mac Is Calm" : "Server Is Calm", note: nil)
+                        currentStatusRow(title: host == .mac ? "Mac Is Calm" : "Server Is Calm",
+                                         note: nil, requiresCurrentServer: host == .server)
                     } else {
                         issueRows(rows)
                     }
                 } header: {
-                    Text(rows.isEmpty ? "Flagged Issues" : "Flagged Issues (\(rows.count))")
+                    issueHeading(count: rows.count)
                 }
             }
         }
@@ -100,23 +102,58 @@ struct FlaggedIssuesSection: View {
                             .foregroundStyle(.secondary)
                     }
                 case .allCalm:
-                    calmRow(title: "All Systems Calm", note: nil)
+                    currentStatusRow(title: "All Systems Calm", note: nil, requiresCurrentServer: true)
                 case .macCalmServerNotShown:
-                    calmRow(title: "Mac Is Calm", note: Self.macOnlyNote)
+                    currentStatusRow(title: "Mac Is Calm", note: Self.macOnlyNote)
                 case .macCalmServerUnknown:
-                    calmRow(title: "Mac Is Calm", note: "The server has no current reading, so it is not counted here.")
+                    currentStatusRow(title: "Mac Is Calm", note: Self.serverUnavailableNote)
                 }
             } header: {
                 if case .issues(let count, _) = summary {
-                    Text("Flagged Issues (\(count))")
+                    issueHeading(count: count)
                 } else {
-                    Text("Flagged Issues")
+                    issueHeading(count: 0)
                 }
             }
         }
     }
 
     private static let macOnlyNote = "These cover this Mac.\u{00A0} See the Server tab for how to include the server."
+    private static let serverUnavailableNote = "The server has no current reading."
+
+    private func issueHeading(count: Int) -> some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { context in
+            if count > 0 {
+                let title = macReadingIsCurrent(context.date) ? "Flagged Issues" : "Last Known Issues"
+                Text("\(title) (\(count))")
+            } else {
+                Text("Flagged Issues")
+            }
+        }
+    }
+
+    private func currentStatusRow(title: String, note: String?, requiresCurrentServer: Bool = false) -> some View {
+        TimelineView(.periodic(from: Date(), by: 1)) { context in
+            if !macReadingIsCurrent(context.date) {
+                Label("Waiting for a Current Mac Reading", systemImage: "clock")
+                    .foregroundStyle(.secondary)
+            } else if requiresCurrentServer, !serverStatusCanSupportCalm(at: context.date) {
+                if scope == .server {
+                    Label("Waiting for a Current Server Reading", systemImage: "clock")
+                        .foregroundStyle(.secondary)
+                } else {
+                    calmRow(title: "Mac Is Calm", note: Self.serverUnavailableNote)
+                }
+            } else {
+                calmRow(title: title, note: note)
+            }
+        }
+    }
+
+    private func serverStatusCanSupportCalm(at date: Date) -> Bool {
+        let status = snapshot.server?.resolvedState(now: date)
+        return status == .ok || (scope == .all && status == .notConfigured)
+    }
 
     private func calmRow(title: String, note: String?) -> some View {
         HStack(alignment: .top, spacing: 8) {
@@ -1448,6 +1485,9 @@ private struct ServerCleanupSchedule: View {
                             runDetail(run)
                         }
                     }
+                } else {
+                    Text("Maintenance history is unavailable for this reading.")
+                        .foregroundStyle(.secondary)
                 }
             }
         }
