@@ -45,6 +45,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 import time
 import xml.parsers.expat
 from dataclasses import dataclass, field, asdict
@@ -395,6 +396,12 @@ class Candidate:
     refused: str = ""
     # The run has too little time left for this delete.  The next run retries.
     deferred: bool = False
+    # Set for a cache nested inside a /private/tmp folder (HH-258): the folders
+    # the scan saw from /private/tmp down to it (PinnedPath).  The delete then
+    # opens each of them without following a link, checks it is the same one,
+    # and deletes relative to the cache's parent, so a folder swapped for a
+    # link after the gates cannot carry the delete out of /private/tmp.
+    pinned: object = field(default=None, compare=False, repr=False)
 
     @property
     def mib(self) -> float:
@@ -404,6 +411,7 @@ class Candidate:
         d = asdict(self)
         d.pop("keep_verdict", None)
         d.pop("recheck", None)
+        d.pop("pinned", None)
         d["mib"] = round(self.mib, 1)
         return d
 
@@ -715,6 +723,198 @@ def apply_probe_timeout() -> float:
     return max(1.0, min(30.0, budget_left() * 0.1))
 
 
+# --------------------------------------------------------------------------
+# lsof containment (HH-258)
+#
+# lsof asks every mounted filesystem about its open files.  A filesystem whose
+# server stops answering leaves the asking lsof in uninterruptible wait (ps
+# state U) for good: no lsof flag avoids it and SIGKILL cannot end it.
+# Measured 2026-12-03: the CoreDevice FSKit mount wedged, 49 lsof processes
+# piled up in state U over 14 hours, and this engine sat 3.5 hours inside
+# subprocess.run while it held the housekeeper lock, so no other cleaner ran.
+#
+# The fix is containment, not prevention.  A stuck lsof is left behind rather
+# than waited on, the run starts no further lsof once one is known to hang,
+# and a look that did not happen still reads as "in use", so nothing that
+# needed an open-file check is deleted.
+# --------------------------------------------------------------------------
+
+# How long a caller waits past an lsof's own timeout before it walks away.
+# subprocess.run kills an overrunning child and reaps it in milliseconds,
+# unless the child is stuck in the kernel, so a few seconds is plenty.
+LSOF_ABANDON_GRACE_SEC = 5.0
+# An lsof in uninterruptible wait this long is stuck, not slow.
+STUCK_LSOF_MIN_AGE_SEC = 600
+# With this many lsof processes already stuck, another one would only join them.
+STUCK_LSOF_LIMIT = 3
+# The ps probe is bounded like everything else.
+STUCK_LSOF_PROBE_TIMEOUT_SEC = 5.0
+
+# Per run; main() resets them.  _LSOF_WEDGED means open-file checks are
+# unavailable for the rest of the run, and every check reads as "in use".
+_LSOF_WEDGED = False
+# lsof calls this run left behind in the kernel.
+_LSOF_ABANDONED = 0
+# Stuck lsof processes the probe found before this run started any; None
+# until the probe has run.
+_STUCK_LSOF_SEEN: int | None = None
+# True once an lsof this run gave a usable answer: a system-wide listing that
+# passed every check, or a per-path look that exited cleanly or named a pid.
+# A look that timed out and was reaped asked lsof but learned nothing.
+_LSOF_ANSWERED = False
+
+
+class ChildAbandoned(subprocess.TimeoutExpired):
+    """The child overran its timeout and could not be stopped, so the caller walked away from it.
+
+    It is a TimeoutExpired, so every except clause that already treats a timed-out look as
+    untrustworthy treats this one the same way."""
+
+
+def _run_abandonable(argv: Sequence[str], timeout: float, grace: float | None = None,
+                     **kwargs) -> subprocess.CompletedProcess:
+    """subprocess.run that hands control back within timeout + grace, whatever the child does.
+
+    subprocess.run(timeout=...) kills a child that overruns and then waits for it with no bound.
+    A child stuck in the kernel never dies, so that wait never returns, and neither does the
+    caller.  This thread exists to take that wait instead: the caller joins it for the timeout
+    plus a grace and, when it is still alive, leaves it behind and raises ChildAbandoned.
+    Anything the run raised (TimeoutExpired, OSError) is raised here unchanged.
+    """
+    if grace is None:
+        grace = LSOF_ABANDON_GRACE_SEC
+    box: dict = {}
+
+    # The caller's timeout is handed to the thread as its own parameter.
+    def target(timeout: float = timeout) -> None:
+        try:
+            box["result"] = subprocess.run(list(argv), timeout=timeout, **kwargs)
+        except BaseException as exc:  # noqa: BLE001 -- handed back to the caller below
+            box["error"] = exc
+
+    worker = threading.Thread(target=target, name="hoghunter-clean-child", daemon=True)
+    worker.start()
+    worker.join(float(timeout) + float(grace))
+    if worker.is_alive():
+        raise ChildAbandoned(list(argv), timeout)
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
+def _etime_seconds(text: str) -> int | None:
+    """ps etime ([[dd-]hh:]mm:ss) in seconds, or None when it does not parse."""
+    rest = text.strip()
+    days = 0
+    if "-" in rest:
+        day_text, rest = rest.split("-", 1)
+        if not day_text.isdigit():
+            return None
+        days = int(day_text)
+    parts = rest.split(":")
+    if not 2 <= len(parts) <= 3 or not all(p.isdigit() for p in parts):
+        return None
+    numbers = [0] * (3 - len(parts)) + [int(p) for p in parts]
+    hours, minutes, seconds = numbers
+    return ((days * 24 + hours) * 60 + minutes) * 60 + seconds
+
+
+def _count_stuck_lsof() -> int:
+    """How many lsof processes have sat in uninterruptible wait for STUCK_LSOF_MIN_AGE_SEC or more.
+
+    Names and states only, never arguments: argv on this Mac can carry credentials.  macOS
+    marks uninterruptible wait U and Linux marks it D.  A probe that fails answers 0, so the run
+    goes on to the bounded lsof rather than skipping its checks on a guess.
+    """
+    try:
+        p = _run_abandonable(["/bin/ps", "-axo", "pid=,stat=,etime=,ucomm="],
+                             timeout=probe_timeout(STUCK_LSOF_PROBE_TIMEOUT_SEC),
+                             capture_output=True, text=True)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return 0
+    if p.returncode != 0:
+        return 0
+    stuck = 0
+    for row in (p.stdout or "").splitlines():
+        # On macOS ucomm is the name the kernel took from the executed file,
+        # at most 16 characters and never argument text; comm is not, because
+        # there it is argv[0] as the process left it.  On Linux a process can
+        # set its own ucomm, which here can only count one more stuck lsof
+        # and so start fewer.  A name can hold spaces, so it is split off last.
+        parts = row.split(None, 3)
+        if len(parts) != 4:
+            continue
+        _pid, state, etime, name = parts
+        if state[:1] not in ("U", "D") or name.strip() != "lsof":
+            continue
+        age = _etime_seconds(etime)
+        if age is not None and age >= STUCK_LSOF_MIN_AGE_SEC:
+            stuck += 1
+    return stuck
+
+
+def _reset_lsof_state() -> None:
+    """A new run asks the probe again and may use lsof again."""
+    global _LSOF_WEDGED, _LSOF_ABANDONED, _STUCK_LSOF_SEEN, _LSOF_ANSWERED
+    _LSOF_WEDGED = False
+    _LSOF_ABANDONED = 0
+    _STUCK_LSOF_SEEN = None
+    _LSOF_ANSWERED = False
+
+
+def _lsof_allowed() -> bool:
+    """False when this run must not start another lsof.
+
+    That is once one lsof this run was left stuck in the kernel, or when the probe finds
+    STUCK_LSOF_LIMIT or more already stuck from earlier runs.  Every lsof started after that
+    would get stuck beside them, which is how 49 piled up on 2026-12-03.  The caller treats the
+    check as failed: the path counts as open and the listing as untrustworthy.
+    """
+    global _LSOF_WEDGED, _STUCK_LSOF_SEEN
+    if _LSOF_WEDGED:
+        return False
+    if _STUCK_LSOF_SEEN is None:
+        _STUCK_LSOF_SEEN = _count_stuck_lsof()
+        if _STUCK_LSOF_SEEN >= STUCK_LSOF_LIMIT:
+            _LSOF_WEDGED = True
+            log(f"{_STUCK_LSOF_SEEN} lsof processes have been stuck in the kernel for "
+                f"{STUCK_LSOF_MIN_AGE_SEC // 60}+ minutes; starting no more, so open-file checks "
+                "are unavailable this run and nothing that needs one is deleted")
+            return False
+    return True
+
+
+def _lsof_left_behind(which: str, its_timeout: float) -> None:
+    """Record an lsof this run had to abandon.  No further lsof starts this run."""
+    global _LSOF_WEDGED, _LSOF_ABANDONED
+    _LSOF_WEDGED = True
+    _LSOF_ABANDONED += 1
+    log(f"{which} lsof is stuck in the kernel: still running after its {its_timeout:.0f}s timeout, "
+        f"a kill and {LSOF_ABANDON_GRACE_SEC:.0f}s more; left it behind, so open-file checks are "
+        "unavailable for the rest of this run and nothing that needs one is deleted")
+
+
+def stuck_lsof_count() -> int:
+    """Stuck lsof processes this run knows of: the ones the probe found plus the ones it left behind."""
+    return (_STUCK_LSOF_SEEN or 0) + _LSOF_ABANDONED
+
+
+def lsof_asked() -> bool:
+    """True once this run reached an open-file check, so lsof_wedged is a verdict.
+
+    A run in which no candidate needed one never runs the probe and never
+    starts an lsof, so its lsof_wedged False says nothing about whether lsof
+    works, and a reader must not take it as "working again"."""
+    return _STUCK_LSOF_SEEN is not None or _LSOF_WEDGED or _LSOF_ABANDONED > 0
+
+
+def lsof_answered() -> bool:
+    """True once an lsof this run gave a usable answer, so a lsof_wedged False
+    says lsof works.  A run whose every look timed out and was reaped asked
+    lsof (lsof_asked) and still learned nothing about it."""
+    return _LSOF_ANSWERED
+
+
 # One system-wide lsof pass answers "is this path in use" for every candidate
 # at once.  The old shape asked lsof about each path separately, and lsof on
 # a loaded Mac times out at 25s.  With hundreds of candidates that is hours of
@@ -780,12 +980,18 @@ def _load_open_snapshot() -> set[str] | None:
     DARWIN_USER_TEMP_DIR` hands back the symlink).  Matching the two by string
     would read every open handle in TMPDIR as absent.
     """
-    global _OPEN_SNAPSHOT, _OPEN_SNAPSHOT_AT, _OPEN_INDEX, _OPEN_CWDS
+    global _OPEN_SNAPSHOT, _OPEN_SNAPSHOT_AT, _OPEN_INDEX, _OPEN_CWDS, _LSOF_ANSWERED
     if _OPEN_SNAPSHOT is not None and time.monotonic() - _OPEN_SNAPSHOT_AT < _OPEN_SNAPSHOT_MAX_AGE_SEC:
         return _OPEN_SNAPSHOT
+    if not _lsof_allowed():
+        # lsof is known to hang this run.  No listing is an untrustworthy listing.
+        return None
     try:
-        p = subprocess.run(["/usr/sbin/lsof", "-F", "pfn"], capture_output=True, text=True,
-                           timeout=probe_timeout(180.0))
+        p = _run_abandonable(["/usr/sbin/lsof", "-F", "pfn"], timeout=probe_timeout(180.0),
+                             capture_output=True, text=True)
+    except ChildAbandoned as exc:
+        _lsof_left_behind("system-wide", exc.timeout)
+        return None
     except (subprocess.TimeoutExpired, OSError) as exc:
         log(f"system-wide lsof did not answer ({type(exc).__name__}); using per-path checks")
         return None
@@ -842,6 +1048,7 @@ def _load_open_snapshot() -> set[str] | None:
     _OPEN_SNAPSHOT = paths
     _OPEN_INDEX = _build_open_index(paths)
     _OPEN_CWDS = cwds
+    _LSOF_ANSWERED = True
     return _OPEN_SNAPSHOT
 
 
@@ -869,6 +1076,7 @@ def open_handles(path: str) -> int:
     caller leaves the path alone.  lsof exits 1 for "nothing found", so the
     exit code does not decide it: the pids on stdout do.
     """
+    global _LSOF_ANSWERED
     snapshot = _load_open_snapshot()
     if snapshot is not None:
         # Canonicalised for the same reason the snapshot is: the candidate may
@@ -888,9 +1096,16 @@ def open_handles(path: str) -> int:
         beneath = index.get(target, 0)
         exact = 1 if target in snapshot else 0
         return beneath + exact
+    if not _lsof_allowed():
+        # lsof is known to hang this run, so this look cannot happen.  A look
+        # that did not happen is not an empty room.
+        return 1
     try:
-        p = subprocess.run(["/usr/sbin/lsof", "-F", "p", "--", str(path)],
-                           capture_output=True, text=True, timeout=probe_timeout(25.0))
+        p = _run_abandonable(["/usr/sbin/lsof", "-F", "p", "--", str(path)],
+                             timeout=probe_timeout(25.0), capture_output=True, text=True)
+    except ChildAbandoned as exc:
+        _lsof_left_behind("per-path", exc.timeout)
+        return 1
     except (subprocess.TimeoutExpired, OSError):
         log(f"lsof could not look at {path!r}; treating it as open")
         return 1
@@ -898,6 +1113,7 @@ def open_handles(path: str) -> int:
     if not pids and p.returncode not in (0, 1):
         log(f"lsof exited {p.returncode} for {path!r}; treating it as open")
         return 1
+    _LSOF_ANSWERED = True
     return len(pids)
 
 
@@ -1202,8 +1418,135 @@ def dir_bytes(path: str, max_depth: int = 8, deadline_cap: float | None = None) 
 # result is verified against a fresh df by the caller, never the exit code.
 # --------------------------------------------------------------------------
 
+class PinnedPath(NamedTuple):
+    """A delete target as the scan saw it: the root it hangs from and each
+    folder from there down to it, every one as (name, st_dev, st_ino) read
+    without following a link.  The root's own name is its whole path."""
+    root: tuple
+    parts: tuple
+
+
+def pin_path(root: Path, tree: Path) -> PinnedPath | None:
+    """The PinnedPath of `tree` below `root`, or None when the root, a folder
+    between, or the tree itself is not a real directory."""
+    steps = []
+    here = root
+    for name in (None,) + tree.relative_to(root).parts:
+        if name is not None:
+            here = here / name
+        try:
+            st = os.lstat(here)
+        except OSError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        steps.append((str(root) if name is None else name, st.st_dev, st.st_ino))
+    return PinnedPath(steps[0], tuple(steps[1:]))
+
+
+def pinned_path_refusal(pin: PinnedPath) -> str | None:
+    """Why the folders on this path are no longer the ones the scan saw, or
+    None.  Each is read by name without following a link, so a folder swapped
+    for a link, or a new folder put in its place, is caught."""
+    here = Path(pin.root[0])
+    for index, (name, dev, ino) in enumerate((pin.root,) + pin.parts):
+        if index:
+            here = here / name
+        try:
+            st = os.lstat(here)
+        except OSError:
+            return "a folder on its path is gone"
+        if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (dev, ino):
+            return "a folder on its path is not the one the scan saw"
+    return None
+
+
+# Run with the pinned tree's own descriptor: change into it and become find.
+# A thread-safe stand-in for preexec_fn, which can deadlock a child forked
+# while another thread (an abandoned lsof's) holds a lock.
+_FCHDIR_EXEC = "import os, sys; os.fchdir(int(sys.argv[1])); os.execv(sys.argv[2], sys.argv[2:])"
+
+
+def _delete_pinned(pin: PinnedPath) -> str:
+    """Delete the pinned tree through descriptors.  Returns an error, or ""
+    once the tree is gone.
+
+    Each folder from the root down, the tree itself included, is opened by
+    name with O_NOFOLLOW and must be the one the scan saw, so no link on the
+    path, and nothing put in a folder's place after the gates, can lead the
+    delete anywhere else.  find then runs inside the tree's own descriptor
+    (`find . -mindepth 1`), so a folder renamed into the tree's place after
+    that check is never what it walks, and find follows no link.  Last, the
+    judged tree, read through its own descriptor, must be empty, and is then
+    removed by name from its parent's descriptor right after a check that the
+    name still holds it.  Nothing ties those two calls together (there is no
+    rmdir by descriptor), but rmdir removes only an empty folder, so a folder
+    swapped in between them costs at most that empty folder, and a reported
+    success always means the judged tree was emptied (Known Limits in the
+    HH-258 rollout)."""
+    if not sys.executable:
+        return "no interpreter to run the pinned delete; nothing was deleted"
+    if (os.open not in os.supports_dir_fd or os.rmdir not in os.supports_dir_fd
+            or os.listdir not in os.supports_fd):
+        return "this Python cannot delete through descriptors; nothing was deleted"
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+    fd = leaf_fd = -1
+    try:
+        try:
+            fd = os.open(pin.root[0], flags)
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) != pin.root[1:]:
+                return "its root is not the folder the scan saw; nothing was deleted"
+            for name, dev, ino in pin.parts[:-1]:
+                nxt = os.open(name, flags, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) != (dev, ino):
+                    return f"the folder {name} is not the one the scan saw; nothing was deleted"
+            leaf, dev, ino = pin.parts[-1]
+            leaf_fd = os.open(leaf, flags, dir_fd=fd)
+            st = os.fstat(leaf_fd)
+            if (st.st_dev, st.st_ino) != (dev, ino):
+                return "it is not the folder the scan saw; nothing was deleted"
+        except OSError as exc:
+            return f"could not open the path the scan saw ({type(exc).__name__}); nothing was deleted"
+        # -depth so children go before parents; -delete removes empty dirs.
+        # Do NOT use `rm -rf` -- mavis-trash swallows it.
+        subprocess.run(
+            [sys.executable, "-I", "-S", "-c", _FCHDIR_EXEC, str(leaf_fd),
+             "/usr/bin/find", ".", "-xdev", "-mindepth", "1", "-depth", "-delete"],
+            pass_fds=(leaf_fd,), capture_output=True, timeout=op_timeout(600),
+        )
+        # Read through the judged folder's own descriptor, not its name: if
+        # anything is left in it, the delete did not finish, whatever happens
+        # to the name next.
+        try:
+            left = os.listdir(leaf_fd)
+        except OSError as exc:
+            return f"could not read the tree after the delete ({type(exc).__name__})"
+        if left:
+            return "the tree is still there after the delete"
+        try:
+            st = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        except OSError as exc:
+            return f"the tree was moved while it was deleted ({type(exc).__name__}); what was in it is gone"
+        if (st.st_dev, st.st_ino) != (dev, ino):
+            return "the tree was moved while it was deleted; what was in it is gone"
+        try:
+            os.rmdir(leaf, dir_fd=fd)
+        except OSError as exc:
+            return f"the tree is still there after the delete ({type(exc).__name__})"
+    finally:
+        for open_fd in (leaf_fd, fd):
+            if open_fd >= 0:
+                os.close(open_fd)
+    return ""
+
+
 def apply_delete(path: str, known_bytes: int | None = None,
-                 keep_verdict: object = None, unlock: bool = False) -> tuple[int, str]:
+                 keep_verdict: object = None, unlock: bool = False,
+                 pinned: PinnedPath | None = None) -> tuple[int, str]:
     """Delete a file or tree for real.  Returns (bytes_freed, error).
 
     known_bytes is the size the scan already measured; passing it spares a second walk of a big tree.  The
@@ -1222,19 +1565,36 @@ def apply_delete(path: str, known_bytes: int | None = None,
     read-only, and `find -delete` cannot empty a folder it may not write.
     Files are left as they are, because a hardlinked inode is shared with
     whatever else links it.  Both walks stay on the tree's own volume
-    (`-xdev`), so a disk image or share mounted inside is never emptied."""
+    (`-xdev`), so a disk image or share mounted inside is never emptied.
+
+    pinned (a PinnedPath) is what the scan saw of every folder from the
+    tree's root down to it.  The delete then runs through descriptors, each
+    folder reached without following a link and checked against the pin,
+    rather than from the path as a string (_delete_pinned).  For a pinned
+    delete the path read by name decides only refusals (is_forbidden and the
+    keep marker): the pin says whether the tree is still there, and a tree
+    that is not a folder any more is refused, never unlinked; the refusal is
+    returned as the error, so the run counts the item as not removed, never
+    as freed.  unlock does not apply to a pinned delete."""
     p = Path(path)
     if is_forbidden(path):
         return 0, "forbidden path"
     if has_keep_sentinel(path):
         return 0, f"{KEEP_SENTINEL} sentinel present"
-    if not p.exists():
+    if pinned is not None:
+        # By name, a folder on the path swapped for a link after the recheck
+        # would send exists(), is_dir() and unlink() through the link, and a
+        # tree moved away would read as already deleted and be counted freed.
+        moved = pinned_path_refusal(pinned)
+        if moved:
+            return 0, f"{moved}; nothing was deleted"
+    elif not p.exists():
         return 0, ""
     # A marker inside the tree protects the tree.  Deleting the tree would
     # take the marker with it, and the policy says a marked path is
     # ask-first.  This is the choke point every delete passes through, so
     # the check lands here and covers every rule, not only the new ones.
-    if p.is_dir() and not p.is_symlink():
+    if pinned is not None or (p.is_dir() and not p.is_symlink()):
         verdict = keep_verdict
         if verdict is None:
             verdict = holds_keep_sentinel(path, apply_probe_timeout())
@@ -1247,6 +1607,14 @@ def apply_delete(path: str, known_bytes: int | None = None,
             return 0, f"{KEEP_SENTINEL} probe failed: {verdict.reason}"
     before = known_bytes if known_bytes is not None else dir_bytes(path, deadline_cap=_DEADLINE)
     try:
+        if pinned is not None:
+            pinned_error = _delete_pinned(pinned)
+            if pinned_error:
+                return 0, pinned_error
+            # The name held the folder the scan saw right before rmdir, so
+            # it is gone; the name is not asked again, since something new
+            # may already sit there.
+            return before, ""
         if p.is_dir() and not p.is_symlink():
             if unlock:
                 # Directories only: unlinking needs write on the folder, not
@@ -1257,7 +1625,7 @@ def apply_delete(path: str, known_bytes: int | None = None,
                                 "-exec", "/bin/chmod", "u+w", "{}", "+"],
                                capture_output=True, timeout=op_timeout(120))
             # -depth so children go before parents; -delete removes empty
-            # dirs.  Do NOT use `rm -rf` -- mavis-trash swallows it.
+            # dirs.  Do NOT use `rm -rf` -- mavis-trash swallows it.
             subprocess.run(
                 ["/usr/bin/find", str(p), "-xdev", "-depth", "-delete"],
                 capture_output=True, timeout=op_timeout(600),
@@ -2258,21 +2626,25 @@ def split_find_output(raw: bytes) -> list[str]:
     return [os.fsdecode(part) for part in raw.split(b"\0") if part]
 
 
-def find_paths(args: list[str], timeout: float, *, require_complete: bool = False) -> list[str]:
-    """Run find and return each path whole, including paths that contain newlines."""
+def find_paths(args: list[str], timeout: float, fail_closed: bool = False) -> list[str]:
+    """Run find and return each path whole, including paths that contain newlines.
+
+    fail_closed raises OSError when find exits non-zero, for a caller whose
+    answer is only safe from a complete walk: an unreadable folder can hide
+    what it looks for."""
     res = subprocess.run(
         ["/usr/bin/find", *args, "-print0"],
         capture_output=True,
         timeout=timeout,
     )
     if res.returncode != 0:
-        if require_complete:
-            raise OSError("find could not complete the walk")
         # find exits non-zero when a directory is unreadable and still prints
         # the paths it could read.  Keep those paths.  A rejected primary must
         # not look like an empty tree.
         err = res.stderr.decode("utf-8", "replace").strip().replace("\n", " ")[:200]
         log(f"find exited {res.returncode}: {err}")
+        if fail_closed:
+            raise OSError(f"find exited {res.returncode}")
     return split_find_output(res.stdout)
 
 
@@ -3231,7 +3603,7 @@ def _clone_refusal(target: Path, *, require_complete: bool = False,
     """
     try:
         args = [str(target), "-iname", ".git", "-prune"]
-        gits = find_paths(args, timeout=probe_timeout(60.0), require_complete=require_complete or check_all)
+        gits = find_paths(args, timeout=probe_timeout(60.0), fail_closed=require_complete or check_all)
     except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
         return _CloneRefusal(f"could not complete the nested repository walk ({type(exc).__name__})",
                              incomplete_walk=True)
@@ -3326,12 +3698,14 @@ def _precious_entry(path: str, name: str, is_dir: bool) -> str | None:
     return None
 
 
-def _swiftpm_store(rel: str, tree_name: str) -> str:
-    """Which SwiftPM store this folder is, or "": its contents get their own proof."""
+def _swiftpm_store(rel: str, tree_name: str, top_stores: bool = False) -> str:
+    """Which SwiftPM store this folder is, or "": its contents get their own proof.
+    `top_stores` says the tree is itself a positively identified SwiftPM
+    store root (HH-258's nested kinds), whatever its name."""
     parts = rel.split("/")
     if parts[-1] not in ("checkouts", "repositories"):
         return ""
-    if len(parts) == 1 and tree_name == ".build":
+    if len(parts) == 1 and (tree_name == ".build" or top_stores):
         return parts[-1]
     if len(parts) >= 2 and parts[-2] == "SourcePackages":
         return parts[-1]
@@ -3339,14 +3713,30 @@ def _swiftpm_store(rel: str, tree_name: str) -> str:
 
 
 def tree_content_refusal(tree: Path, entry_refusal: Callable[[str, str, str, bool], str | None],
-                         *, owned_on_device: int | None = None) -> str | None:
+                         *, owned_on_device: int | None = None,
+                         top_stores: bool = False) -> str | None:
     """Why something inside this tree keeps it, or None after seeing every entry.
 
-    An unreadable folder, too many entries or no time left keeps the tree.
-    Whole-tree callers check SwiftPM clones separately.  The intermediates
-    caller checks every entry's device, owner and type, and permits no Git
-    entries, keep markers or package-store exceptions in its delete scope.
-    """
+    The report rules use it to name what keeps a tree.  xcode-scratch deletes
+    use it too, as one required gate among several: a DerivedData root through
+    _derived_data_precious_refusal, and the HH-258 nested SwiftPM scratch paths
+    and package clone folders directly, with `top_stores`.  It is a list of
+    what to name, not proof of what a tree holds, so a None is necessary for
+    such a delete and never enough: what the tree is comes from its positive
+    identification (_xcode_shape_refusal, _nested_shape_refusal and
+    _nested_top_refusal), not from here.  An unreadable folder, too many
+    entries or no time left are named too.
+
+    SwiftPM's own stores are judged as stores: a `checkouts` or
+    `repositories` folder at the top of a `.build`, or under `SourcePackages`,
+    may hold only clones and `<name>-<8 hex>` mirrors, and what is inside
+    those is not judged here.  A separate gate the caller also asks rules on
+    them: regenerable_clones_only proves each clone in `checkouts` clean and
+    held by a remote for the older rules, and for the HH-258 nested caches
+    _nested_repository_refusal keeps the cache when any repository is inside
+    or anything is in `repositories`.  `top_stores` says the tree is itself a positively
+    identified SwiftPM store root, whatever its name, so `checkouts` and
+    `repositories` at its top are SwiftPM's stores too.    """
     limit = probe_timeout(60.0)
     if limit <= 0:
         return "no time left to inspect it"
@@ -3365,7 +3755,7 @@ def tree_content_refusal(tree: Path, entry_refusal: Callable[[str, str, str, boo
             return f"too many entries to inspect (over {_MAX_WALK_ENTRIES})"
         if time.monotonic() > deadline:
             return "ran out of time inspecting it"
-        store = _swiftpm_store(folder_rel, tree.name) if judge and folder_rel and owned_on_device is None else ""
+        store = _swiftpm_store(folder_rel, tree.name, top_stores) if judge and folder_rel and owned_on_device is None else ""
         for entry in listing:
             rel = f"{folder_rel}/{entry.name}" if folder_rel else entry.name
             if owned_on_device is None:
@@ -4073,6 +4463,531 @@ def _partial_xcode_scratch_reportable(tree: Path) -> bool:
         return False
 
 
+# --------------------------------------------------------------------------
+# xcode-scratch, nested (HH-258)
+#
+# Owner direction 2026-12-03: "aggressively clean hard disk space and help HH
+# do better job of maintaining", the same direction as HH-219.  Measured that
+# morning on the owner's Mac: /private/tmp held 72 GB of agent verify folders
+# (mostly mktemp's bf27xx-*.XXXXXX, botfleet-codex-verify.*,
+# jet-codecaps-widget.*), each holding 0.4 to 8 GB of build caches one level
+# inside the folder mktemp made, and the direct-child read above reached none
+# of it.  So the /private/tmp root is also read one and two levels below each
+# direct child, for three kinds a build tool writes and nothing else does, each
+# identified positively and never by its name:
+#
+#   derived-data     an Xcode DerivedData root, by the same identity a direct
+#                    child needs
+#   swiftpm-scratch  a SwiftPM scratch path: CACHEDIR.TAG with the standard
+#                    signature, workspace-state.json, and checkouts/ or
+#                    repositories/
+#   source-packages  an Xcode package clone folder (-clonedSourcePackagesDirPath):
+#                    workspace-state.json, checkouts/, and nothing but SwiftPM's
+#                    stores beside them
+#
+# The candidate is the cache folder itself, never the folder that holds it, so
+# the agent's sources, logs and fixtures stay.  Every gate a direct child faces
+# still applies, and the folders between /private/tmp and the cache must not be
+# a checkout with unsaved work, run a process or be named by one.
+# --------------------------------------------------------------------------
+
+_NESTED_CACHE_MAX_DEPTH = 2
+# Entries read below one /private/tmp child before the walk gives up on it.  A
+# verify folder holds a handful; a checkout's top two levels a few hundred.
+_NESTED_CACHE_MAX_ENTRIES = 2000
+# Never entered and never part of a candidate's path: a repository's own store,
+# and a seat's live worktrees (is_peer_work only sees .muse under the home).
+_NESTED_NEVER_ENTER = frozenset({".git", ".muse"})
+# https://bford.info/cachedir/ -- SwiftPM writes this tag into every scratch path.
+_CACHEDIR_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+_CACHEDIR_TAG_MAX_BYTES = 4096
+_WORKSPACE_STATE_MAX_BYTES = 8 * 1024 * 1024
+# Exactly what `xcodebuild -clonedSourcePackagesDirPath` leaves at the top.
+_CLONED_PACKAGES_ENTRIES = frozenset({"artifacts", "checkouts", "repositories",
+                                      "workspace-state.json", ".DS_Store"})
+_NESTED_CACHE_LABELS = {
+    "derived-data": "Xcode derived data",
+    "swiftpm-scratch": "SwiftPM build folder",
+    "source-packages": "Xcode package clones",
+}
+
+
+def _small_plain_file(path: Path, limit: int) -> bytes | None:
+    """This file's bytes when it is a plain file of ours no bigger than
+    `limit`, read without following a link, or None."""
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > limit:
+            return None
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read(limit + 1)
+    except OSError:
+        return None
+    return data if len(data) <= limit else None
+
+
+def _workspace_state_is_swiftpms(tree: Path) -> bool:
+    """workspace-state.json is a small plain file holding one JSON object."""
+    data = _small_plain_file(tree / "workspace-state.json", _WORKSPACE_STATE_MAX_BYTES)
+    if data is None:
+        return False
+    try:
+        return isinstance(json.loads(data.decode("utf-8")), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
+def _real_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _store_dirs_refusal(tree: Path) -> str | None:
+    """SwiftPM's stores, where present, are real folders and not a file or a link."""
+    for name in ("artifacts", "checkouts", "repositories"):
+        if os.path.lexists(tree / name) and not _real_dir(tree / name):
+            return f"{name} is not a directory"
+    return None
+
+
+def _nested_cache_kind(tree: Path) -> str | None:
+    """Which of the three kinds this folder looks like, or None.
+
+    A cheap look at its top-level names.  It decides only where the walk stops,
+    never whether anything goes: a folder that looks like a cache is not walked
+    into, whether or not it passes, so the walk never offers a piece of a cache
+    whose whole failed its own gates (SourcePackages inside a refused
+    DerivedData root, a checkouts folder inside a .build).
+    """
+    try:
+        names = set(os.listdir(tree))
+    except OSError:
+        return None
+    if "info.plist" in names and names & {"Build", "SourcePackages", *_DERIVED_DATA_CACHES}:
+        return "derived-data"
+    if "CACHEDIR.TAG" in names:
+        return "swiftpm-scratch"
+    if "workspace-state.json" in names:
+        return "source-packages"
+    if names & {"SourcePackages", *_DERIVED_DATA_CACHES}:
+        # Xcode's own names without the plist: a DerivedData root that lost
+        # it, or a partial one.  Its shape decides whether it is a row; its
+        # SourcePackages is never offered on its own.
+        return "derived-data"
+    return None
+
+
+def _nested_shape_refusal(tree: Path, kind: str) -> str | None:
+    """Why this folder is not the kind it looked like, or None.  A folder that
+    fails here is not reported at all, as a direct child that is not Xcode's
+    shape is not."""
+    if kind == "derived-data":
+        return _xcode_shape_refusal(tree)
+    try:
+        names = set(os.listdir(tree))
+    except OSError as exc:
+        return f"could not read it ({type(exc).__name__})"
+    if kind == "swiftpm-scratch":
+        tag = _small_plain_file(tree / "CACHEDIR.TAG", _CACHEDIR_TAG_MAX_BYTES)
+        if tag is None or not tag.startswith(_CACHEDIR_TAG_SIGNATURE):
+            return "CACHEDIR.TAG does not carry the cache signature"
+        if not _workspace_state_is_swiftpms(tree):
+            return "workspace-state.json is not SwiftPM's"
+        if not any(_real_dir(tree / n) for n in ("checkouts", "repositories")):
+            return "neither checkouts nor repositories"
+        return _store_dirs_refusal(tree)
+    if kind == "source-packages":
+        if not names <= _CLONED_PACKAGES_ENTRIES:
+            return "holds something Xcode's package clone does not write"
+        if not _real_dir(tree / "checkouts"):
+            return "no checkouts folder"
+        if not _workspace_state_is_swiftpms(tree):
+            return "workspace-state.json is not SwiftPM's"
+        return _store_dirs_refusal(tree)
+    return "not a kind this rule knows"
+
+
+# The links SwiftPM itself keeps at the top of a scratch path, each pointing at
+# the configuration it last built: `debug -> out/Products/Debug` under Swift
+# Build, `debug -> arm64-apple-macosx/debug` (or `release -> <triple>/release`)
+# before it.  A read-only check on the owner's Mac on 2026-12-03 found one on
+# every real scratch path, so refusing every link at the top reclaimed none.
+_SWIFTPM_TOP_LINKS = frozenset({"debug", "release"})
+
+# Everything else SwiftPM keeps at the top of a scratch path, each with the
+# kind of entry it is.  Read on the owner's Mac on 2026-12-03 (Swift 6.4,
+# Swift Build): CACHEDIR.TAG, .lock, .buildSystem_debug, workspace-state.json
+# and manifest.pif as plain files, checkouts, repositories, artifacts, out
+# and sometimes plugins as folders, and the debug link.  The classic layout
+# adds the <arch>-<vendor>-<os>[-<env>] folder its build link points into.
+# Any other entry at the top keeps the cache, as a report row that names it:
+# a key, a note or a person's folder left there does not come back with a
+# rebuild, and the content walk below the top only names what is on its
+# lists.  A name SwiftPM writes that is missing here fails safe the same way.
+_SWIFTPM_TOP_FILES = frozenset({"CACHEDIR.TAG", ".lock", "workspace-state.json", "manifest.pif",
+                                ".buildSystem_debug", ".buildSystem_release", ".DS_Store"})
+_SWIFTPM_TOP_DIRS = frozenset({"checkouts", "repositories", "artifacts", "plugins", "out"})
+_SWIFTPM_TRIPLE_RE = re.compile(
+    r"(?:arm64|arm64e|arm64_32|aarch64|x86_64|i686|armv7|armv7k|wasm32|riscv64)"
+    r"-(?:apple|unknown|pc|none)-[a-z][a-z0-9.]*(?:-[a-z][a-z0-9.]*)?")
+
+
+def _swiftpm_top_entry_refusal(name: str, mode: int) -> str | None:
+    """Why this entry, which is not a link, at the top of a SwiftPM scratch
+    path is not one SwiftPM keeps there, or None.  A keep marker passes here,
+    so the marker gate is the one that names it."""
+    if name.lower() == KEEP_SENTINEL:
+        return None
+    if name in _SWIFTPM_TOP_FILES:
+        if stat.S_ISREG(mode):
+            return None
+    elif name in _SWIFTPM_TOP_DIRS or _SWIFTPM_TRIPLE_RE.fullmatch(name):
+        if stat.S_ISDIR(mode):
+            return None
+    return f"holds {name}, which SwiftPM does not keep at the top of a scratch path"
+
+
+def _swiftpm_top_link_refusal(tree: Path, name: str) -> str | None:
+    """Why this link at the top of a SwiftPM scratch path is not SwiftPM's own
+    build link, or None.
+
+    Owner direction 2026-12-03 ("aggressively clean hard disk space and help HH
+    do better job of maintaining") accepts that one shape and nothing wider: a
+    link named exactly `debug` or `release`, whose target as written is relative
+    with no `..` in it, whose real path is a folder strictly inside the cache's
+    real path, and which exists.  A dangling link, a link to a file, an absolute
+    target, a target that climbs out or escapes through another link, and every
+    other name still keep the cache.  The delete (`find -xdev -depth -delete`),
+    the size walk and the idle and content walks never follow a link, so only
+    the link itself goes with the cache; this narrows what the folder may hold,
+    not what the delete reaches.
+    """
+    if name not in _SWIFTPM_TOP_LINKS:
+        return "holds a link or another owner's entry"
+    link = os.path.join(str(tree), name)
+    target = os.readlink(link)
+    if not target or target.startswith("/") or ".." in target.split("/"):
+        return f"holds a link, {name}, whose target is not a plain path inside it"
+    inside = os.path.realpath(str(tree))
+    resolved = os.path.realpath(link)
+    if not resolved.startswith(inside.rstrip("/") + "/"):
+        return f"holds a link, {name}, that does not resolve inside it"
+    if not os.path.isdir(resolved):
+        return f"holds a link, {name}, that does not point at a folder"
+    return None
+
+
+def _nested_top_refusal(tree: Path, kind: str) -> str | None:
+    """The checks _xcode_shape_refusal and _derived_data_identity_refusal make
+    of a DerivedData root, for the two SwiftPM kinds: a real folder of ours,
+    not a mount point, on the home folder's volume, with no link and no other
+    owner's entry at its top.  A SwiftPM scratch path may also carry SwiftPM's
+    own `debug` and `release` build links (_swiftpm_top_link_refusal); a
+    package clone folder may carry none.  Every other entry at the top of a
+    SwiftPM scratch path must be one SwiftPM keeps there, of the kind it keeps
+    (_swiftpm_top_entry_refusal), as a package clone folder's shape already
+    allows only its own names."""
+    s = str(tree)
+    try:
+        st = os.lstat(s)
+        if not stat.S_ISDIR(st.st_mode):
+            return "not a real directory"
+        if st.st_uid != os.getuid():
+            return "owned by someone else"
+        if st.st_dev != os.lstat(tree.parent).st_dev:
+            return "a mount point"
+        if os.path.realpath(s).startswith("/Volumes/") or st.st_dev != os.stat(HOME).st_dev:
+            return "not on the internal volume"
+        for name in os.listdir(s):
+            child = os.lstat(os.path.join(s, name))
+            if child.st_uid != os.getuid():
+                return "holds a link or another owner's entry"
+            if stat.S_ISLNK(child.st_mode):
+                if kind != "swiftpm-scratch":
+                    return "holds a link or another owner's entry"
+                link_refusal = _swiftpm_top_link_refusal(tree, name)
+                if link_refusal:
+                    return link_refusal
+            elif kind == "swiftpm-scratch":
+                entry_refusal = _swiftpm_top_entry_refusal(name, child.st_mode)
+                if entry_refusal:
+                    return entry_refusal
+    except OSError as exc:
+        return f"could not read it ({type(exc).__name__})"
+    return None
+
+
+def _nested_scope_refusal(tree: Path) -> str | None:
+    """Why this path is not a cache folder one or two levels inside a
+    /private/tmp child, or None.  Lexical and real: no component is a link,
+    `.git` or `.muse`, and the real path is the path as listed, so nothing
+    outside /private/tmp (a lane, a seat's worktree, the home folder) can be
+    reached through it."""
+    root = XCODE_SCRATCH_ROOT
+    try:
+        parts = tree.relative_to(root).parts
+    except ValueError:
+        return "not inside /private/tmp"
+    if not 2 <= len(parts) <= 1 + _NESTED_CACHE_MAX_DEPTH:
+        return "not one or two levels inside a /private/tmp folder"
+    if any(p in _NESTED_NEVER_ENTER or p in (".", "..") for p in parts):
+        return "inside a .git or .muse folder"
+    here = root
+    for part in parts:
+        here = here / part
+        if os.path.islink(here):
+            return "reached through a link"
+    if os.path.realpath(tree) != os.path.join(os.path.realpath(root), *parts):
+        return "its real path is somewhere else"
+    if is_forbidden(str(tree)):
+        return "protected"
+    return None
+
+
+def _nested_holder(tree: Path) -> Path:
+    """The direct child of /private/tmp this cache sits in."""
+    return XCODE_SCRATCH_ROOT / tree.relative_to(XCODE_SCRATCH_ROOT).parts[0]
+
+
+def _nested_holder_git_refusal(tree: Path) -> str | None:
+    """Why a folder between /private/tmp and this cache keeps it, or None.
+
+    The folder mktemp made, and the one between it and the cache two levels
+    down, must be ours, on /private/tmp's volume, and not a git checkout with
+    work only it holds: uncommitted or untracked files, hidden edits, a stash,
+    or a commit no remote holds (the same proof tmp-build-trees reports).  A
+    clean checkout whose HEAD a remote holds may lose an ignored build cache,
+    which the next build makes again.
+    """
+    holder = _nested_holder(tree)
+    try:
+        st = os.lstat(holder)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return "the folder that holds it is not a real directory"
+        if st.st_uid != os.getuid():
+            return "the folder that holds it is someone else's"
+        if st.st_dev != os.lstat(XCODE_SCRATCH_ROOT).st_dev:
+            return "the folder that holds it is a mount point"
+    except OSError as exc:
+        return f"could not read the folder that holds it ({type(exc).__name__})"
+    folder = holder
+    for part in (None,) + tree.relative_to(holder).parts[:-1]:
+        if part is not None:
+            folder = folder / part
+        finding = _tmp_tree_git_finding(folder)
+        if finding:
+            return f"the folder that holds it ({folder.name}) {finding}"
+    return None
+
+
+def _nested_folders_above(tree: Path) -> list[Path]:
+    """The /private/tmp child that holds this cache, and for a cache two levels
+    down the folder between them."""
+    folder = _nested_holder(tree)
+    folders = [folder]
+    for part in tree.relative_to(folder).parts[:-1]:
+        folder = folder / part
+        folders.append(folder)
+    return folders
+
+
+def _nested_cache_refusal(tree: Path, kind: str, rechecking: bool = False) -> str | None:
+    """Why this nested cache may not be deleted, or None when every gate holds.
+
+    The direct-child chain of _xcode_scratch_refusal, in the same order, with
+    the folder that holds the cache asked too.  One probe changes: a direct
+    child's bare name is distinctive (mktemp made it), but a nested leaf's is
+    `DerivedData`, `.build` or `packages`, which half the Mac's command lines
+    carry, so the name probe asks about the holding folder's path and name
+    instead, which also catches a process that spells it through /tmp.  The
+    same answer is asked again on a fresh open-file listing right before the
+    delete.
+
+    A tree moved into place keeps its old mtimes, and only the move refreshes
+    a ctime (changed_age_min).  A verify folder is usually moved whole, and a
+    rename refreshes the ctime of the folder moved, not of anything inside it,
+    so the scan asks the ctime of the folder that holds the cache, and of the
+    folder between, too.  The recheck (`rechecking`) does not ask that one
+    again: deleting a cache removes an entry from the folder that holds it,
+    which moves that folder's ctime to now, so asking again would refuse every
+    cache beside the first one deleted until a later run's idle window.
+    """
+    s = str(tree)
+    scope = _nested_scope_refusal(tree)
+    if scope:
+        return scope
+    if kind == "derived-data":
+        identity = _derived_data_identity_refusal(tree)
+    else:
+        identity = _nested_shape_refusal(tree, kind) or _nested_top_refusal(tree, kind)
+    if identity:
+        return identity
+    if has_keep_sentinel(s):
+        return "protected"
+    held = _nested_holder_git_refusal(tree)
+    if held:
+        return held
+    idle_min, idle_label = _xcode_scratch_idle_min(read_disk_free())
+    if (changed_age_min(s) < idle_min
+            or _shallow_newest_age_min(tree) < idle_min
+            or _deep_newest_age_min(tree) < idle_min):
+        return f"used in the last {idle_label}"
+    if not rechecking:
+        for folder in _nested_folders_above(tree):
+            if changed_age_min(str(folder)) < idle_min:
+                return f"the folder that holds it ({folder.name}) arrived or changed in the last {idle_label}"
+    top_stores = kind != "derived-data"
+    if top_stores:
+        precious = tree_content_refusal(tree, _derived_data_output_entry_refusal, top_stores=True)
+    else:
+        precious = _derived_data_precious_refusal(tree)
+    if precious:
+        return precious
+    marker = holds_keep_sentinel(s, probe_timeout(60.0))
+    if marker.found or not marker.known:
+        return "holds a keep marker, or the look failed"
+    nested = _nested_repository_refusal(tree)
+    if nested:
+        return nested
+    if tree_in_use(s):
+        return "held open"
+    if repo_has_process_cwd(s):
+        return "a process runs from it"
+    holder = _nested_holder(tree)
+    if repo_has_process_cwd(str(holder)):
+        return "a process runs from the folder that holds it"
+    if process_names_path(s):
+        return "a running process names it"
+    if process_names_path(str(holder)) or process_names_path(holder.name):
+        return "a running process names the folder that holds it"
+    return None
+
+
+def _nested_repository_refusal(tree: Path) -> str | None:
+    """Why a git repository inside a nested cache keeps it, or None.
+
+    HH-258.  A clone inside a cache may hold the only copy of a commit, and
+    nothing on this disk proves it does not: SwiftPM clones each checkout
+    from its mirror inside the same cache, so origin goes with the delete,
+    and three adversarial reviews broke every narrower proof (a push to the
+    mirror and `git gc`, push URLs, insteadOf rules, stale remote-tracking
+    refs, loopback spellings, transport helpers).  So for the nested caches
+    any repository keeps the cache, and no git command is run: a `.git`
+    anywhere inside; a git directory anywhere inside, bare or not (a `HEAD`
+    of any type, with `objects`, `refs` or a `commondir` file beside it); or
+    anything in a SwiftPM `repositories/` store, at the top or under any
+    `SourcePackages`, where SwiftPM keeps its bare mirrors.  Names are matched
+    in any case, because APFS is case-insensitive."""
+    try:
+        found = find_paths([str(tree), "(", "-iname", ".git", "-prune", "-o", "-iname", "HEAD",
+                            "-o", "-type", "d", "-iname", "repositories", ")"],
+                           probe_timeout(60.0), fail_closed=True)
+    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+        # An unreadable folder can hide a repository: a walk that did not
+        # finish keeps the cache.
+        return f"could not walk it for repositories ({type(exc).__name__})"
+    stores = []
+    for path in sorted(found):
+        name = os.path.basename(path).lower()
+        if name == ".git":
+            return f"holds a git repository at {os.path.relpath(path, tree)}"
+        if name == "repositories":
+            stores.append(path)
+            continue
+        here = os.path.dirname(path)
+        try:
+            beside = {entry.lower() for entry in os.listdir(here)}
+        except OSError as exc:
+            return f"could not read {os.path.relpath(here, tree)} ({type(exc).__name__})"
+        if beside & {"objects", "refs", "commondir"}:
+            return f"holds a git repository at {os.path.relpath(here, tree)}"
+    for store in stores:
+        rel = os.path.relpath(store, tree)
+        if rel.lower() != "repositories" and os.path.basename(os.path.dirname(store)).lower() != "sourcepackages":
+            continue
+        try:
+            with os.scandir(store) as entries:
+                if any(entries):
+                    return f"holds a mirror in {rel}/"
+        except OSError as exc:
+            return f"could not read {rel}/ ({type(exc).__name__})"
+    return None
+
+
+def _nested_walk_root(holder: Path) -> bool:
+    """A /private/tmp child the nested read may walk: a real folder of ours on
+    /private/tmp's volume that is not itself a cache (a direct child is the
+    flat read's to judge), and not a repository's store or a seat's worktrees."""
+    if holder.name in _NESTED_NEVER_ENTER:
+        return False
+    try:
+        st = os.lstat(holder)
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+                or st.st_dev != os.lstat(holder.parent).st_dev):
+            return False
+    except OSError:
+        return False
+    return _nested_cache_kind(holder) is None
+
+
+def _nested_cache_dirs(holder: Path, deadline: float) -> list[tuple[Path, str]]:
+    """The folders one and two levels inside this /private/tmp child that look
+    like one of the three kinds, with the kind each looks like.
+
+    Never follows a link, never enters `.git`, `.muse` or a mount point, stops
+    at a folder that looks like a cache, and reads at most _NESTED_CACHE_MAX_ENTRIES
+    entries, after which it keeps what it found and leaves the rest of the
+    folder to tmp-large-trees' report.  An unreadable folder is skipped.
+    """
+    found: list[tuple[Path, str]] = []
+    seen = 0
+    try:
+        device = os.lstat(holder).st_dev
+    except OSError:
+        return found
+    frontier = [holder]
+    for _level in range(_NESTED_CACHE_MAX_DEPTH):
+        deeper: list[Path] = []
+        for folder in frontier:
+            if rule_out_of_time(deadline):
+                return found
+            # The cap is counted as the listing is read, so one folder with a
+            # huge listing costs at most the cap, not its whole size.
+            entries: list[os.DirEntry] = []
+            try:
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        seen += 1
+                        if seen > _NESTED_CACHE_MAX_ENTRIES:
+                            return found
+                        entries.append(entry)
+            except OSError:
+                continue
+            entries.sort(key=lambda e: e.name)
+            for entry in entries:
+                if entry.name in _NESTED_NEVER_ENTER:
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                # A mount point is never listed: a filesystem that stopped
+                # answering can hang a listing the way it hung lsof.
+                if not stat.S_ISDIR(st.st_mode) or st.st_dev != device:
+                    continue
+                path = Path(entry.path)
+                kind = _nested_cache_kind(path)
+                if kind:
+                    found.append((path, kind))
+                else:
+                    deeper.append(path)
+        frontier = deeper
+    return found
+
+
 def rule_xcode_scratch() -> list[Candidate]:
     """Derived data a build left through -derivedDataPath, in /private/tmp, in
     Clutch's derived-data folder, or in the app's own test-build cache.
@@ -4080,9 +4995,14 @@ def rule_xcode_scratch() -> list[Candidate]:
     A root that passes every gate in _xcode_scratch_refusal is a delete,
     checked again right before it, and main lets it through only at
     XCODE_SCRATCH_DELETE_FREE_GB or less.  Any other Xcode-shaped child stays a
-    report row with what stopped it.  Direct children only.
+    report row with what stopped it.  Direct children of each root, and in
+    /private/tmp also the three nested kinds one and two levels inside each
+    direct child that is not itself a cache (HH-258): a nested cache that
+    passes _nested_cache_refusal is a delete on the same terms, checked again
+    right before it, and one that fails stays a report row.
     """
     cands: list[Candidate] = []
+    holders: list[Path] = []
     deadline = rule_deadline()
     for root, mode in _xcode_scratch_roots():
         try:
@@ -4172,6 +5092,7 @@ def rule_xcode_scratch() -> list[Candidate]:
             trees = sorted(root.iterdir())
         except OSError:
             continue
+        nested_root = root == XCODE_SCRATCH_ROOT
         for tree in trees:
             if rule_out_of_time(deadline):
                 return cands
@@ -4185,6 +5106,9 @@ def rule_xcode_scratch() -> list[Candidate]:
                             detail="Review dependency checkout edits, active users and held-build evidence before removing; size is not a forecast of free-space gain",
                             tier="ask-first", op="report",
                         ))
+                    continue
+                if nested_root and _nested_walk_root(tree):
+                    holders.append(tree)
                 continue
             size = dir_bytes(str(tree))
             if size < MIN_CANDIDATE_BYTES:
@@ -4208,6 +5132,65 @@ def rule_xcode_scratch() -> list[Candidate]:
             cands.append(Candidate(
                 category="xcode-scratch", path=str(tree), bytes=size,
                 reason=f"Xcode derived data in {root} (report only; {refusal})",
+                tier="ask-first", op="report",
+            ))
+    # HH-258: the caches agent verify folders keep inside themselves.  This
+    # pass runs after every root's direct children, on the same clock, so a
+    # slow walk of many verify folders never costs the rows the rule already
+    # had.  The folder that holds a cache is never the delete.
+    for holder in holders:
+        if rule_out_of_time(deadline):
+            return cands
+        for nested, kind in _nested_cache_dirs(holder, deadline):
+            if rule_out_of_time(deadline):
+                return cands
+            # Pinned as found, before any gate reads the path by name, so a
+            # folder on it replaced while the slow gates run fails the pin
+            # rather than having been judged part old and part new.  The
+            # arrival gate on the holding folder runs at the scan only.
+            pin = pin_path(XCODE_SCRATCH_ROOT, nested)
+            identity = path_identity(str(nested))
+            if _nested_shape_refusal(nested, kind) is not None:
+                continue
+            size = dir_bytes(str(nested))
+            if size < MIN_CANDIDATE_BYTES:
+                continue
+            label = _NESTED_CACHE_LABELS[kind]
+            refusal = _nested_cache_refusal(nested, kind)
+            if refusal is None:
+                refusal = ("a folder on its path is not a real directory" if pin is None
+                           else pinned_path_refusal(pin))
+            if refusal is None:
+                def recheck(nested: Path = nested, kind: str = kind, pin: PinnedPath = pin,
+                            identity=identity) -> str | None:
+                    if path_identity(str(nested)) != identity:
+                        return "the path now holds something else"
+                    if _nested_cache_kind(nested) != kind:
+                        return "it no longer looks like the same cache"
+                    # A cache deleted beside this one moved the holding
+                    # folder's ctime; the scan already asked it.
+                    refusal = _nested_cache_refusal(nested, kind, rechecking=True)
+                    if refusal:
+                        return refusal
+                    # Last, after the slow probes: the gates read the path by
+                    # name, and a folder on it swapped for a link meanwhile
+                    # would have had them judge the link's target.
+                    return pinned_path_refusal(pin)
+
+                cands.append(Candidate(
+                    category="xcode-scratch", path=str(nested), bytes=size,
+                    reason=f"{label} inside {holder.name} in {XCODE_SCRATCH_ROOT}, idle, "
+                           "nothing holds or names it or the folder that holds it",
+                    tier="safe", op="delete",
+                    # The recheck walks for a marker right before the delete.
+                    keep_verdict=MarkerVerdict(False, True),
+                    recheck=recheck,
+                    pinned=pin,
+                ))
+                continue
+            cands.append(Candidate(
+                category="xcode-scratch", path=str(nested), bytes=size,
+                reason=f"{label} inside {holder.name} in {XCODE_SCRATCH_ROOT} (report only; {refusal})",
                 tier="ask-first", op="report",
             ))
     return cands
@@ -5182,7 +6165,8 @@ def apply_candidate(c: Candidate) -> None:
         if c.op == "delete":
             freed, err = apply_delete(c.path, known_bytes=c.bytes,
                                       keep_verdict=c.keep_verdict,
-                                      unlock=c.category in UNLOCK_BEFORE_DELETE)
+                                      unlock=c.category in UNLOCK_BEFORE_DELETE,
+                                      pinned=c.pinned)
         elif c.op == "truncate":
             keep = _KEEP_MIB_RE.search(c.detail or "")
             freed, err = apply_truncate(c.path, keep_mib=int(keep.group(1)) if keep else 16)
@@ -5285,6 +6269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     CLEAN_IOS27 = args.clean_ios27 or os.environ.get("HOGHUNTER_CLEAN_IOS27") == "1"
     started = time.monotonic()
     set_budget(args.budget_sec)
+    _reset_lsof_state()
 
     if args.version:
         print(f"hoghunter-clean {VERSION}")
@@ -5489,6 +6474,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             "remaining_count": (len(actionable) - attempted) if args.clean else 0,
             "elapsed_sec": round(time.monotonic() - started, 1),
             "cleanmymac": cleanmymac_report,
+            # HH-258.  True when open-file checks were unavailable this run
+            # because lsof is stuck in the kernel: this run left one behind, or
+            # the probe found STUCK_LSOF_LIMIT already stuck.  Every check then
+            # read as "in use", so nothing that needed one was deleted.
+            # `stuck_lsof` is how many stuck lsof processes the run knows of.
+            # `lsof_probed` is False when no candidate reached an open-file
+            # check, so the run never asked lsof anything: its lsof_wedged
+            # False is then no verdict, and the engine records none.
+            # `lsof_answered` is True only when an lsof gave a usable answer
+            # this run; a run whose every look timed out and was reaped asked
+            # lsof but learned nothing, so it is no verdict either.
+            "lsof_wedged": _LSOF_WEDGED,
+            "stuck_lsof": stuck_lsof_count(),
+            "lsof_probed": lsof_asked(),
+            "lsof_answered": lsof_answered(),
         }
         warning = top_report_only(cands, band)
         if warning is not None:
@@ -5504,6 +6504,9 @@ def main(argv: Sequence[str] | None = None) -> int:
               + (f"  [pressure: {band.pressure_label}"
                  f"{', ' + ', '.join(band.reasons) if band.reasons else ''}]"))
         print(f"tiers applied: {', '.join(sorted(allowed))}\n")
+        if _LSOF_WEDGED:
+            print(f"open-file checks unavailable: lsof is stuck on a filesystem that is not "
+                  f"answering ({stuck_lsof_count()} stuck), so nothing that needed a check was deleted")
         if args.clean:
             estimate = sum(c.bytes for c in actionable if c.applied)
             print(f"applied {sum(1 for c in actionable if c.applied)} items, "
