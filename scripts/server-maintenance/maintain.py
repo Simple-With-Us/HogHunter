@@ -356,7 +356,7 @@ class Maintenance:
                     continue
                 if self.clock() - max(s.st_mtime, s.st_ctime) < age:
                     continue
-                size = self.dir_tree_idle_bytes(entry.path, age, active)
+                size = self.dir_tree_idle_bytes(entry.path, age, active, intended)
                 if size is None:
                     continue
                 candidates.append((entry.path, s))
@@ -364,14 +364,15 @@ class Maintenance:
         candidates.sort(key=lambda item: item[0])
         return candidates
 
-    def dir_tree_idle_bytes(self, directory, age, active):
+    def dir_tree_idle_bytes(self, directory, age, active, intended):
         """Whole-tree idleness and byte total, bounded;  None when not idle.
 
-        A tree qualifies when every entry is a regular single-link file or an
-        empty-at-the-end directory, nothing inside is held open or is a
-        process cwd, and every mtime and ctime is at least the age floor old.
-        The walk is bounded;  exceeding the cap, an unreadable directory, a
-        symlink or any other non-regular entry fails the tree closed.
+        A tree qualifies when every entry stays on the tree's own device, is
+        a regular single-link file or a directory, is not held open and is
+        not a process cwd, and has mtime and ctime at least the age floor
+        old.  The walk is bounded;  exceeding the cap, an unreadable
+        directory, a symlink, a device hop or any other non-regular entry
+        fails the tree closed.
         """
         total = 0
         visited = 0
@@ -395,6 +396,8 @@ class Maintenance:
                 except OSError:
                     return None
                 if stat.S_ISLNK(s.st_mode) or not (stat.S_ISREG(s.st_mode) or stat.S_ISDIR(s.st_mode)):
+                    return None
+                if s.st_dev != intended:
                     return None
                 if (s.st_dev, s.st_ino) in active:
                     return None
@@ -857,14 +860,25 @@ class Maintenance:
                     except FileNotFoundError:
                         failed = True
                         break
+                    if s.st_dev != before.st_dev:
+                        # A nested mount is another filesystem's tree; the
+                        # inventory never walked it, so removal refuses it.
+                        failed = True
+                        break
+                    if (s.st_dev, s.st_ino) in active:
+                        # Covers nested directories too: a process whose cwd
+                        # is inside the tree holds that directory, and the
+                        # removal must leave it (HH-260).
+                        failed = True
+                        break
+                    if self.clock() - max(s.st_mtime, s.st_ctime) < age:
+                        failed = True
+                        break
                     if stat.S_ISDIR(s.st_mode):
                         stack.append(entry.path)
                         entries.append((entry.path, s, True))
                         continue
-                    if not stat.S_ISREG(s.st_mode) or (s.st_dev, s.st_ino) in active:
-                        failed = True
-                        break
-                    if self.clock() - max(s.st_mtime, s.st_ctime) < age:
+                    if not stat.S_ISREG(s.st_mode):
                         failed = True
                         break
                     entries.append((entry.path, s, False))
@@ -1189,11 +1203,18 @@ class Maintenance:
                         # that really holds it, so these are the real
                         # devices the reported bytes belong to.  Bytes are
                         # split per device so one filesystem's total is
-                        # never folded into another's.
+                        # never folded into another's.  A directory
+                        # candidate's inode st_size is the directory entry
+                        # itself, so DIR_SPECS bytes come from the recorded
+                        # tree totals instead (HH-260).
+                        tree_sizes = getattr(self, "dir_tree_sizes", {}) if strategy in DIR_SPECS else {}
                         item["filesystem_devices"] = sorted({int(s.st_dev) for _, s in candidates})
                         per_device = {}
-                        for _, s in candidates:
-                            per_device[int(s.st_dev)] = per_device.get(int(s.st_dev), 0) + int(s.st_size)
+                        for candidate_path, s in candidates:
+                            size = tree_sizes.get(candidate_path)
+                            if size is None:
+                                size = int(s.st_size)
+                            per_device[int(s.st_dev)] = per_device.get(int(s.st_dev), 0) + size
                         item["reclaimable_bytes_by_filesystem"] = {
                             str(dev): size for dev, size in sorted(per_device.items())}
                     sizes = self.candidate_bytes(strategy, candidates)
