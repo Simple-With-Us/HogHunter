@@ -142,9 +142,13 @@ class Maintenance:
 
     def record_mismatch(self, strategy, absolute, intended, real, path):
         """Record that a target's real device differs from the device its
-        strategy intends to relieve.  A mismatched target is never acted
-        on and its bytes are never reported under the intended
-        filesystem's accounting; the mismatch itself is the report."""
+        strategy intends to relieve.  The mismatch is always reported.
+        A directory or walk root that resolves onto another filesystem
+        is still acted on, but only under its real device's accounting:
+        its bytes are never reported under the intended filesystem.
+        An entry inside a tree that sits on a different device than the
+        tree's root is never entered or acted on; that crossing is the
+        boundary the accounting must not cross silently."""
         record = {"strategy": strategy, "path": absolute,
                   "resolved_path": str(self.resolved(path)),
                   "intended_device": intended, "real_device": real}
@@ -279,9 +283,18 @@ class Maintenance:
             return []
         intended = self.intended_device(directory_path)
         real = self.device_of(directory)
-        if intended is None or real is None or real != intended:
+        if real is None:
             self.record_mismatch(strategy, directory_path, intended, real, directory)
             return []
+        if real != intended:
+            # The target resolves onto another filesystem (a /tmp tmpfs,
+            # a symlink chain onto the fleet volume): record the
+            # mismatch, then act under the real device's accounting so
+            # a strategy that legitimately lives on its own filesystem
+            # is not a permanent no-op, and its bytes are never
+            # credited to the intended filesystem.
+            self.record_mismatch(strategy, directory_path, intended, real, directory)
+            intended = real
         candidates = []
         with os.scandir(directory) as entries:
             for i, entry in enumerate(entries):
@@ -319,9 +332,15 @@ class Maintenance:
                 continue
             intended = self.intended_device(root_path)
             real = self.device_of(root)
-            if intended is None or real is None or real != intended:
+            if real is None:
                 self.record_mismatch(strategy, root_path, intended, real, root)
                 continue
+            if real != intended:
+                # As in files(): record the mismatch and walk under the
+                # real device's accounting; entries that cross onto yet
+                # another device are still refused below.
+                self.record_mismatch(strategy, root_path, intended, real, root)
+                intended = real
             stack = [(root, 0)]
             while stack:
                 self.check()
@@ -754,8 +773,9 @@ class Maintenance:
                 item = {"id": strategy, "status": "skipped", "inventory_complete": False,
                         "candidate_count": 0, "removed_count": 0, "attempted_count": 0, "reason": "no eligible candidates"}
                 result["strategies"].append(item)
+                mismatch_start = len(self.filesystem_mismatches)
+                mismatch_copied = 0
                 try:
-                    mismatch_start = len(self.filesystem_mismatches)
                     if strategy in FILE_SPECS:
                         candidates = self.files(strategy)
                     elif strategy in WALK_SPECS:
@@ -769,11 +789,19 @@ class Maintenance:
                     if mismatches:
                         item["filesystem_mismatches"] = mismatches
                         result["filesystem_mismatches"].extend(mismatches)
+                        mismatch_copied = len(mismatches)
                     if candidates and strategy not in DOCKER_STRATEGIES:
-                        # Every candidate was verified on the filesystem its
-                        # strategy intends to relieve, so these are the real
-                        # devices the reported bytes belong to.
+                        # Every candidate was verified against the device
+                        # that really holds it, so these are the real
+                        # devices the reported bytes belong to.  Bytes are
+                        # split per device so one filesystem's total is
+                        # never folded into another's.
                         item["filesystem_devices"] = sorted({int(s.st_dev) for _, s in candidates})
+                        per_device = {}
+                        for _, s in candidates:
+                            per_device[int(s.st_dev)] = per_device.get(int(s.st_dev), 0) + int(s.st_size)
+                        item["reclaimable_bytes_by_filesystem"] = {
+                            str(dev): size for dev, size in sorted(per_device.items())}
                     sizes = self.candidate_bytes(strategy, candidates)
                     if sizes is not None:
                         item["reclaimable_bytes"] = sizes
@@ -810,6 +838,15 @@ class Maintenance:
                     item.update(status="ran" if item["removed_count"] or item["attempted_count"] else "skipped", reason="completed bounded eligible work")
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     item.update(status="failed", reason=type(exc).__name__)
+                finally:
+                    # Mismatch evidence recorded before an inventory
+                    # exception (a walk or directory limit, an OSError)
+                    # reaches the result on every exit path, not only on
+                    # a successful inventory.
+                    rest = self.filesystem_mismatches[mismatch_start + mismatch_copied:]
+                    if rest:
+                        item.setdefault("filesystem_mismatches", []).extend(rest)
+                        result["filesystem_mismatches"].extend(rest)
             statuses = [s["status"] for s in result["strategies"]]
             worked = any(s["removed_count"] or s["attempted_count"] for s in result["strategies"])
             if "failed" in statuses:
@@ -877,6 +914,12 @@ class Maintenance:
             if result["strategies"]:
                 result["reclaimable_bytes"] = sum(k for k in known if k is not None)
                 result["reclaimable_complete"] = all(k is not None for k in known)
+                per_filesystem = {}
+                for item in result["strategies"]:
+                    for dev, size in (item.get("reclaimable_bytes_by_filesystem") or {}).items():
+                        per_filesystem[dev] = per_filesystem.get(dev, 0) + size
+                if per_filesystem:
+                    result["reclaimable_bytes_by_filesystem"] = per_filesystem
             if held:
                 try:
                     self.audit(dict(result, event="finished"))
