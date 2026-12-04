@@ -16,6 +16,8 @@ final class StorageGrowthLayoutTests: XCTestCase {
         XCTAssertEqual(HogHunterPanel.clampedMountedDrivePage(2, count: 0), 0)
         XCTAssertEqual(HogHunterPanel.clampedMountedDrivePage(-1, count: 12), 0)
         XCTAssertEqual(HogHunterPanel.clampedMountedDrivePage(2, count: 6), 1)
+        XCTAssertEqual(HogHunterPanel.clampedMountedDrivePage(4, count: 12, pageSize: 3), 3)
+        XCTAssertEqual(HogHunterPanel.clampedMountedDrivePage(3, count: 5, pageSize: 3), 1)
     }
 
     private var dashboardStageWidth: CGFloat { HogHunterPanel.dashboardWidth - 154 - 24 - 36 }
@@ -359,17 +361,23 @@ final class StorageGrowthLayoutTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         try Data(#"{"coolify_ssh_host":"fixture"}"#.utf8)
             .write(to: directory.appendingPathComponent("config.json"))
+        let longFeedback = String(repeating: "Extra diagnostic detail from the action. ", count: 60)
         let processes = (0..<30).map { index in
             VPSProcess(pid: 90000 + index, name: "Server worker \(index + 1)",
                 startTime: Int64(index + 1), owner: "fixture", container: nil,
                 cpuPercent: Double(95 - index), memoryBytes: 300_000_000,
                 bootID: "fixture-boot", allowedActions: index == 0 ? [] : ["quit"],
-                protectionReason: index == 0 ? "Protected fixture" : nil)
+                protectionReason: index == 0 ? longFeedback : nil)
         }
         let snapshot = VPSStatusSnapshot(generatedAt: ISO8601DateFormatter().string(from: Date()),
-            host: "Fixture server", devices: ["root": VPSDevice(mount: "/", freeBytes: 120_000_000_000, note: "500GB disk")],
+            host: "Fixture server " + String(repeating: "with a longer hostname ", count: 8),
+            devices: [
+                "root": VPSDevice(mount: "/", freeBytes: 4_000_000_000, note: "500GB disk"),
+                "fleet_extra": VPSDevice(mount: "/mnt/fleet-extra", freeBytes: 7_000_000_000, note: "700GB disk"),
+            ],
             cpu: try JSONDecoder().decode(VPSCPU.self, from: Data(#"{"pct":32,"load1":2.1,"cores":16}"#.utf8)),
             memory: try JSONDecoder().decode(VPSMemory.self, from: Data(#"{"total_bytes":32000000000,"used_bytes":12000000000,"available_bytes":20000000000}"#.utf8)),
+            swap: VPSSwap(totalBytes: 8_000_000_000, usedBytes: 7_000_000_000, freeBytes: 1_000_000_000),
             processes: processes)
         let maintain = MaintainStore(supportDirectory: directory, repoRoot: directory,
             launcher: { _ in XCTFail("No maintenance action in a layout test"); return false },
@@ -382,6 +390,7 @@ final class StorageGrowthLayoutTests: XCTestCase {
         for _ in 0..<100 where maintain.vpsStore.snapshot == nil { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertEqual(maintain.vpsStore.snapshot?.processes?.count, 30)
         XCTAssertFalse(store.tick(), "No live sampler in layout validation")
+        var dashboardActivityHeights: [ActivityHeights] = []
         for (name, quick, size) in [
             ("quick", true, CGSize(width: 720, height: 640)),
             ("overview-minimum", false, CGSize(width: 860, height: 580)),
@@ -393,11 +402,20 @@ final class StorageGrowthLayoutTests: XCTestCase {
             host.appearance = NSAppearance(named: .aqua)
             XCTAssertLessThanOrEqual(host.fittingSize.width, size.width + 1)
             XCTAssertLessThanOrEqual(host.fittingSize.height, size.height + 1)
-            try render(host, size: size, name: "hh-overview-" + name)
             if quick {
-                try render(host, size: size, name: "hh-overview-" + name + "-scrolled", scrollToEnd: true)
+                try render(host, size: size, name: "hh-overview-" + name)
+                try render(host, size: size, name: "hh-overview-" + name + "-scrolled",
+                           scrollToEnd: true, activitySurface: .quickView)
+            } else {
+                let height = try render(host, size: size, name: "hh-overview-" + name,
+                                        activitySurface: .dashboard)
+                dashboardActivityHeights.append(try XCTUnwrap(height))
             }
         }
+        let minimum = try XCTUnwrap(dashboardActivityHeights.first)
+        let grown = try XCTUnwrap(dashboardActivityHeights.dropFirst().first)
+        XCTAssertGreaterThan(grown.mac, minimum.mac + 55, "Mac Activity should grow with the Dashboard")
+        XCTAssertGreaterThan(grown.server, minimum.server + 55, "Server Activity should grow with the Dashboard")
         let drives = MountedDriveStore(probe: {
             (1...12).map { index in
                 MountedDriveCandidate(name: "Fixture drive \(index)", path: "/Volumes/Fixture\(index)",
@@ -406,15 +424,7 @@ final class StorageGrowthLayoutTests: XCTestCase {
             }
         })
         await drives.refresh()
-        let crowded = NSHostingView(rootView: HogHunterPanel(isQuickView: true, mountedDrives: drives)
-            .environmentObject(store).defaultAppStorage(preferences).frame(width: 720, height: 640))
-        crowded.appearance = NSAppearance(named: .aqua)
-        try render(crowded, size: CGSize(width: 720, height: 640), name: "hh-overview-quick-many-drives")
-        try render(crowded, size: CGSize(width: 720, height: 640), name: "hh-overview-quick-many-drives-scrolled", scrollToEnd: true)
-        let crowdedDashboard = NSHostingView(rootView: HogHunterPanel(mountedDrives: drives)
-            .environmentObject(store).defaultAppStorage(preferences).frame(width: 860, height: 580))
-        crowdedDashboard.appearance = NSAppearance(named: .aqua)
-        try render(crowdedDashboard, size: CGSize(width: 860, height: 580), name: "hh-overview-many-drives-minimum")
+        XCTAssertEqual(drives.rows.count, 12)
         for scope in HogHunterPanel.HostScope.allCases {
             preferences.set(scope.rawValue, forKey: "dashboardHostScope")
             for (name, size) in [("minimum", CGSize(width: 860, height: 580)),
@@ -439,6 +449,23 @@ final class StorageGrowthLayoutTests: XCTestCase {
             host.appearance = NSAppearance(named: .aqua)
             try render(host, size: size, name: "hh-overview-" + name)
         }
+        XCTAssertGreaterThan(store.flaggedIssues.count, 3, "The fixture must fill the alert preview and overflow it")
+        store.lastNotice = "Mac notice: " + longFeedback
+        store.lastError = "Mac error: " + longFeedback
+        // A protected fixture produces feedback without reaching the server runner.
+        await store.serverControl.stop(process: processes[0], host: "")
+        XCTAssertEqual(store.serverControl.lastOutcome, .refused(longFeedback))
+        let crowded = NSHostingView(rootView: HogHunterPanel(isQuickView: true, mountedDrives: drives)
+            .environmentObject(store).defaultAppStorage(preferences).frame(width: 720, height: 640))
+        crowded.appearance = NSAppearance(named: .aqua)
+        try render(crowded, size: CGSize(width: 720, height: 640), name: "hh-overview-quick-many-drives")
+        try render(crowded, size: CGSize(width: 720, height: 640), name: "hh-overview-quick-many-drives-scrolled",
+                   scrollToEnd: true, activitySurface: .quickView)
+        let crowdedDashboard = NSHostingView(rootView: HogHunterPanel(mountedDrives: drives)
+            .environmentObject(store).defaultAppStorage(preferences).frame(width: 860, height: 580))
+        crowdedDashboard.appearance = NSAppearance(named: .aqua)
+        try render(crowdedDashboard, size: CGSize(width: 860, height: 580),
+                   name: "hh-overview-many-drives-minimum", activitySurface: .dashboard)
         XCTAssertTrue(processes[1].can(action: "quit"))
         XCTAssertFalse(processes[0].can(action: "quit"))
         XCTAssertNil(maintain.lastError)
@@ -497,25 +524,88 @@ final class StorageGrowthLayoutTests: XCTestCase {
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("hh165-render").path
     }
 
+    private enum ActivitySurface {
+        case dashboard, quickView
+    }
+
+    private typealias ActivityHeights = (mac: CGFloat, server: CGFloat)
+
+    private func outerScrollViews(in view: NSView) -> [NSScrollView] {
+        if let scrollView = view as? NSScrollView { return [scrollView] }
+        return view.subviews.flatMap { outerScrollViews(in: $0) }
+    }
+
+    private func scroll(_ list: NSScrollView, to point: NSPoint) {
+        list.contentView.scroll(to: point)
+        list.reflectScrolledClipView(list.contentView)
+    }
+
+    private func scrollToBottom(_ list: NSScrollView) {
+        guard let document = list.documentView else { return }
+        let clip = list.contentView.bounds
+        let y = document.isFlipped ? max(document.bounds.minY, document.bounds.maxY - clip.height) : document.bounds.minY
+        scroll(list, to: NSPoint(x: clip.minX, y: y))
+    }
+
+    private func assertIndependentActivityScroll(in host: NSView, surface: ActivitySurface) throws -> ActivityHeights {
+        let viewports = outerScrollViews(in: host).map { scrollView in
+            (scrollView: scrollView, frame: scrollView.contentView.convert(scrollView.contentView.bounds, to: host))
+        }
+        // Quick View may add a third, full-width scroll view when the
+        // summary caps; only the half-width Activity lanes are counted
+        // below, which is the behavior this assertion covers.
+        let lists = viewports.filter { $0.frame.width < host.bounds.width / 2 }
+            .sorted { $0.frame.minX < $1.frame.minX }
+        XCTAssertEqual(lists.count, 2, "Mac and Server Activity must each have a scroll view")
+        let mac = try XCTUnwrap(lists.first)
+        let server = try XCTUnwrap(lists.dropFirst().first)
+        XCTAssertLessThanOrEqual(mac.frame.maxX, server.frame.minX + 1)
+        XCTAssertEqual(mac.frame.midY, server.frame.midY, accuracy: 2, "The lists must sit side by side")
+        for list in lists {
+            XCTAssertGreaterThanOrEqual(list.frame.height, 90, "The Activity list needs room for multiple rows")
+            XCTAssertTrue(host.bounds.insetBy(dx: -1, dy: -1).contains(list.frame),
+                          "The Activity viewport must be wholly visible")
+        }
+        if surface == .dashboard {
+            let summaries = viewports.filter { $0.frame.width >= host.bounds.width / 2 }
+            XCTAssertEqual(summaries.count, 1, "Dashboard needs a separate resource summary viewport")
+            let summary = try XCTUnwrap(summaries.first)
+            XCTAssertGreaterThanOrEqual(summary.frame.height, 90, "The summary must stay visible at the minimum Dashboard size")
+            XCTAssertFalse(summary.frame.intersects(mac.frame), "The resource summary must have its own viewport")
+            XCTAssertFalse(summary.frame.intersects(server.frame), "The resource summary must have its own viewport")
+        }
+
+        for (list, other) in [(mac.scrollView, server.scrollView), (server.scrollView, mac.scrollView)] {
+            let start = list.contentView.bounds.origin
+            let otherStart = other.contentView.bounds.minY
+            scrollToBottom(list)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+            host.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(abs(list.contentView.bounds.minY - start.y), 75,
+                                 "The full list must scroll past several rows")
+            XCTAssertEqual(other.contentView.bounds.minY, otherStart, accuracy: 1,
+                           "Scrolling one host must not move the other host")
+            scroll(list, to: start)
+        }
+        return (mac.frame.height, server.frame.height)
+    }
+
+    @discardableResult
     private func render<V: View>(_ host: NSHostingView<V>, size: CGSize, name: String,
-                                 scrollToEnd: Bool = false) throws {
+                                 scrollToEnd: Bool = false, activitySurface: ActivitySurface? = nil) throws -> ActivityHeights? {
         host.frame = CGRect(origin: .zero, size: size)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = host
         host.layoutSubtreeIfNeeded()
         RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+        host.layoutSubtreeIfNeeded()
+        let activityHeights = try activitySurface.map { try assertIndependentActivityScroll(in: host, surface: $0) }
         if scrollToEnd {
-            func scrollViews(_ view: NSView) -> [NSScrollView] {
-                (view as? NSScrollView).map { [$0] } ?? view.subviews.flatMap { scrollViews($0) }
+            let lists = outerScrollViews(in: host).filter {
+                ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height
             }
-            let lists = scrollViews(host).filter { ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height }
-            XCTAssertFalse(lists.isEmpty, "The full process list must scroll, not truncate rows")
-            for list in lists {
-                guard let document = list.documentView else { continue }
-                let y = document.isFlipped ? max(0, document.bounds.height - list.contentView.bounds.height) : 0
-                list.contentView.scroll(to: NSPoint(x: 0, y: y))
-                list.reflectScrolledClipView(list.contentView)
-            }
+            XCTAssertFalse(lists.isEmpty, "The full process list must scroll past the visible rows")
+            for list in lists { scrollToBottom(list) }
             RunLoop.current.run(until: Date().addingTimeInterval(0.2))
             host.layoutSubtreeIfNeeded()
         }
@@ -548,6 +638,7 @@ final class StorageGrowthLayoutTests: XCTestCase {
         try XCTUnwrap(rep.representation(using: .png, properties: [:]))
             .write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + "-hover.png"))
         window.contentView = nil
+        return activityHeights
     }
 
     private func probeProcessSample(index: Int) -> ProcessSample {

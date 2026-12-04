@@ -9,19 +9,6 @@ private enum DashboardMountedDrives {
     static let shared = MountedDriveStore.shared
 }
 
-struct OverviewScrollViewportHeight: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-}
-
-/// The height the Overview's activity rows actually occupy, measured
-/// offscreen in layout tests so the rows can never silently clip to a
-/// fixed strip with their own scrollbar again.
-struct OverviewActivityHeight: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
-}
-
 enum PanelTab: String, CaseIterable, Identifiable {
     case overview = "Overview"
     case activity = "Activity"
@@ -66,6 +53,7 @@ struct HogHunterPanel: View {
     @State private var hasVisitedStorage = false
     @State private var hasVisitedNetwork = false
     @State private var storageSubTab: StorageSubTab = .apps
+    @State private var overviewSummaryHeight: CGFloat?
     private var storageViewTabBinding: Binding<StorageTab> {
         Binding(
             get: {
@@ -420,32 +408,47 @@ struct HogHunterPanel: View {
     }
 
     private var overview: some View {
-        // The preview rows share the same scroll as the resource summary.
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    overviewLinks(for: .mac)
-                    overviewLinks(for: .server)
+        GeometryReader { viewport in
+            let sectionSpacing: CGFloat = 12
+            let minimumActivityHeight: CGFloat = 160
+            let summaryLimit = max(0, viewport.size.height - sectionSpacing - minimumActivityHeight)
+            VStack(alignment: .leading, spacing: sectionSpacing) {
+                ScrollView(.vertical) {
+                    overviewSummary
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height.rounded(.up) }) { height in
+                            overviewSummaryHeight = height
+                        }
                 }
-                if store.isStale { lateReadingsControl }
-                cpuSection
-                ramSection
-                storageSection
+                // Only a short window needs the summary to scroll. The
+                // Activity lists get the space beyond its measured content.
+                .frame(height: min(overviewSummaryHeight ?? summaryLimit, summaryLimit))
+                .scrollBounceBehavior(.basedOnSize)
+                .accessibilityLabel("Resource Summary")
+
                 CompactActivityLists(vps: store.maintain.vpsStore, isOverview: true)
-                panelActionFeedback
-                if store.maintain.vpsStore.configuredHost.isEmpty {
-                    Text("No server configured.\u{00A0} Set an SSH host in Settings to see server readings.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                    .frame(minHeight: minimumActivityHeight, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .background(
-            GeometryReader { viewport in
-                Color.clear.preference(key: OverviewScrollViewportHeight.self, value: viewport.size.height)
-            }
-        )
         .accessibilityLabel("Overview of Mac and server resources")
+    }
+
+    private var overviewSummary: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                overviewLinks(for: .mac)
+                overviewLinks(for: .server)
+            }
+            if store.isStale { lateReadingsControl }
+            cpuSection
+            ramSection
+            storageSection
+            if store.maintain.vpsStore.configuredHost.isEmpty {
+                Text("No server configured.\u{00A0} Set an SSH host in Settings to see server readings.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     private func overviewLinks(for scope: HostScope) -> some View {
@@ -572,6 +575,8 @@ struct HogHunterPanel: View {
         .padding(.top, 18)
         .fixedSize(horizontal: false, vertical: true)
         .hidden()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { newHeight in
             if quickViewFixedContentHeight != newHeight { quickViewFixedContentHeight = newHeight }
         }
@@ -1124,23 +1129,35 @@ struct HogHunterPanel: View {
     /// Time Machine destination - or a backup volume that is renamed or
     /// repurposed - shows exactly the drives it actually has, and nothing
     /// reads "Not identified" for a drive that is simply gone.
-    private var mountedDrivePageCount: Int {
-        max(1, (mountedDrives.rows.count + 4) / 5)
+    private var mountedDrivePageSize: Int {
+        isQuickView ? 3 : 5
     }
 
-    static func clampedMountedDrivePage(_ page: Int, count: Int) -> Int {
-        min(max(0, page), max(1, (count + 4) / 5) - 1)
+    private static func mountedDrivePageCount(count: Int, pageSize: Int) -> Int {
+        max(1, (count + pageSize - 1) / pageSize)
+    }
+
+    private var mountedDrivePageCount: Int {
+        Self.mountedDrivePageCount(count: mountedDrives.rows.count, pageSize: mountedDrivePageSize)
+    }
+
+    static func clampedMountedDrivePage(_ page: Int, count: Int, pageSize: Int = 5) -> Int {
+        min(max(0, page), mountedDrivePageCount(count: count, pageSize: pageSize) - 1)
     }
 
     private var currentMountedDrivePage: Int {
-        Self.clampedMountedDrivePage(mountedDrivePage, count: mountedDrives.rows.count)
+        Self.clampedMountedDrivePage(mountedDrivePage, count: mountedDrives.rows.count, pageSize: mountedDrivePageSize)
+    }
+
+    private var mountedDrivePageStart: Int {
+        currentMountedDrivePage * mountedDrivePageSize
     }
 
     private var pagedMountedDrives: [MountedDriveUsage] {
-        Array(mountedDrives.rows.dropFirst(currentMountedDrivePage * 5).prefix(5))
+        Array(mountedDrives.rows.dropFirst(mountedDrivePageStart).prefix(mountedDrivePageSize))
     }
 
-    /// Paging for more than five drives.  Compact is the Overview and
+    /// Paging when there are more drives than fit.  Compact is the Overview and
     /// drop-down column: chevrons at mini size and a 9-point label, sized to
     /// the column's own text.
     @ViewBuilder private func mountedDrivePageControls(compact: Bool) -> some View {
@@ -1151,7 +1168,8 @@ struct HogHunterPanel: View {
                     mountedDrivePage = currentMountedDrivePage - 1
                 }
                 Spacer()
-                Text("Drives \(currentMountedDrivePage * 5 + 1)–\(min((currentMountedDrivePage + 1) * 5, mountedDrives.rows.count)) of \(mountedDrives.rows.count)")
+                let lastDrive = min(mountedDrivePageStart + mountedDrivePageSize, mountedDrives.rows.count)
+                Text("Drives \(mountedDrivePageStart + 1)–\(lastDrive) of \(mountedDrives.rows.count)")
                     .font(compact ? .system(size: 9) : .caption).foregroundStyle(.secondary)
                 Spacer()
                 drivePageButton(compact ? "Next Drives" : "Next", systemImage: "chevron.right",
@@ -1749,8 +1767,7 @@ private struct MacSortDirectionButton: View {
     }
 }
 
-/// The dashboard previews each list in its page scroll; the menu bar gives
-/// both lists their own scrollable lanes in the remaining panel space.
+/// Both surfaces use separate, full-height Activity lists for each host.
 private struct CompactActivityLists: View {
     @EnvironmentObject private var store: HogStore
     @ObservedObject var vps: VPSStatusStore
@@ -1759,24 +1776,20 @@ private struct CompactActivityLists: View {
 
     @State private var processSample: ProcessSampleReport?
 
-    private let previewLimit = 6
-
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HHSectionHeader("Activity", systemImage: "chart.bar.xaxis", density: .compact)
+            HHSectionHeader("Activity", systemImage: "chart.bar.xaxis", density: .compact) {
+                if vps.configuredHost.isEmpty {
+                    ServerControlOutcomeView(control: store.serverControl, compact: true)
+                }
+            }
             HStack(alignment: .top, spacing: 6) {
                 macColumn
                 if !vps.configuredHost.isEmpty {
                     serverColumn
                 }
             }
-            .frame(maxHeight: isOverview ? nil : .infinity, alignment: .topLeading)
-            .background {
-                GeometryReader { rows in
-                    Color.clear.preference(key: OverviewActivityHeight.self, value: rows.size.height)
-                }
-            }
-            ServerControlOutcomeView(control: store.serverControl)
+            .frame(maxHeight: .infinity, alignment: .topLeading)
         }
         .sheet(item: $processSample) { ProcessSampleReportView(report: $0) }
     }
@@ -1785,6 +1798,9 @@ private struct CompactActivityLists: View {
         activityColumn(
             title: "Mac", symbol: "laptopcomputer", scope: store.window.rawValue
         ) {
+            if store.lastNotice != nil || store.lastError != nil {
+                ActivityActionFeedbackButton(title: "Mac Action Feedback", notice: store.lastNotice, error: store.lastError)
+            }
             Picker("Sort Mac Activity By", selection: $store.sort) {
                 ForEach(HogSort.allCases) { sort in
                     Text(sort.rawValue).tag(sort)
@@ -1795,7 +1811,7 @@ private struct CompactActivityLists: View {
             if store.rows.isEmpty {
                 emptyMessage(store.hasBaseline ? "Nothing heavy in this reading." : HHReadingText.measuring)
             }
-            ForEach(store.rows.prefix(displayedCount(store.rows.count))) { row in
+            ForEach(store.rows) { row in
                 HStack(spacing: 5) {
                     processName(row.name)
                     if row.isTamed {
@@ -1822,6 +1838,7 @@ private struct CompactActivityLists: View {
         let readingIsStale = vps.isStale || vps.lastReadError != nil
             || CompanionServerStatus.readingState(generatedAt: vps.snapshot?.generatedAtDate, now: .now) != .ok
         return activityColumn(title: "Server", symbol: "server.rack") {
+            ServerControlOutcomeView(control: store.serverControl, compact: true)
             Picker("Sort Server Activity By", selection: $serverRank) {
                 Text("CPU").tag(ServerProcessRank.cpu)
                 Text("Memory").tag(ServerProcessRank.memory)
@@ -1832,7 +1849,7 @@ private struct CompactActivityLists: View {
                              ? (vps.isLoading ? HHReadingText.reading : HHReadingText.none)
                              : "No processes in the server’s latest reading.")
             }
-            ForEach(processes.prefix(displayedCount(processes.count))) { process in
+            ForEach(processes) { process in
                 HStack(spacing: 5) {
                     processName(process.name)
                     if let container = process.container, !container.isEmpty {
@@ -1893,22 +1910,14 @@ private struct CompactActivityLists: View {
             }
             .font(.system(size: 9))
             .frame(minHeight: 21)
-            if isOverview {
-                VStack(alignment: .leading, spacing: 3, content: rows)
-            } else {
-                ScrollView(.vertical) {
-                    LazyVStack(alignment: .leading, spacing: 3, content: rows)
-                }
-                .accessibilityLabel("\(title) Activity")
+            ScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: 3, content: rows)
             }
+            .accessibilityLabel("\(title) Activity")
         }
         .padding(5)
-        .frame(maxWidth: .infinity, maxHeight: isOverview ? nil : .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    private func displayedCount(_ total: Int) -> Int {
-        isOverview ? min(previewLimit, total) : total
     }
 
     private func processName(_ name: String) -> some View {
