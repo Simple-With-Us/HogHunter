@@ -87,8 +87,10 @@ def parse_server_maintenance_result(text: str) -> dict[str, Any]:
     for item in strategies:
         if (not isinstance(item, dict) or item.get("id") not in
                 ("package-cache", "rotated-logs", "docker-images", "docker-build-cache",
-                 "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived")
-                or item["id"] in seen or item.get("status") not in ("ran", "skipped", "failed", "partial")):
+                 "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived",
+                 "agent-tmp-dirs")
+                or item["id"] in seen or item.get("status") not in ("ran", "skipped", "failed", "partial",
+                                                                    "report-only")):
             raise ValueError("invalid strategy result")
         seen.add(item["id"])
         for field in ("candidate_count", "removed_count", "attempted_count"):
