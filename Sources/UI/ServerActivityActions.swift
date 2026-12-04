@@ -276,7 +276,7 @@ struct ActivityActionFeedbackButton: View {
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
         .foregroundStyle(error == nil ? Color.secondary : Color.red)
-        .help(title)
+        .help(error ?? notice ?? title)
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             ViewThatFits(in: .vertical) {
                 details
