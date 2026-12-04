@@ -18,8 +18,22 @@ import uuid
 
 VERSION = 1
 STRATEGIES = ("package-cache", "rotated-logs", "docker-images", "docker-build-cache",
-              "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived")
+              "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived",
+              "agent-tmp-dirs")
 DOCKER_STRATEGIES = ("docker-images", "docker-build-cache")
+# Directory strategies (HH-260):  one root;  a candidate is a directory
+# directly under the root whose WHOLE tree is at least the age floor old.
+# Names on the denylist are never eligible.  The strategy stays report-only
+# until the directory naming is agreed by the owner;  flipping
+# AGENT_TMP_DIRS_REPORT_ONLY to False is that decision, not a code change.
+AGENT_TMP_DIRS_REPORT_ONLY = True
+DIR_WALK_LIMIT = 2000
+DIR_SPECS = {
+    "agent-tmp-dirs": ("/tmp", 7 * 86400,
+                       (".X11-unix", ".ICE-unix", ".font-unix", ".Test-unix",
+                        ".XIM-unix", "snap-private-tmp"),
+                       ("systemd-private-", "snap.")),
+}
 # Shallow single-directory file strategies: directory, filename pattern, age
 # floor in seconds, and name fragments that are never eligible.  Age floors
 # for the strategies ported in HH-241 are chosen defaults at least as strict
@@ -264,6 +278,18 @@ class Maintenance:
                 if not process.name.isdecimal():
                     continue
                 try:
+                    # A process's working directory is a hold on a directory
+                    # tree even with no descriptor open inside it, so the
+                    # cwd target joins the active set (HH-260).
+                    count += 1
+                    self.check()
+                    if count > 50000:
+                        raise StopWork("file descriptor inventory limit")
+                    try:
+                        s = os.stat(Path(process.path) / "cwd")
+                        found.add((s.st_dev, s.st_ino))
+                    except FileNotFoundError:
+                        pass
                     with os.scandir(Path(process.path) / "fd") as descriptors:
                         for fd in descriptors:
                             count += 1
@@ -278,6 +304,110 @@ class Maintenance:
                 except FileNotFoundError:
                     pass
         return found
+
+    def dir_trees(self, strategy):
+        """Inventory orphaned agent scratch directories under one root (HH-260).
+
+        A candidate is one directory directly under the root:  not a symlink,
+        not excluded by name, not protected, its own mtime and ctime at least
+        the age floor old, its (dev, inode) not held by a running process, and
+        no entry inside (bounded walk) modified or created within the age
+        floor -- the whole tree is idle.  Symlinks and non-regular entries
+        inside make the tree ineligible, so removal never meets one.  Bytes
+        are counted per tree into dir_tree_sizes;  hard-linked files inside
+        are removed if the owner activates the strategy but are never
+        credited bytes, because the space lives at the other links.
+        """
+        root_path, age, excluded_names, excluded_prefixes = DIR_SPECS[strategy]
+        root = self.path(root_path)
+        if not root.exists() or root.is_symlink() or self.protected(root):
+            return []
+        intended = self.intended_device(root_path)
+        real = self.device_of(root)
+        if real is None:
+            self.record_mismatch(strategy, root_path, intended, real, root)
+            return []
+        if real != intended:
+            self.record_mismatch(strategy, root_path, intended, real, root)
+            intended = real
+        active = self.active_files()
+        self.dir_tree_sizes = {}
+        self.dir_walk_capped = 0
+        candidates = []
+        with os.scandir(root) as entries:
+            for i, entry in enumerate(entries):
+                self.check()
+                if i >= LIMIT:
+                    raise StopWork("directory inventory limit")
+                if entry.name in excluded_names:
+                    continue
+                if any(entry.name.startswith(prefix) for prefix in excluded_prefixes):
+                    continue
+                if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                s = entry.stat(follow_symlinks=False)
+                if s.st_dev != intended:
+                    self.record_mismatch(strategy, root_path + "/" + entry.name,
+                                         intended, s.st_dev, Path(entry.path))
+                    continue
+                if self.protected(Path(entry.path)):
+                    continue
+                if (s.st_dev, s.st_ino) in active:
+                    continue
+                if self.clock() - max(s.st_mtime, s.st_ctime) < age:
+                    continue
+                size = self.dir_tree_idle_bytes(entry.path, age, active, intended)
+                if size is None:
+                    continue
+                candidates.append((entry.path, s))
+                self.dir_tree_sizes[entry.path] = size
+        candidates.sort(key=lambda item: item[0])
+        return candidates
+
+    def dir_tree_idle_bytes(self, directory, age, active, intended):
+        """Whole-tree idleness and byte total, bounded;  None when not idle.
+
+        A tree qualifies when every entry stays on the tree's own device, is
+        a regular single-link file or a directory, is not held open and is
+        not a process cwd, and has mtime and ctime at least the age floor
+        old.  The walk is bounded;  exceeding the cap, an unreadable
+        directory, a symlink, a device hop or any other non-regular entry
+        fails the tree closed.
+        """
+        total = 0
+        visited = 0
+        stack = [directory]
+        while stack:
+            self.check()
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    listing = list(entries)
+            except OSError:
+                return None
+            for entry in listing:
+                self.check()
+                visited += 1
+                if visited > DIR_WALK_LIMIT:
+                    self.dir_walk_capped += 1
+                    return None
+                try:
+                    s = entry.stat(follow_symlinks=False)
+                except OSError:
+                    return None
+                if stat.S_ISLNK(s.st_mode) or not (stat.S_ISREG(s.st_mode) or stat.S_ISDIR(s.st_mode)):
+                    return None
+                if s.st_dev != intended:
+                    return None
+                if (s.st_dev, s.st_ino) in active:
+                    return None
+                if self.clock() - max(s.st_mtime, s.st_ctime) < age:
+                    return None
+                if stat.S_ISDIR(s.st_mode):
+                    stack.append(entry.path)
+                elif s.st_nlink == 1:
+                    total += int(s.st_size)
+        return total
 
     def files(self, strategy):
         directory_path, pattern, age, excluded = FILE_SPECS[strategy]
@@ -470,6 +600,12 @@ class Maintenance:
         directory listing; image sizes from one inspect of the exact
         identities; build-cache sizes are only reported when every candidate
         carried a parseable buildx Size."""
+        if strategy in DIR_SPECS:
+            known = getattr(self, "dir_tree_sizes", {})
+            values = [known.get(identity) for identity, _ in candidates]
+            if any(value is None for value in values):
+                return None
+            return sum(values)
         if strategy not in DOCKER_STRATEGIES:
             return sum(int(s.st_size) for _, s in candidates)
         if strategy == "docker-images":
@@ -670,6 +806,138 @@ class Maintenance:
             os.close(fd)
         return removed
 
+    def remove_dir_trees(self, strategy, candidates, progress=None):
+        """Remove inventoried agent scratch trees with per-tree revalidation.
+
+        Each tree is re-walked at removal time:  the directory stat must be
+        unchanged, every entry must still be a regular single-link file or a
+        directory, nothing may be open or a process cwd, and nothing may be
+        fresher than the inventory age floor.  Any surprise skips the whole
+        tree.  Files are unlinked through their own parent directory
+        descriptor;  directories are then removed bottom-up with the same
+        descriptor discipline.  Hard-linked files are unlinked but are never
+        credited bytes.  A tree whose removal is interrupted stays partially
+        removed, and its files are still counted exactly as unlinked.
+        """
+        _root_path, age, _names, _prefixes = DIR_SPECS[strategy]
+        active = self.active_files()
+        removed = 0
+        for full_path, before in candidates:
+            self.check()
+            tree = Path(full_path)
+            if self.protected(tree):
+                raise ValueError("directory became protected")
+            try:
+                after = tree.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns):
+                continue
+            if (after.st_dev, after.st_ino) in active:
+                continue
+            entries = []
+            failed = False
+            visited = 0
+            stack = [str(tree)]
+            while stack and not failed:
+                self.check()
+                current = stack.pop()
+                try:
+                    with os.scandir(current) as listing:
+                        found = list(listing)
+                except OSError:
+                    failed = True
+                    break
+                for entry in found:
+                    self.check()
+                    visited += 1
+                    if visited > DIR_WALK_LIMIT:
+                        failed = True
+                        break
+                    try:
+                        s = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        failed = True
+                        break
+                    if s.st_dev != before.st_dev:
+                        # A nested mount is another filesystem's tree; the
+                        # inventory never walked it, so removal refuses it.
+                        failed = True
+                        break
+                    if (s.st_dev, s.st_ino) in active:
+                        # Covers nested directories too: a process whose cwd
+                        # is inside the tree holds that directory, and the
+                        # removal must leave it (HH-260).
+                        failed = True
+                        break
+                    if self.clock() - max(s.st_mtime, s.st_ctime) < age:
+                        failed = True
+                        break
+                    if stat.S_ISDIR(s.st_mode):
+                        stack.append(entry.path)
+                        entries.append((entry.path, s, True))
+                        continue
+                    if not stat.S_ISREG(s.st_mode):
+                        failed = True
+                        break
+                    entries.append((entry.path, s, False))
+            if failed:
+                continue
+            for path, s, _is_dir in sorted((e for e in entries if not e[2]), key=lambda e: e[0], reverse=True):
+                self.check()
+                parent = Path(path).parent
+                if self.protected(parent):
+                    raise ValueError("directory became protected")
+                try:
+                    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                except OSError:
+                    continue
+                try:
+                    now = os.stat(Path(path).name, dir_fd=fd, follow_symlinks=False)
+                    if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns, now.st_ctime_ns) != (
+                            s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns):
+                        continue
+                    if (now.st_dev, now.st_ino) in active or not stat.S_ISREG(now.st_mode):
+                        continue
+                    os.unlink(Path(path).name, dir_fd=fd)
+                    removed += 1
+                    if now.st_nlink == 1:
+                        self.removed_file_bytes += now.st_size
+                    if progress is not None:
+                        progress(removed)
+                finally:
+                    os.close(fd)
+            for path, _s, _is_dir in sorted((e for e in entries if e[2]), key=lambda e: e[0], reverse=True):
+                self.check()
+                parent = Path(path).parent
+                if self.protected(parent):
+                    raise ValueError("directory became protected")
+                try:
+                    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                except OSError:
+                    continue
+                try:
+                    try:
+                        os.rmdir(Path(path).name, dir_fd=fd)
+                    except OSError:
+                        pass
+                finally:
+                    os.close(fd)
+            try:
+                parent = tree.parent
+                fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError:
+                return removed
+            try:
+                try:
+                    os.rmdir(tree.name, dir_fd=fd)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+        return removed
+
     def remove_walk_files(self, candidates, progress=None):
         """Unlink walk candidates with the same revalidation as remove_files:
         unchanged stat tuple, single link, regular file, not open, and no
@@ -846,7 +1114,7 @@ class Maintenance:
         op.unlink()
         self.lock.rmdir()
 
-    def execute(self, mode="scheduled", strategies=("package-cache", "rotated-logs", "docker-build-cache", "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived"), confirm=False, dry_run=False, manual=False):
+    def execute(self, mode="scheduled", strategies=("package-cache", "rotated-logs", "docker-build-cache", "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived", "agent-tmp-dirs"), confirm=False, dry_run=False, manual=False):
         started = self.monotonic()
         before = self.disk()
         result = {"schema_version": VERSION, "tool": "hoghunter-server-maintenance", "mode": mode,
@@ -918,6 +1186,8 @@ class Maintenance:
                         candidates = self.files(strategy)
                     elif strategy in WALK_SPECS:
                         candidates = self.walk_files(strategy)
+                    elif strategy in DIR_SPECS:
+                        candidates = self.dir_trees(strategy)
                     else:
                         candidates = self.docker_candidates(strategy)
                     item["candidate_count"] = len(candidates)
@@ -933,11 +1203,18 @@ class Maintenance:
                         # that really holds it, so these are the real
                         # devices the reported bytes belong to.  Bytes are
                         # split per device so one filesystem's total is
-                        # never folded into another's.
+                        # never folded into another's.  A directory
+                        # candidate's inode st_size is the directory entry
+                        # itself, so DIR_SPECS bytes come from the recorded
+                        # tree totals instead (HH-260).
+                        tree_sizes = getattr(self, "dir_tree_sizes", {}) if strategy in DIR_SPECS else {}
                         item["filesystem_devices"] = sorted({int(s.st_dev) for _, s in candidates})
                         per_device = {}
-                        for _, s in candidates:
-                            per_device[int(s.st_dev)] = per_device.get(int(s.st_dev), 0) + int(s.st_size)
+                        for candidate_path, s in candidates:
+                            size = tree_sizes.get(candidate_path)
+                            if size is None:
+                                size = int(s.st_size)
+                            per_device[int(s.st_dev)] = per_device.get(int(s.st_dev), 0) + size
                         item["reclaimable_bytes_by_filesystem"] = {
                             str(dev): size for dev, size in sorted(per_device.items())}
                     sizes = self.candidate_bytes(strategy, candidates)
@@ -950,11 +1227,21 @@ class Maintenance:
                     if not mutating:
                         item.update(status="planned", reason="age-qualified candidates; no changes")
                         continue
+                    if strategy in DIR_SPECS and AGENT_TMP_DIRS_REPORT_ONLY:
+                        # The directory naming is not agreed yet (HH-260):
+                        # the inventory is the deliverable, and nothing is
+                        # removed in any mode until the owner activates it.
+                        item.update(status="report-only",
+                                    reason="agent scratch directory naming not agreed; report-only by owner request")
+                        continue
                     if strategy in FILE_SPECS:
                         item["removed_count"] = self.remove_files(strategy, candidates,
                             progress=lambda count: item.update(removed_count=count))
                     elif strategy in WALK_SPECS:
                         item["removed_count"] = self.remove_walk_files(candidates,
+                            progress=lambda count: item.update(removed_count=count))
+                    elif strategy in DIR_SPECS:
+                        item["removed_count"] = self.remove_dir_trees(strategy, candidates,
                             progress=lambda count: item.update(removed_count=count))
                     else:
                         for identity in candidates:
@@ -994,6 +1281,9 @@ class Maintenance:
                 result.update(status="ran", reason="completed eligible maintenance")
             elif "planned" in statuses:
                 result.update(status="planned", reason="eligible maintenance planned; no changes")
+            elif "report-only" in statuses:
+                result.update(status="skipped",
+                              reason="agent scratch directories reported; removal awaits the naming agreement")
         except StopWork as exc:
             result.update(status="cancelled" if self.cancelled else "partial", reason=str(exc))
             for item in result["strategies"]:

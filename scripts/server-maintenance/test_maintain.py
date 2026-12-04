@@ -438,6 +438,81 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(outside.exists())
         self.assertEqual(self.commands, [])
 
+    def test_agent_tmp_dirs_only_old_idle_trees_are_eligible(self):
+        scratch = self.make_file("tmp/agentic-vitest-1cb86-mx7u9gcp/run/inner.js", b"scratch")
+        self.make_file("tmp/agentic-vitest-1cb86-mx7u9gcp/run/deep/result.json", b"{}")
+        self.assertEqual([name for name, _ in self.tool.dir_trees("agent-tmp-dirs")],
+                         [str(scratch.parent.parent)])
+        self.tool.clock = lambda: 0
+        self.assertEqual(self.tool.dir_trees("agent-tmp-dirs"), [])
+
+    def test_agent_tmp_dirs_denylist_symlink_fresh_and_nonregular_refused(self):
+        self.make_file("tmp/afc-mcp1/old.txt")
+        self.make_file("tmp/systemd-private-system/system/old.conf")
+        self.make_file("tmp/snap-private-tmp/old.txt")
+        self.make_file("tmp/snap.store/old.txt")
+        self.make_file("tmp/.X11-unix/X0")
+        target = self.root / "tmp/afc-open/old.txt"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"x")
+        (self.root / "tmp/afc-link").symlink_to(target.parent)
+        fresh = self.make_file("tmp/asx/just-written.txt")
+        import os as _os
+        _os.utime(fresh, (self.now - 100, self.now - 100))
+        pipe = self.root / "tmp/afc-fifo/pipe"
+        pipe.parent.mkdir(parents=True, exist_ok=True)
+        _os.mkfifo(pipe)
+        names = [name for name, _ in self.tool.dir_trees("agent-tmp-dirs")]
+        self.assertEqual(sorted(names), sorted([str(self.root / "tmp/afc-mcp1"),
+                                                str(target.parent)]))
+
+    def test_agent_tmp_dirs_report_only_in_run_mode(self):
+        self.make_file("tmp/afc-main-2808/out.log", b"log")
+        result = self.tool.execute("run", ["agent-tmp-dirs"], True)
+        item = result["strategies"][0]
+        self.assertEqual(item["status"], "report-only")
+        self.assertEqual(item["removed_count"], 0)
+        self.assertEqual(item["candidate_count"], 1)
+        self.assertTrue((self.root / "tmp/afc-main-2808/out.log").exists())
+        self.assertEqual(self.commands, [])
+
+    def test_agent_tmp_dirs_whose_dir_is_a_process_cwd_is_not_reported(self):
+        directory = self.root / "tmp/afc-cwd-held"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "old.txt").write_bytes(b"x")
+        s = directory.stat()
+        self.tool.active_files = lambda: {(s.st_dev, s.st_ino)}
+        self.assertEqual(self.tool.dir_trees("agent-tmp-dirs"), [])
+        self.tool.active_files = lambda: set()
+        self.assertEqual(len(self.tool.dir_trees("agent-tmp-dirs")), 1)
+
+    def test_agent_tmp_dirs_is_in_scheduled_defaults(self):
+        result = self.tool.execute()
+        ids = [item["id"] for item in result["strategies"]]
+        self.assertIn("agent-tmp-dirs", ids)
+
+    def test_agent_tmp_dirs_remove_dir_trees_removes_idle_tree_when_activated(self):
+        directory = self.make_file("tmp/afc-activated/run/old.txt", b"payload")
+        self.make_file("tmp/afc-activated/run/nested/deep.txt", b"deep")
+        m.AGENT_TMP_DIRS_REPORT_ONLY = False
+        self.addCleanup(setattr, m, "AGENT_TMP_DIRS_REPORT_ONLY", True)
+        candidates = self.tool.dir_trees("agent-tmp-dirs")
+        removed = self.tool.remove_dir_trees("agent-tmp-dirs", candidates)
+        self.assertEqual(removed, 2)
+        self.assertFalse(directory.parent.parent.exists())
+
+    def test_agent_tmp_dirs_remove_dir_trees_skips_when_a_file_turned_fresh(self):
+        fresh = self.make_file("tmp/afc-turned-fresh/run/old.txt", b"payload")
+        m.AGENT_TMP_DIRS_REPORT_ONLY = False
+        self.addCleanup(setattr, m, "AGENT_TMP_DIRS_REPORT_ONLY", True)
+        import time as _time
+        candidates = self.tool.dir_trees("agent-tmp-dirs")
+        import os as _os
+        _os.utime(fresh, (self.now - 100, self.now - 100))
+        removed = self.tool.remove_dir_trees("agent-tmp-dirs", candidates)
+        self.assertEqual(removed, 0)
+        self.assertTrue(fresh.exists())
+
     def test_stale_tmp_apt_crash_and_journal_archived_selection(self):
         tmp = self.make_file("tmp/stale-file")
         self.make_file("tmp/nested/inner")
