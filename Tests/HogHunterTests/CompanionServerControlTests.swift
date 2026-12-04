@@ -682,6 +682,21 @@ final class CompanionServerActionsTests: XCTestCase {
         XCTAssertFalse(setup.control.called)
     }
 
+    /// HH-255: a row that is only on the Memory shortlist the phone was
+    /// sent still resolves, because the action routes check the union of
+    /// both advertised shortlists against the collector's sampled rows.
+    func testAMemoryShortlistOnlyRowActs() async throws {
+        var sampled = (0..<20).map { index in
+            VPSProcess(pid: 100 + index, name: "p\(index)", startTime: 5, owner: nil, container: nil, cpuPercent: Double(20 - index), memoryBytes: 100, bootID: "b", allowedActions: ["quit"])
+        }
+        let memoryLeader = VPSProcess(pid: 999, name: "memory-leader", startTime: 5, owner: nil, container: nil, cpuPercent: 0, memoryBytes: 9_000_000, bootID: "b", allowedActions: ["quit"])
+        sampled.append(memoryLeader)
+        let setup = try await make(reading: reading(processes: sampled))
+        let reply = await setup.actions.perform(.process(rowId: processID(memoryLeader), action: "quit"), device: "d")
+        XCTAssertEqual(reply.status, 200)
+        XCTAssertTrue(setup.control.called)
+    }
+
     func testAStaleReadingDoesNothing() async throws {
         let setup = try await make(reading: reading(age: CompanionServerStatus.staleAfter + 60))
         for request: CompanionServerActionRequest in [
