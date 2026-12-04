@@ -95,6 +95,8 @@ class Maintenance:
         self.owner = None
         self.lock_state = "unknown"
         self.removed_file_bytes = 0
+        self.filesystem_mismatches = []
+        self._mismatch_keys = set()
 
     def path(self, absolute):
         return self.root / absolute.lstrip("/")
@@ -110,21 +112,76 @@ class Maintenance:
         return {"free_bytes": s.f_bavail * s.f_frsize, "total_bytes": s.f_blocks * s.f_frsize,
                 "used_percent": round(100 * (s.f_blocks - s.f_bfree) / s.f_blocks, 2)}
 
+    @staticmethod
+    def resolved(path):
+        """The fully resolved path: every symlink component followed."""
+        return Path(os.path.realpath(path))
+
+    def device_of(self, path):
+        """The real filesystem device behind a path, from a stat of its
+        fully resolved form, or None when the path cannot be stated.  A
+        path name alone never states a filesystem: a chain such as
+        /data/backups -> /mnt/fleet-extra/backups -> /backups can land on
+        a different device than the name suggests (measured on the fleet
+        server, 2026-11-30), so every act and every reported byte in this
+        tool is attributed through this resolution, never the name."""
+        try:
+            return os.stat(self.resolved(path)).st_dev
+        except OSError:
+            return None
+
+    def intended_device(self, absolute):
+        """The device a target path is accounted against: the device
+        behind the fleet-extra mount for targets under it, the root
+        device for every other target.  The anchor itself is resolved,
+        so the intended device is the real device of the filesystem the
+        strategy exists to relieve, not a device inferred from a name."""
+        if absolute == "/mnt/fleet-extra" or absolute.startswith("/mnt/fleet-extra/"):
+            return self.device_of(self.path("/mnt/fleet-extra"))
+        return self.device_of(self.root)
+
+    def record_mismatch(self, strategy, absolute, intended, real, path):
+        """Record that a target's real device differs from the device its
+        strategy intends to relieve.  The mismatch is always reported.
+        A directory or walk root that resolves onto another filesystem
+        is still acted on, but only under its real device's accounting:
+        its bytes are never reported under the intended filesystem.
+        An entry inside a tree that sits on a different device than the
+        tree's root is never entered or acted on; that crossing is the
+        boundary the accounting must not cross silently."""
+        record = {"strategy": strategy, "path": absolute,
+                  "resolved_path": str(self.resolved(path)),
+                  "intended_device": intended, "real_device": real}
+        key = (strategy, absolute, record["resolved_path"], intended, real)
+        if key not in self._mismatch_keys:
+            self._mismatch_keys.add(key)
+            self.filesystem_mismatches.append(record)
+        return record
+
     def measure_fleet_extra(self):
         """Fleet-extra mount usage, or None when it is not mounted.
 
         The volume that fills (lanes, scratch, runtime data) is not the
         root filesystem this tool historically gated on, so a root-only
-        reading left the fullest disk unmeasured and uncleaned.
+        reading left the fullest disk unmeasured and uncleaned.  The
+        mount name alone is not evidence: the resolved path must land on
+        a device other than the root device, or the reading would be the
+        root filesystem's numbers credited to the fleet volume.
         """
         mount = self.path("/mnt/fleet-extra")
         try:
-            if not os.path.ismount(mount):
+            # Mount detection runs on the resolved path, not the name:
+            # ismount answers False for any symlink, so a fleet anchor
+            # reached through a symlink chain would never be measured.
+            if not os.path.ismount(self.resolved(mount)):
                 return None
-            s = os.statvfs(mount)
+            device = self.device_of(mount)
+            if device is None or device == self.device_of(self.root):
+                return None
+            s = os.statvfs(self.resolved(mount))
         except OSError:
             return None
-        return {"mount": "/mnt/fleet-extra",
+        return {"mount": "/mnt/fleet-extra", "device": device,
                 "free_bytes": s.f_bavail * s.f_frsize, "total_bytes": s.f_blocks * s.f_frsize,
                 "used_percent": round(100 * (s.f_blocks - s.f_bfree) / s.f_blocks, 2)}
 
@@ -224,6 +281,20 @@ class Maintenance:
         directory = self.path(directory_path)
         if not directory.exists() or self.protected(directory):
             return []
+        intended = self.intended_device(directory_path)
+        real = self.device_of(directory)
+        if real is None:
+            self.record_mismatch(strategy, directory_path, intended, real, directory)
+            return []
+        if real != intended:
+            # The target resolves onto another filesystem (a /tmp tmpfs,
+            # a symlink chain onto the fleet volume): record the
+            # mismatch, then act under the real device's accounting so
+            # a strategy that legitimately lives on its own filesystem
+            # is not a permanent no-op, and its bytes are never
+            # credited to the intended filesystem.
+            self.record_mismatch(strategy, directory_path, intended, real, directory)
+            intended = real
         candidates = []
         with os.scandir(directory) as entries:
             for i, entry in enumerate(entries):
@@ -235,6 +306,10 @@ class Maintenance:
                 if not re.fullmatch(pattern, entry.name):
                     continue
                 s = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(s.st_mode) and s.st_dev != intended:
+                    self.record_mismatch(strategy, directory_path + "/" + entry.name,
+                                         intended, s.st_dev, Path(entry.path))
+                    continue
                 if stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and self.clock() - max(s.st_mtime, s.st_ctime) >= age:
                     candidates.append((entry.name, s))
         return candidates
@@ -255,6 +330,17 @@ class Maintenance:
             root = self.path(root_path)
             if not root.exists() or root.is_symlink() or self.protected(root):
                 continue
+            intended = self.intended_device(root_path)
+            real = self.device_of(root)
+            if real is None:
+                self.record_mismatch(strategy, root_path, intended, real, root)
+                continue
+            if real != intended:
+                # As in files(): record the mismatch and walk under the
+                # real device's accounting; entries that cross onto yet
+                # another device are still refused below.
+                self.record_mismatch(strategy, root_path, intended, real, root)
+                intended = real
             stack = [(root, 0)]
             while stack:
                 self.check()
@@ -274,6 +360,13 @@ class Maintenance:
                     except OSError:
                         continue
                     if stat.S_ISDIR(s.st_mode):
+                        if s.st_dev != intended:
+                            # A directory on another device (a mount or a
+                            # resolved hop) is another filesystem's tree:
+                            # never entered under this root's accounting.
+                            self.record_mismatch(strategy, "/" + str(Path(entry.path).relative_to(self.root)),
+                                                 intended, s.st_dev, Path(entry.path))
+                            continue
                         if (depth < max_depth and not entry.is_symlink()
                                 and entry.name != "node_modules"):
                             stack.append((Path(entry.path), depth + 1))
@@ -281,6 +374,10 @@ class Maintenance:
                     if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
                         continue
                     if not re.fullmatch(pattern, entry.name):
+                        continue
+                    if s.st_dev != intended:
+                        self.record_mismatch(strategy, "/" + str(Path(entry.path).relative_to(self.root)),
+                                             intended, s.st_dev, Path(entry.path))
                         continue
                     if strategy == "git-tmp-pack" and not (
                             directory.name == "pack" and directory.parent.name == "objects"
@@ -617,7 +714,8 @@ class Maintenance:
         result = {"schema_version": VERSION, "tool": "hoghunter-server-maintenance", "mode": mode,
                   "status": "skipped", "reason": "no eligible work", "dry_run": dry_run,
                   "before": before, "after": before, "reclaimed_bytes": 0, "observed_free_delta_bytes": 0, "removed_file_bytes": 0, "candidate_count": 0,
-                  "strategies": [], "lock": {"path": "/run/fleet-housekeeper.lock", "acquired": False},
+                  "strategies": [], "filesystem_mismatches": [],
+                  "lock": {"path": "/run/fleet-housekeeper.lock", "acquired": False},
                   "cancellation": {"requested": False}, "duration_seconds": 0,
                   "thresholds": {"used_percent_at_or_above": PRESSURE_USED_PERCENT,
                                  "free_bytes_at_or_below": PRESSURE_FREE_BYTES}}
@@ -633,6 +731,8 @@ class Maintenance:
                     or type(manual) is not bool or (manual and mode == "scheduled")):
                 raise ValueError("unknown mode or strategy")
             requested_strategies = tuple(strategies)
+            self.filesystem_mismatches = []
+            self._mismatch_keys = set()
             result["started_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
             if manual:
                 result["manual"] = True
@@ -673,6 +773,8 @@ class Maintenance:
                 item = {"id": strategy, "status": "skipped", "inventory_complete": False,
                         "candidate_count": 0, "removed_count": 0, "attempted_count": 0, "reason": "no eligible candidates"}
                 result["strategies"].append(item)
+                mismatch_start = len(self.filesystem_mismatches)
+                mismatch_copied = 0
                 try:
                     if strategy in FILE_SPECS:
                         candidates = self.files(strategy)
@@ -683,10 +785,29 @@ class Maintenance:
                     item["candidate_count"] = len(candidates)
                     item["inventory_complete"] = True
                     result["candidate_count"] += len(candidates)
+                    mismatches = self.filesystem_mismatches[mismatch_start:]
+                    if mismatches:
+                        item["filesystem_mismatches"] = mismatches
+                        result["filesystem_mismatches"].extend(mismatches)
+                        mismatch_copied = len(mismatches)
+                    if candidates and strategy not in DOCKER_STRATEGIES:
+                        # Every candidate was verified against the device
+                        # that really holds it, so these are the real
+                        # devices the reported bytes belong to.  Bytes are
+                        # split per device so one filesystem's total is
+                        # never folded into another's.
+                        item["filesystem_devices"] = sorted({int(s.st_dev) for _, s in candidates})
+                        per_device = {}
+                        for _, s in candidates:
+                            per_device[int(s.st_dev)] = per_device.get(int(s.st_dev), 0) + int(s.st_size)
+                        item["reclaimable_bytes_by_filesystem"] = {
+                            str(dev): size for dev, size in sorted(per_device.items())}
                     sizes = self.candidate_bytes(strategy, candidates)
                     if sizes is not None:
                         item["reclaimable_bytes"] = sizes
                     if not candidates:
+                        if mismatches:
+                            item["reason"] = "real filesystem differs from the intended filesystem; no action taken"
                         continue
                     if not mutating:
                         item.update(status="planned", reason="age-qualified candidates; no changes")
@@ -717,6 +838,15 @@ class Maintenance:
                     item.update(status="ran" if item["removed_count"] or item["attempted_count"] else "skipped", reason="completed bounded eligible work")
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     item.update(status="failed", reason=type(exc).__name__)
+                finally:
+                    # Mismatch evidence recorded before an inventory
+                    # exception (a walk or directory limit, an OSError)
+                    # reaches the result on every exit path, not only on
+                    # a successful inventory.
+                    rest = self.filesystem_mismatches[mismatch_start + mismatch_copied:]
+                    if rest:
+                        item.setdefault("filesystem_mismatches", []).extend(rest)
+                        result["filesystem_mismatches"].extend(rest)
             statuses = [s["status"] for s in result["strategies"]]
             worked = any(s["removed_count"] or s["attempted_count"] for s in result["strategies"])
             if "failed" in statuses:
@@ -784,6 +914,12 @@ class Maintenance:
             if result["strategies"]:
                 result["reclaimable_bytes"] = sum(k for k in known if k is not None)
                 result["reclaimable_complete"] = all(k is not None for k in known)
+                per_filesystem = {}
+                for item in result["strategies"]:
+                    for dev, size in (item.get("reclaimable_bytes_by_filesystem") or {}).items():
+                        per_filesystem[dev] = per_filesystem.get(dev, 0) + size
+                if per_filesystem:
+                    result["reclaimable_bytes_by_filesystem"] = per_filesystem
             if held:
                 try:
                     self.audit(dict(result, event="finished"))
