@@ -224,6 +224,32 @@ final class CompanionServerStatusBuilderTests: XCTestCase {
         XCTAssertNil(status.maintenance?.history, "unpublished history is distinct from an empty audit")
     }
 
+    func testAnExplicitlyEmptyMaintenanceHistoryStaysEmpty() {
+        let record = VPSMaintenance(thresholds: nil, history: [])
+        let status = build(reading: fullReading(maintenance: record))
+        XCTAssertEqual(status.maintenance?.history, [])
+    }
+
+    func testMaintenanceSummaryDistinguishesReadOnlyModesAndMeasuredSpace() {
+        let scan = CompanionServerMaintenanceRun(mode: "scan", status: "planned",
+            observedFreeDeltaBytes: 4096, removedCount: 0, candidateCount: 2)
+        XCTAssertTrue(scan.historySummary.hasPrefix("Scan · Planned · Available Space +"))
+        XCTAssertTrue(scan.historySummary.hasSuffix("· 2 Eligible"))
+
+        let plan = CompanionServerMaintenanceRun(mode: "plan", status: "skipped")
+        XCTAssertEqual(plan.historySummary, "Plan · Skipped")
+
+        let manual = CompanionServerMaintenanceRun(mode: "run", status: "ran",
+            observedFreeDeltaBytes: .min, removedCount: 1)
+        XCTAssertTrue(manual.historySummary.hasPrefix("Manual Run · Completed · Available Space −"))
+        XCTAssertTrue(manual.historySummary.hasSuffix("· 1 Removed"))
+
+        let scheduled = CompanionServerMaintenanceRun(mode: "scheduled", status: "ran",
+            observedFreeDeltaBytes: 0, removedCount: 0)
+        XCTAssertEqual(scheduled.historySummary, "Scheduled Run · Completed · Available Space Unchanged · 0 Removed")
+        XCTAssertEqual(CompanionServerMaintenanceRun().historySummary, "Mode Unknown · Status Unknown")
+    }
+
     func testAnUnreadableTimeOrAClockFarAheadIsNotCurrent() {
         XCTAssertEqual(CompanionServerStatus.readingState(generatedAt: nil, now: Date()), .stale)
         XCTAssertEqual(CompanionServerStatus.readingState(generatedAt: Date().addingTimeInterval(3_600), now: Date()), .stale)
