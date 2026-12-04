@@ -221,26 +221,13 @@ struct RemoteMaintenanceCard: View {
             Text("Last Runs on the Server").fontWeight(.semibold).accessibilityAddTraits(.isHeader)
             ForEach(Array(runs.prefix(5).enumerated()), id: \.offset) { _, run in
                 LabeledContent(dateText(run.finishedAt)) {
-                    Text(historyDetail(run)).multilineTextAlignment(.trailing)
+                    Text(run.historySummary).multilineTextAlignment(.trailing)
                 }
                 .foregroundStyle(.secondary)
             }
         }
     }
 
-    private func historyDetail(_ run: CompanionServerMaintenanceRun) -> String {
-        let mode = run.mode == "scheduled" ? "Scheduled" : run.mode == "run" ? "On demand" : "Mode unknown"
-        var parts = [mode, run.outcomeTitle]
-        if let delta = run.observedFreeDeltaBytes, delta != 0 {
-            parts.append("\(signedBytes(delta)) available")
-        }
-        if let removed = run.removedCount, removed > 0 {
-            parts.append("\(removed) removed")
-        } else if let candidates = run.candidateCount, candidates > 0 {
-            parts.append("\(candidates) eligible")
-        }
-        return parts.joined(separator: " · ")
-    }
 
     private func dateText(_ date: Date?) -> String {
         date.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Time unknown"
