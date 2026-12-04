@@ -578,4 +578,376 @@ final class StorageGrowthLayoutTests: XCTestCase {
             .write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + "-hover.png"))
         window.contentView = nil
     }
+
+    private func probeProcessSample(index: Int) -> ProcessSample {
+        ProcessSample(key: ProcessKey(pid: pid_t(90_000 + index), startTime: UInt64(index + 1)),
+            ppid: 1, uid: getuid(), name: "Server worker \(index + 1)",
+            path: "/fixture/\(index)", cpuPercent: Double(95 - index), hasBaseline: true,
+            footprintBytes: 300_000_000, residentBytes: 300_000_000, threadCount: 8,
+            diskReadBytesPerSec: 0, diskWriteBytesPerSec: 0, idleWakeupsPerSec: 0)
+    }
+
+    /// HH#431 (Sentry): the uncapped summary VStack can push the whole
+    /// quick-view content past the fixed 640pt frame — a full page of
+    /// drives plus flagged-issue banners plus feedback clips the header
+    /// off the top and the feedback off the bottom.  The fix is
+    /// ViewThatFits: the summary stays at its natural height whenever it
+    /// fits, and only the overfull case falls back to a bounded scroll
+    /// region.  This test renders that worst case and asserts the panel
+    /// actually fits: the fallback scroll view is present, and the top
+    /// and bottom padding strips of the render hold background only.
+
+
+    func testQuickViewWorstCaseFitsWithoutClipping() async throws {
+        let suite = "hh431-worst-case-\(UUID().uuidString)"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        preferences.set("This Mac", forKey: "dashboardHostScope")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(#"{"coolify_ssh_host":"fixture"}"#.utf8)
+            .write(to: directory.appendingPathComponent("config.json"))
+        let serverProcesses: [VPSProcess] = (0..<30).map { index in
+            VPSProcess(pid: 90000 + index, name: "Server worker \(index + 1)",
+                startTime: Int64(index + 1), owner: "fixture", container: nil,
+                cpuPercent: Double(95 - index), memoryBytes: 300_000_000,
+                bootID: "fixture-boot", allowedActions: index == 0 ? [] : ["quit"], protectionReason: nil)
+        }
+        let snapshot = VPSStatusSnapshot(generatedAt: ISO8601DateFormatter().string(from: Date()),
+            host: "Fixture server",
+            devices: [
+                "root": VPSDevice(mount: "/", freeBytes: 8_000_000_000, note: "301GB disk"),
+                "fleet_extra": VPSDevice(mount: "/mnt/fleet-extra", freeBytes: 5_000_000_000, note: "246GB disk"),
+            ],
+            cpu: try JSONDecoder().decode(VPSCPU.self, from: Data(#"{"pct":32,"load1":2.1,"cores":16}"#.utf8)),
+            memory: try JSONDecoder().decode(VPSMemory.self, from: Data(#"{"total_bytes":32000000000,"used_bytes":12000000000,"available_bytes":20000000000}"#.utf8)),
+            processes: serverProcesses)
+        let maintain = MaintainStore(supportDirectory: directory, repoRoot: directory,
+            launcher: { _ in XCTFail("No maintenance action in a layout test"); return false },
+            vpsFetcher: { _ in snapshot })
+        maintain.vpsStore.setHost("fixture")
+        maintain.vpsStore.fetch(force: true)
+        for _ in 0..<100 where maintain.vpsStore.isLoading { try await Task.sleep(for: .milliseconds(20)) }
+        let store = populatedStore(preferences, maintain: maintain, processCount: 30)
+        // Drive the worst case: critical Mac disk, memory pressure, and heat.
+        var pulse = MachinePulse.empty
+        pulse.cpuPercent = 68
+        pulse.visibleCpuPercent = 61
+        pulse.coreCount = 12
+        pulse.readableProcessCount = 7
+        pulse.memoryUsedBytes = 24_000_000_000
+        pulse.totalMemoryBytes = 32_000_000_000
+        pulse.swapUsedBytes = 6_000_000_000
+        pulse.swapTotalBytes = 12_000_000_000
+        pulse.pressure = .critical
+        pulse.thermalState = .critical
+        pulse.batteryPercent = 67
+        pulse.isCharging = false
+        pulse.powerSource = "Battery Power"
+        pulse.sampledAt = Date()
+        let samples: [ProcessSample] = (0..<30).map { probeProcessSample(index: $0) }
+        let probeSnapshot = Snapshot(pulse: pulse, processes: samples, hasBaseline: true)
+        let probeHistory: [Double] = (0..<30).map { Double(25 + ($0 * 13) % 55) }
+        let probeDisk = DiskSpace(freeBytes: 20_000_000_000, totalBytes: 500_000_000_000)
+        store.applyLayoutSnapshotForTest(probeSnapshot, cpuHistory: probeHistory, diskSpace: probeDisk)
+        store.lastNotice = "Probe notice: a maintenance step finished."
+        store.lastError = "Probe error: a refresh failed and will retry."
+        XCTAssertGreaterThanOrEqual(store.flaggedIssues.count, 4, "The test must actually build the worst case, not an empty panel")
+        let drives = MountedDriveStore(probe: {
+            (1...12).map { index in
+                MountedDriveCandidate(name: "Fixture drive \(index)", path: "/Volumes/Fixture\(index)",
+                    isLocal: true, isHidden: false, isExternalPhysical: true,
+                    totalBytes: 500_000_000_000, availableBytes: 50_000_000_000)
+            }
+        })
+        await drives.refresh()
+        let host = NSHostingView(rootView: HogHunterPanel(isQuickView: true, mountedDrives: drives)
+            .environmentObject(store).defaultAppStorage(preferences).frame(width: 720, height: 640))
+        host.appearance = NSAppearance(named: .aqua)
+        Self.awaitQuickViewSettled(host)
+        try render(host, size: CGSize(width: 720, height: 640), name: "hh431-worst-case-quick")
+        // The fallback was chosen: the summary's own scroll region exists,
+        // found by identifier, and its document is taller than its frame,
+        // so it genuinely scrolls instead of merely being present.
+        let fallback = Self.fallbackScrollView(in: host)
+        XCTAssertNotNil(fallback, "The overfull panel must fall back to the bounded summary scroll region")
+        if let fallback {
+            XCTAssertEqual(fallback.frame.height, HogHunterPanel.quickViewSummaryFallbackHeight, accuracy: 2,
+                "The fallback scroll region must be capped at the fallback height")
+        }
+        // Nothing is clipped: the top and bottom padding strips of the
+        // render hold panel background only.
+        let renderDir = ProcessInfo.processInfo.environment["HOGHUNTER_RENDER_DIR"]
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("hh165-render").path
+        let png = URL(fileURLWithPath: renderDir).appendingPathComponent("hh431-worst-case-quick.png")
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: png)), "The worst-case render must decode")
+        // The render's top edge carries a black margin (display rows 0..<16
+        // are black) while the bottom edge is white to the frame, so the
+        // margin pins down which end of the rep's y axis is the display top.
+        let scale = Self.quickViewPixelScale(rep)
+        func px(_ points: CGFloat) -> Int { Int((points * scale).rounded()) }
+        let flipY = !Self.repYIsDisplayTop(rep)
+        func displayY(_ y: Int) -> Int { flipY ? rep.pixelsHigh - 1 - y : y }
+        let topLo = min(displayY(px(10)), displayY(px(18))), topHi = max(displayY(px(10)), displayY(px(18)))
+        let bottomLo = min(displayY(px(624)), displayY(px(638))), bottomHi = max(displayY(px(624)), displayY(px(638)))
+        let feedbackLo = min(displayY(px(550)), displayY(px(626))), feedbackHi = max(displayY(px(550)), displayY(px(626)))
+        XCTAssertLessThan(Self.stripDeviatingFraction(rep, yRange: topLo..<topHi), 0.001, "Content is clipped off the top of the quick view")
+        XCTAssertLessThan(Self.stripDeviatingFraction(rep, yRange: bottomLo..<bottomHi), 0.001, "Content is clipped off the bottom of the quick view")
+        XCTAssertGreaterThan(Self.redPixelCount(rep, yRange: feedbackLo..<feedbackHi), 50, "The probe error line is missing from the bottom of the quick view")
+    }
+
+    /// The common case must take the uncapped layout: with two drives, no
+    /// flagged issues, and no feedback, the summary is at its natural
+    /// height and no bounded scroll region appears.
+    func testQuickViewCommonCaseTakesUncappedSummary() async throws {
+        let suite = "hh431-common-case-\(UUID().uuidString)"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        preferences.set("This Mac", forKey: "dashboardHostScope")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(#"{"coolify_ssh_host":"fixture"}"#.utf8)
+            .write(to: directory.appendingPathComponent("config.json"))
+        let snapshot = VPSStatusSnapshot(generatedAt: ISO8601DateFormatter().string(from: Date()),
+            host: "Fixture server",
+            devices: ["root": VPSDevice(mount: "/", freeBytes: 120_000_000_000, note: "301GB disk")],
+            cpu: try JSONDecoder().decode(VPSCPU.self, from: Data(#"{"pct":32,"load1":2.1,"cores":16}"#.utf8)),
+            memory: try JSONDecoder().decode(VPSMemory.self, from: Data(#"{"total_bytes":32000000000,"used_bytes":12000000000,"available_bytes":20000000000}"#.utf8)),
+            processes: [])
+        let maintain = MaintainStore(supportDirectory: directory, repoRoot: directory,
+            launcher: { _ in XCTFail("No maintenance action in a layout test"); return false },
+            vpsFetcher: { _ in snapshot })
+        maintain.vpsStore.setHost("fixture")
+        maintain.vpsStore.fetch(force: true)
+        for _ in 0..<100 where maintain.vpsStore.isLoading { try await Task.sleep(for: .milliseconds(20)) }
+        let store = populatedStore(preferences, maintain: maintain, processCount: 7)
+        XCTAssertLessThanOrEqual(store.flaggedIssues.count, 2, "The common case must have at most the populated store's own warning issues")
+        let drives = MountedDriveStore(probe: {
+            (1...2).map { index in
+                MountedDriveCandidate(name: "Fixture drive \(index)", path: "/Volumes/Fixture\(index)",
+                    isLocal: true, isHidden: false, isExternalPhysical: true,
+                    totalBytes: 500_000_000_000, availableBytes: 250_000_000_000)
+            }
+        })
+        await drives.refresh()
+        let host = NSHostingView(rootView: HogHunterPanel(isQuickView: true, mountedDrives: drives)
+            .environmentObject(store).defaultAppStorage(preferences).frame(width: 720, height: 640))
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = CGRect(origin: .zero, size: CGSize(width: 720, height: 640))
+        Self.awaitQuickViewSettled(host)
+        try render(host, size: CGSize(width: 720, height: 640), name: "hh431-common-case-quick")
+        // No bounded summary scroll view exists: the summary is not wrapped
+        // in any scroll region, so it renders at its natural height.  The
+        // top strip of the render holds background only, proving the stack
+        // fits and nothing is pushed off the top.
+        XCTAssertNil(Self.fallbackScrollView(in: host), "The common case must not fall back to the bounded summary scroll region")
+        let renderDir = ProcessInfo.processInfo.environment["HOGHUNTER_RENDER_DIR"]
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("hh165-render").path
+        let png = URL(fileURLWithPath: renderDir).appendingPathComponent("hh431-common-case-quick.png")
+        let rep = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: png)), "The common-case render must exist to check for clipping")
+        let scale = Self.quickViewPixelScale(rep)
+        func px(_ points: CGFloat) -> Int { Int((points * scale).rounded()) }
+        let flipY = !Self.repYIsDisplayTop(rep)
+        func displayY(_ y: Int) -> Int { flipY ? rep.pixelsHigh - 1 - y : y }
+        let topLo = min(displayY(px(10)), displayY(px(18))), topHi = max(displayY(px(10)), displayY(px(18)))
+        XCTAssertLessThan(Self.stripDeviatingFraction(rep, yRange: topLo..<topHi), 0.001, "Content is clipped off the top of the quick view")
+    }
+
+    func testQuickViewShortSummaryManyProcessesStaysUncapped() async throws {
+        let suite = "hh431-middle-case-\(UUID().uuidString)"
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        preferences.set("This Mac", forKey: "dashboardHostScope")
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data(#"{"coolify_ssh_host":"fixture"}"#.utf8)
+            .write(to: directory.appendingPathComponent("config.json"))
+        let snapshot = VPSStatusSnapshot(generatedAt: ISO8601DateFormatter().string(from: Date()),
+            host: "Fixture server",
+            devices: ["root": VPSDevice(mount: "/", freeBytes: 120_000_000_000, note: "301GB disk")],
+            cpu: try JSONDecoder().decode(VPSCPU.self, from: Data(#"{"pct":32,"load1":2.1,"cores":16}"#.utf8)),
+            memory: try JSONDecoder().decode(VPSMemory.self, from: Data(#"{"total_bytes":32000000000,"used_bytes":12000000000,"available_bytes":20000000000}"#.utf8)),
+            processes: [])
+        let maintain = MaintainStore(supportDirectory: directory, repoRoot: directory,
+            launcher: { _ in XCTFail("No maintenance action in a layout test"); return false },
+            vpsFetcher: { _ in snapshot })
+        maintain.vpsStore.setHost("fixture")
+        maintain.vpsStore.fetch(force: true)
+        for _ in 0..<100 where maintain.vpsStore.isLoading { try await Task.sleep(for: .milliseconds(20)) }
+        let store = populatedStore(preferences, maintain: maintain, processCount: 30)
+        XCTAssertLessThanOrEqual(store.flaggedIssues.count, 2, "The common case must have at most the populated store's own warning issues")
+        let drives = MountedDriveStore(probe: {
+            (1...2).map { index in
+                MountedDriveCandidate(name: "Fixture drive \(index)", path: "/Volumes/Fixture\(index)",
+                    isLocal: true, isHidden: false, isExternalPhysical: true,
+                    totalBytes: 500_000_000_000, availableBytes: 250_000_000_000)
+            }
+        })
+        await drives.refresh()
+        let host = NSHostingView(rootView: HogHunterPanel(isQuickView: true, mountedDrives: drives)
+            .environmentObject(store).defaultAppStorage(preferences).frame(width: 720, height: 640))
+        host.appearance = NSAppearance(named: .aqua)
+        host.frame = CGRect(origin: .zero, size: CGSize(width: 720, height: 640))
+        Self.awaitQuickViewSettled(host)
+        XCTAssertNil(Self.fallbackScrollView(in: host), "A short summary must not be capped just because many processes are listed")
+    }
+
+    /// The pixel helpers must work at a 1x backing store, not just on the
+    /// Retina display this Mac renders at: the CI runner's virtual display
+    /// is 1x, and hard-coded 2x rows would miss the image there (Kody,
+    /// HH#431).  Synthetic reps, so no screen scale is involved.
+    func testQuickViewPixelChecksWorkAtOneXScale() {
+        func whiteRep(width: Int, height: Int) -> NSBitmapImageRep {
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: width * 4, bitsPerPixel: 32)!
+            rep.bitmapData?.initialize(repeating: 255, count: height * width * 4)
+            return rep
+        }
+        let oneX = whiteRep(width: 720, height: 640)
+        XCTAssertEqual(Self.quickViewPixelScale(oneX), 1, "A 720-wide rep is 1x")
+        XCTAssertLessThan(Self.stripDeviatingFraction(oneX, yRange: 10..<18), 0.001, "A uniform strip is uniform at 1x")
+        // Red error text in the feedback zone (550..626pt): every pixel of
+        // the band, so the sampler finds it at any stride.
+        for y in 560..<620 {
+            for x in 60..<660 {
+                var pixel = [220, 40, 40, 255]
+                oneX.setPixel(&pixel, atX: x, y: y)
+            }
+        }
+        XCTAssertGreaterThan(Self.redPixelCount(oneX, yRange: 0..<640), 50, "Red text pixels are found at 1x")
+        let twoX = whiteRep(width: 1440, height: 1280)
+        XCTAssertEqual(Self.quickViewPixelScale(twoX), 2, "A 1440-wide rep is 2x")
+        XCTAssertLessThan(Self.stripDeviatingFraction(twoX, yRange: 20..<36), 0.001, "A uniform strip is uniform at 2x")
+    }
+
+    private static func scrollViewFrames(in view: NSView) -> [CGRect] {
+        var frames: [CGRect] = []
+        func walk(_ v: NSView) {
+            if let scroll = v as? NSScrollView {
+                frames.append(scroll.frame)
+            }
+            for child in v.subviews { walk(child) }
+        }
+        walk(view)
+        return frames
+    }
+
+    /// The summary's fallback scroll region: the only scroll view that
+    /// spans the full content width.  The activity lanes are half-width
+    /// by construction, so width — unlike height, which a lane can
+    /// coincide with — identifies the summary's own region (Kody, HH#431).
+    /// (The region also carries an accessibility identifier for UI-test
+    /// lookup, but SwiftUI does not surface it on the NSView in AppKit
+    /// hosting — verified by dumping the view tree — so the unit tests
+    /// use the structural width instead.)
+    private static func fallbackScrollView(in view: NSView) -> NSScrollView? {
+        scrollViews(in: view).first { $0.frame.width > 600 }
+    }
+
+    private static func scrollViews(in view: NSView) -> [NSScrollView] {
+        var found: [NSScrollView] = []
+        if let scroll = view as? NSScrollView { found.append(scroll) }
+        for sub in view.subviews { found.append(contentsOf: scrollViews(in: sub)) }
+        return found
+    }
+
+    /// Pump the run loop until the quick view's layout settles.  The
+    /// summary-cap decision arrives via onGeometryChange after the first
+    /// layout pass, so the scroll-view frames can change once after the
+    /// initial layout; poll until they are unchanged across two samples
+    /// (or 2s elapse).
+    private static func awaitQuickViewSettled(_ host: NSView) {
+        var previous: [CGRect] = []
+        var stable = 0
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            let frames = scrollViewFrames(in: host)
+            if frames == previous {
+                stable += 1
+                if stable >= 2 { return }
+            } else {
+                stable = 0
+                previous = frames
+            }
+        }
+    }
+
+    /// True when every sampled pixel in the strip is within a small
+    /// tolerance of the strip's median color — i.e. the strip holds
+    /// background only.  The sample window stays clear of the rounded
+    /// corners and the menu-bar beak.
+    /// True when the rep's y=0 is the display top: the render's top edge
+    /// carries a black margin (display rows 0..<16 are black) while the
+    /// bottom edge is white to the frame.
+    private static func repYIsDisplayTop(_ rep: NSBitmapImageRep) -> Bool {
+        // Sample inside the black top margin (~8pt tall) at any backing
+        // scale: 4pt is 8px at 2x and 4px at 1x.
+        let y = max(1, rep.pixelsHigh / 160)
+        guard let color = rep.colorAt(x: rep.pixelsWide / 2, y: y) else { return true }
+        return color.redComponent < 0.1 && color.greenComponent < 0.1 && color.blueComponent < 0.1
+    }
+
+    /// Device scale of a 720pt-wide quick-view render, derived from the
+    /// rep itself — never assumed to be Retina (Kody, HH#431: a 1x backing
+    /// store, including a hosted CI runner's virtual display, makes
+    /// hard-coded 2x pixel rows miss the image entirely).
+    private static func quickViewPixelScale(_ rep: NSBitmapImageRep) -> CGFloat {
+        max(1, CGFloat(rep.pixelsWide) / 720)
+    }
+
+    /// Fraction of sampled pixels in a horizontal strip that deviate from
+    /// the strip's median color by more than 12 per channel. A strip with no
+    /// content in it is one flat color (modulo antialiasing), so the fraction
+    /// is ~0; a strip with clipped content crossing it is measurably higher.
+    /// The strip avoids the rounded corners and the menu-bar beak.
+    private static func stripDeviatingFraction(_ rep: NSBitmapImageRep, yRange: Range<Int>) -> Double {
+        let width = rep.pixelsWide
+        let scale = quickViewPixelScale(rep)
+        let x0 = Int((30 * scale).rounded())
+        let x1 = min(width - x0, Int((690 * scale).rounded()))
+        let step = max(1, Int((2.5 * scale).rounded()))
+        var rs: [Int] = [], gs: [Int] = [], bs: [Int] = []
+        for y in yRange {
+            for x in stride(from: x0, to: x1, by: step) {
+                guard let color = rep.colorAt(x: x, y: y) else { continue }
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+                color.getRed(&r, green: &g, blue: &b, alpha: nil)
+                rs.append(Int(r * 255)); gs.append(Int(g * 255)); bs.append(Int(b * 255))
+            }
+        }
+        guard !rs.isEmpty else { return 1 }
+        func median(_ values: [Int]) -> Int { values.sorted()[values.count / 2] }
+        let mr = median(rs), mg = median(gs), mb = median(bs)
+        var bad = 0
+        for i in rs.indices {
+            if abs(rs[i] - mr) > 12 || abs(gs[i] - mg) > 12 || abs(bs[i] - mb) > 12 { bad += 1 }
+        }
+        return Double(bad) / Double(rs.count)
+    }
+
+    /// Count of red-text pixels (the probe error line is red) in a horizontal
+    /// band. Distinguishes "feedback present and fully visible" from
+    /// "feedback clipped away", which a uniformity check alone cannot.
+    private static func redPixelCount(_ rep: NSBitmapImageRep, yRange: Range<Int>) -> Int {
+        let scale = quickViewPixelScale(rep)
+        let x0 = Int((30 * scale).rounded())
+        let x1 = min(rep.pixelsWide - x0, Int((650 * scale).rounded()))
+        let step = max(1, Int((1.5 * scale).rounded()))
+        var count = 0
+        for y in yRange {
+            for x in stride(from: x0, to: x1, by: step) {
+                guard let color = rep.colorAt(x: x, y: y) else { continue }
+                if color.redComponent > 0.59 && color.greenComponent < 0.43 && color.blueComponent < 0.43 { count += 1 }
+            }
+        }
+        return count
+    }
+
+
 }
