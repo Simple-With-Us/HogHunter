@@ -69,6 +69,30 @@ final class CompanionAuthoritativeRankingsTests: XCTestCase {
         XCTAssertEqual(decoded.macActivityRows(memoryFirst: true).map(\.id), ["p-1-7"])
     }
 
+    /// An empty shortlist is no shortlist: when a history aggregate on
+    /// the Mac returns nothing while the active rows exist, the phone
+    /// ranks the active rows instead of rendering an empty dashboard.
+    func testEmptyShortlistsFallBackToActiveRows() {
+        let active = hogRow("p-1-7", "Only Row", cpu: 5, memory: 50, pid: 1)
+        let snap = snapshot(rows: [active], cpuRows: [], memoryRows: [])
+
+        XCTAssertEqual(snap.macActivityRows(memoryFirst: false).map(\.id), ["p-1-7"])
+        XCTAssertEqual(snap.macActivityRows(memoryFirst: true).map(\.id), ["p-1-7"])
+        XCTAssertEqual(snap.shortlistRows(memoryFirst: false).map(\.id), ["p-1-7"])
+        XCTAssertEqual(snap.shortlistRows(memoryFirst: true).map(\.id), ["p-1-7"])
+    }
+
+    /// Tied server rows pick the same winner on the phone and the Mac:
+    /// the shortlists break ties by `id`, matching
+    /// `ServerProcessRank.sorted`, even where id order and pid order
+    /// disagree ("...:1000:..." sorts before "...:999:...").
+    func testServerShortlistTiesBreakByIDLikeTheMacRanking() {
+        let tied = [serverProcess(999, cpu: 0, memory: 100), serverProcess(1000, cpu: 0, memory: 100)]
+
+        XCTAssertEqual(CompanionServerStatusBuilder.cpuShortlist(tied).map(\.pid), [1000, 999])
+        XCTAssertEqual(CompanionServerStatusBuilder.memoryShortlist(tied).map(\.pid), [1000, 999])
+    }
+
     /// The shortlists round-trip through the wire codec unchanged.
     func testShortlistsRoundTrip() throws {
         let cpuLeader = hogRow("p-1-7", "CPU Leader", cpu: 90, memory: 10, pid: 1)
