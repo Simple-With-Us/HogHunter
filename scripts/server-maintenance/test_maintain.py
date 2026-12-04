@@ -69,6 +69,113 @@ class MaintenanceTests(unittest.TestCase):
         self.assertNotIn("fleet_extra", result)
         self.assertTrue(result["pressure"])
 
+    def fake_devices(self, overrides):
+        # Mocked filesystem data: the named paths report the given device,
+        # every other path keeps the fixture's real device.
+        real_device_of = self.tool.device_of
+        def device_of(path):
+            for fragment, device in overrides.items():
+                if fragment in str(path):
+                    return device
+            return real_device_of(path)
+        self.tool.device_of = device_of
+
+    def test_target_on_a_different_real_device_is_acted_on_under_that_device(self):
+        # The directory name says root filesystem; the intended device is
+        # derived as a different one, so the mismatch is recorded, and the
+        # target is still acted on -- but its bytes are accounted to the
+        # device that really holds them, never to the intended device.
+        # (Decided 2026-12-04: refuse-on-mismatch made every strategy
+        # that legitimately lives on its own filesystem, such as
+        # stale-tmp on a /tmp tmpfs, a permanent no-op.)
+        p = self.cache()
+        size = p.stat().st_size
+        real_device = self.root.stat().st_dev
+        self.tool.intended_device = lambda absolute: 424242
+        result = self.tool.execute("run", ["package-cache"], True)
+        self.assertFalse(p.exists())
+        item = result["strategies"][0]
+        self.assertEqual(item["candidate_count"], 1)
+        self.assertEqual(item["removed_count"], 1)
+        self.assertEqual(item["filesystem_devices"], [real_device])
+        self.assertEqual(item["reclaimable_bytes_by_filesystem"], {str(real_device): size})
+        mismatches = item["filesystem_mismatches"]
+        self.assertEqual(len(mismatches), 1)
+        self.assertEqual(mismatches[0]["path"], "/var/cache/apt/archives")
+        self.assertEqual(mismatches[0]["real_device"], real_device)
+        self.assertEqual(mismatches[0]["intended_device"], 424242)
+        self.assertEqual(result["filesystem_mismatches"], mismatches)
+        self.assertEqual(result["reclaimable_bytes_by_filesystem"],
+                         item["reclaimable_bytes_by_filesystem"])
+
+    def test_walk_root_whose_final_hop_lands_on_another_device_is_walked_under_it(self):
+        # A fleet-extra path whose final hop lands on a different device:
+        # the mismatch is reported, and the walk proceeds under the real
+        # device's accounting instead of skipping the root outright.
+        target = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_abc123")
+        real_device = self.root.stat().st_dev
+        self.tool.intended_device = lambda absolute: 424242
+        candidates = self.tool.walk_files("git-tmp-pack")
+        self.assertEqual([name for name, _ in candidates], [str(target)])
+        mismatches = [r for r in self.tool.filesystem_mismatches if r["strategy"] == "git-tmp-pack"]
+        self.assertEqual(len(mismatches), 1)
+        self.assertEqual(mismatches[0]["path"], "/mnt/fleet-extra/Code")
+        self.assertEqual(mismatches[0]["real_device"], real_device)
+        self.assertEqual(mismatches[0]["intended_device"], 424242)
+        result = self.tool.execute("run", ["git-tmp-pack"], True)
+        self.assertFalse(target.exists())
+        self.assertEqual(result["strategies"][0]["removed_count"], 1)
+
+    def test_same_device_target_is_unchanged_and_bytes_follow_the_real_device(self):
+        p = self.cache()
+        result = self.tool.execute("scan", ["package-cache"], manual=True)
+        item = result["strategies"][0]
+        self.assertEqual(item["candidate_count"], 1)
+        self.assertEqual(item["reclaimable_bytes"], p.stat().st_size)
+        self.assertEqual(item["filesystem_devices"], [self.root.stat().st_dev])
+        self.assertEqual(item["reclaimable_bytes_by_filesystem"],
+                         {str(self.root.stat().st_dev): p.stat().st_size})
+        self.assertEqual(result["reclaimable_bytes_by_filesystem"],
+                         item["reclaimable_bytes_by_filesystem"])
+        self.assertEqual(result["filesystem_mismatches"], [])
+        self.assertNotIn("filesystem_mismatches", item)
+
+    def test_inventory_exception_keeps_recorded_mismatches(self):
+        # A mismatch recorded before inventory raises still reaches the
+        # result; the evidence is the point of the report.
+        self.cache()
+        def exploding_files(strategy):
+            self.tool.record_mismatch(strategy, "/var/cache/apt/archives", 424242,
+                                      self.root.stat().st_dev, self.root / "var/cache/apt/archives")
+            raise m.StopWork("directory inventory limit")
+        self.tool.files = exploding_files
+        result = self.tool.execute("run", ["package-cache"], True)
+        self.assertEqual(len(result["filesystem_mismatches"]), 1)
+        item = result["strategies"][0]
+        self.assertEqual(item["filesystem_mismatches"], result["filesystem_mismatches"])
+
+    def test_symlinked_fleet_extra_mount_is_measured_by_its_resolved_path(self):
+        # ismount answers False for any symlink, so detection must run on
+        # the resolved path or a symlinked fleet anchor is never measured.
+        volume = self.root / "fleetvol"
+        volume.mkdir()
+        link = self.root / "mnt/fleet-extra"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(volume)
+        self.fake_devices({"mnt/fleet-extra": 424242})
+        with patch.object(m.os.path, "ismount", lambda p: "fleetvol" in str(p)):
+            extra = self.tool.measure_fleet_extra()
+        self.assertIsNotNone(extra)
+        self.assertEqual(extra["device"], 424242)
+        self.assertEqual(extra["mount"], "/mnt/fleet-extra")
+
+    def test_fleet_extra_name_resolving_to_root_device_is_not_the_fleet_volume(self):
+        # The mount name is present but the resolved path lands on the root
+        # device, so reporting it as fleet-extra would credit the wrong disk.
+        (self.root / "mnt/fleet-extra").mkdir(parents=True)
+        with patch.object(m.os.path, "ismount", lambda _: True):
+            self.assertIsNone(self.tool.measure_fleet_extra())
+
     def test_healthy_does_not_inventory_run_or_lock(self):
         self.pressure.update(free_bytes=60 * 1024**3, used_percent=40)
         self.tool.files = lambda _: self.fail("healthy path scanned filesystem")
@@ -418,6 +525,8 @@ class MaintenanceTests(unittest.TestCase):
         calls = []
         def runner(argv):
             calls.append(argv)
+            if 'ps' in argv:
+                return 0, ''
             if 'ls' in argv:
                 return 0, '\n'.join(identities)
             if 'inspect' in argv:
@@ -442,6 +551,8 @@ class MaintenanceTests(unittest.TestCase):
             with self.subTest(tags=tags, labels=labels):
                 inspects = []
                 def runner(argv):
+                    if 'ps' in argv:
+                        return 0, ''
                     if 'ls' in argv:
                         return 0, identity
                     self.assertIn('inspect', argv, 'changed image was removed')
@@ -451,7 +562,11 @@ class MaintenanceTests(unittest.TestCase):
                 self.tool.runner = runner
                 result = self.tool.execute('run', ['docker-images'], True)
                 self.assertEqual(result['status'], 'skipped')
-                self.assertEqual(inspects, [identity, identity])
+                # Every inspection named only the exact identity, at scan and
+                # at the removal-time revalidation; a gained tag also makes
+                # the image the retained newest generation of its repository.
+                self.assertGreaterEqual(len(inspects), 2)
+                self.assertEqual(set(inspects), {identity})
     def test_scan_reports_reclaimable_bytes_and_thresholds(self):
         first = self.cache("old.deb")
         second = self.cache("older.deb")
@@ -471,6 +586,8 @@ class MaintenanceTests(unittest.TestCase):
         identities = ['sha256:' + letter * 64 for letter in ('a', 'b')]
         sizes = dict(zip(identities, (2048, 4096)))
         def runner(argv):
+            if 'ps' in argv:
+                return 0, ''
             if 'ls' in argv:
                 return 0, '\n'.join(identities)
             template = argv[argv.index('--format') + 1]
@@ -482,6 +599,139 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(item['candidate_count'], 2)
         self.assertEqual(item['reclaimable_bytes'], 6144)
         self.assertTrue(result['reclaimable_complete'])
+
+    def image_fixture(self, images, containers=()):
+        """A runner serving a fixed image/container inventory.
+
+        images maps an identity letter to (created, tags); containers is a
+        list of identity letters referenced by (stopped or running)
+        containers.  Returns (runner, removed list)."""
+        identities = {letter: 'sha256:' + letter * 64 for letter in images}
+        container_ids = ['%064x' % (index + 1) for index in range(len(containers))]
+        container_images = {container_ids[index]: identities[letter]
+                            for index, letter in enumerate(containers)}
+        removed = []
+        def runner(argv):
+            if 'ps' in argv:
+                return 0, '\n'.join(container_ids)
+            if 'container' in argv:
+                return 0, '\n'.join(json.dumps(container_images[identity]) for identity in argv[argv.index('{{json .Image}}') + 1:])
+            if 'ls' in argv:
+                return 0, '\n'.join(identities.values())
+            if 'rm' in argv:
+                removed.append(argv[-1])
+                return 0, ''
+            entry = images[argv[-1].split(':')[1][0]]
+            created, tags = entry[0], entry[1]
+            record = dict(created=created, size=1024, tags=tags, labels={})
+            if len(entry) > 2 and entry[2] is not None:
+                record['parent'] = identities[entry[2]]
+            return 0, json.dumps(record)
+        return runner, removed
+
+    def test_tagged_unused_old_generation_is_selected_and_removed(self):
+        # HH-242: the reclaimable bytes measured on the fleet server were
+        # tagged generations left behind by earlier deployments.
+        runner, removed = self.image_fixture({
+            'a': ('2020-01-01T00:00:00Z', ['app:v1']),
+            'b': ('2020-06-01T00:00:00Z', ['app:v2']),
+            'c': ('2020-12-01T00:00:00Z', ['app:v3']),
+        })
+        self.tool.runner = runner
+        result = self.tool.execute('run', ['docker-images'], True)
+        self.assertEqual(result['status'], 'ran')
+        self.assertEqual(removed, ['sha256:' + 'a' * 64])
+        self.assertEqual(result['strategies'][0]['attempted_count'], 1)
+
+    def test_image_referenced_by_any_container_is_never_selected(self):
+        # Both a superseded tagged generation and a dangling image stay
+        # when any container, running or stopped, still references them.
+        runner, removed = self.image_fixture({
+            'a': ('2020-01-01T00:00:00Z', ['app:v1']),
+            'b': ('2020-06-01T00:00:00Z', ['app:v2']),
+            'c': ('2020-01-01T00:00:00Z', []),
+        }, containers=('a', 'c'))
+        self.tool.runner = runner
+        result = self.tool.execute('run', ['docker-images'], True)
+        self.assertEqual(result['status'], 'skipped')
+        self.assertEqual(removed, [])
+        self.assertEqual(result['strategies'][0]['candidate_count'], 0)
+
+    def test_newest_tagged_generations_of_a_repository_are_retained(self):
+        # The retained window is the newest two generations of a
+        # repository — the current generation and the rollback target
+        # before it — so a lone tagged generation is retained however old
+        # it is, and retention follows creation time, not the tag name.
+        runner, removed = self.image_fixture({
+            'a': ('2020-01-01T00:00:00Z', ['app:v1']),
+            'b': ('2020-06-01T00:00:00Z', ['solo:latest']),
+        })
+        self.tool.runner = runner
+        result = self.tool.execute('scan', ['docker-images'], manual=True)
+        self.assertEqual(result['strategies'][0]['candidate_count'], 0)
+        recent = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now - 86400))
+        runner, removed = self.image_fixture({
+            'a': (recent, ['app:v1']),
+            'b': ('2020-06-01T00:00:00Z', ['app:v2']),
+        })
+        self.tool.runner = runner
+        result = self.tool.execute('run', ['docker-images'], True)
+        # Both generations sit inside the retained window of two — the
+        # recent one as the current generation, the 2020 one as its
+        # rollback target — so nothing is removed, even though the 2020
+        # generation is far past the age floor and carries the newer tag
+        # name.
+        self.assertEqual(result['status'], 'skipped')
+        self.assertEqual(removed, [])
+
+    def test_multi_tagged_image_is_never_selected(self):
+        # Docker refuses a by-ID removal without force when an image
+        # carries more than one tag reference, so a superseded generation
+        # that also carries a second tag stays, however old it is.
+        runner, removed = self.image_fixture({
+            'a': ('2020-01-01T00:00:00Z', ['app:v1', 'app:old']),
+            'b': ('2020-06-01T00:00:00Z', ['app:v2']),
+            'c': ('2020-12-01T00:00:00Z', ['app:v3']),
+        })
+        self.tool.runner = runner
+        result = self.tool.execute('run', ['docker-images'], True)
+        self.assertEqual(result['status'], 'skipped')
+        self.assertEqual(removed, [])
+        self.assertEqual(result['strategies'][0]['candidate_count'], 0)
+
+    def test_image_with_dependent_child_is_never_selected(self):
+        # Docker refuses a by-ID removal without force when another image
+        # was built from the candidate ("image has dependent child
+        # images"), and a refused removal is an unconfirmed dispatch, so
+        # a parent image stays while any child exists -- even a dangling
+        # parent of a dangling child.  The child itself, once it is the
+        # oldest generation with no children of its own, stays eligible.
+        runner, removed = self.image_fixture({
+            'a': ('2020-01-01T00:00:00Z', ['app:v1']),
+            'b': ('2020-06-01T00:00:00Z', ['app:v2'], 'a'),
+            'c': ('2020-12-01T00:00:00Z', ['app:v3']),
+            'd': ('2020-01-01T00:00:00Z', []),
+            'e': ('2020-06-01T00:00:00Z', [], 'd'),
+        })
+        self.tool.runner = runner
+        result = self.tool.execute('run', ['docker-images'], True)
+        self.assertEqual(removed, ['sha256:' + 'e' * 64])
+        self.assertEqual(result['strategies'][0]['attempted_count'], 1)
+
+    def test_image_inventory_bound_is_the_tool_limit_not_the_old_dangling_cap(self):
+        # The pre-HH-242 cap of 100 bounded only the dangling subset; the
+        # full tagged-plus-dangling inventory is bounded by LIMIT, so an
+        # inventory of 101 images still inventories instead of stopping.
+        identities = ['sha256:%064x' % index for index in range(101)]
+        def runner(argv):
+            if 'ps' in argv:
+                return 0, ''
+            if 'ls' in argv:
+                return 0, '\n'.join(identities)
+            return 0, json.dumps(dict(created='2020-01-01T00:00:00Z', size=1, tags=[], labels={}))
+        self.tool.runner = runner
+        result = self.tool.execute('scan', ['docker-images'], manual=True)
+        self.assertEqual(result['strategies'][0]['candidate_count'], 101)
 
     def test_build_cache_bytes_report_only_when_every_size_parses(self):
         ids = ['abcdef0123', 'fedcba0123']

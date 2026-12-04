@@ -185,23 +185,71 @@ struct CompanionPeer: Equatable, Sendable {
         return CompanionPeer(key: unreadableForwardedKey, isTrusted: false)
     }
 
-    /// Splits an address typed on the phone into a host and an optional port.
-    /// `name:port` and `a.b.c.d:port` split on their one colon.  An IPv6
-    /// literal takes a port only in brackets (`[fd7a:115c:a1e0::1]:24240`),
-    /// because a bare one's last group can be all digits (`fd7a:115c:a1e0::1`)
-    /// and would otherwise be read as a port.  The brackets are dropped.
-    static func splitHostAndPort(_ raw: String) -> (host: String, port: Int?) {
-        if raw.hasPrefix("["), let close = raw.firstIndex(of: "]") {
+    struct ManualAddress {
+        var host: String
+        var port: NWEndpoint.Port
+        var useTLS: Bool?
+    }
+
+    enum ManualAddressError: Error {
+        case invalidHost
+        case invalidPort
+    }
+
+    static func parseManualAddress(
+        _ address: String,
+        port: String,
+        useTLS: Bool,
+        defaultPort: Int
+    ) throws(ManualAddressError) -> ManualAddress {
+        var host = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        var explicitTLS: Bool? = useTLS ? true : nil
+        if host.lowercased().hasPrefix("https://") {
+            explicitTLS = true
+            host = String(host.dropFirst("https://".count))
+        } else if host.lowercased().hasPrefix("http://") {
+            explicitTLS = false
+            host = String(host.dropFirst("http://".count))
+        }
+        if let slash = host.firstIndex(of: "/") {
+            host = String(host[..<slash])
+        }
+        guard let split = splitHostAndPort(host), !split.host.isEmpty else { throw .invalidHost }
+
+        let portField = port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fieldPort = portField.isEmpty ? nil : parsePort(portField)
+        guard portField.isEmpty || fieldPort != nil else { throw .invalidPort }
+        let resolvedPort: UInt16?
+        if let inlinePort = split.port {
+            resolvedPort = parsePort(inlinePort)
+        } else {
+            resolvedPort = fieldPort ?? (explicitTLS == true ? 443 : UInt16(exactly: defaultPort))
+        }
+        guard let resolvedPort, resolvedPort > 0, let endpointPort = NWEndpoint.Port(rawValue: resolvedPort) else {
+            throw .invalidPort
+        }
+        if resolvedPort == 443 { explicitTLS = true }
+        return ManualAddress(host: split.host, port: endpointPort, useTLS: explicitTLS)
+    }
+
+    private static func parsePort(_ port: some StringProtocol) -> UInt16? {
+        guard port.utf8.allSatisfy({ (48...57).contains($0) }),
+              let value = UInt16(port), value > 0 else { return nil }
+        return value
+    }
+
+    /// Keep bare IPv6 literals whole. Only brackets disambiguate an IPv6
+    /// port from an all-digit final address group.
+    private static func splitHostAndPort(_ raw: String) -> (host: String, port: Substring?)? {
+        if raw.hasPrefix("[") {
+            guard let close = raw.firstIndex(of: "]") else { return nil }
             let host = String(raw[raw.index(after: raw.startIndex)..<close])
             let rest = raw[raw.index(after: close)...]
-            if rest.hasPrefix(":"), let port = Int(rest.dropFirst()) {
-                return (host, port)
-            }
-            return (host, nil)
+            guard rest.isEmpty || rest.hasPrefix(":") else { return nil }
+            return (host, rest.isEmpty ? nil : rest.dropFirst())
         }
-        let colons = raw.filter { $0 == ":" }.count
-        if colons == 1, let colon = raw.firstIndex(of: ":"), let port = Int(raw[raw.index(after: colon)...]) {
-            return (String(raw[..<colon]), port)
+        if let colon = raw.firstIndex(of: ":"), colon == raw.lastIndex(of: ":") {
+            return (String(raw[..<colon]), raw[raw.index(after: colon)...])
         }
         return (raw, nil)
     }

@@ -29,6 +29,24 @@ final class CompanionFreshnessTests: XCTestCase {
             .reconnecting)
     }
 
+    func testAThirtySecondMacCadenceExtendsOnlyTheSampleAge() {
+        let sample = now.addingTimeInterval(-29)
+        XCTAssertEqual(
+            CompanionFreshness.state(sampledAt: sample, lastSuccessfulRefresh: now, now: now, sampleInterval: 30),
+            .live)
+        XCTAssertEqual(
+            CompanionFreshness.state(
+                sampledAt: now.addingTimeInterval(-36), lastSuccessfulRefresh: now, now: now, sampleInterval: 30),
+            .stale)
+        XCTAssertEqual(
+            CompanionFreshness.state(
+                sampledAt: sample, lastSuccessfulRefresh: now.addingTimeInterval(-31), now: now, sampleInterval: 30),
+            .reconnecting)
+        XCTAssertEqual(
+            CompanionFreshness.state(sampledAt: sample, lastSuccessfulRefresh: now, now: now, sampleInterval: 60),
+            .stale)
+    }
+
     func testAThrottleHoldsReconnectingAtStale() {
         // A 429 is an answer: even past the 30s reconnecting line, a live
         // throttle deadline caps the state at stale so the header never

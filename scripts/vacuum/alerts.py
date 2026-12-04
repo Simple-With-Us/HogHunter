@@ -8,9 +8,29 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from .pressure import disk_free_floors
 from .store import VacuumStore
 
 LAUNCHD_LABEL = "com.simplewithus.hoghunter.robotic-vacuum"
+
+# HH-258.  How long the disk may sit at or under the pressure line with no
+# cleaning run finishing before the owner is told.  Under that line the watch
+# starts a pressure clean every half hour (resource_watch.clean_cooldown_sec)
+# and the full cadence runs every four hours, so six hours is one and a half
+# full intervals, the same slack the overdue alerts allow, and twelve missed
+# pressure cleans.  On 2026-12-03 reclaim did nothing for 14 hours at 99% full
+# and nobody was told.  `alerts.reclaim_stalled_hours` in the config overrides it.
+RECLAIM_STALLED_HOURS = 6.0
+
+# The steps that reclaim disk space under pressure: the two that run the
+# hoghunter-clean engine, and the one that clears idle lanes' build folders,
+# which reports ran only when it acted.  A run counts as cleaning when one of
+# them ran, or when any step freed bytes.  Every other step is left out on
+# purpose: pm2_logs and vitest_temp_dbs report ran in every janitor run, and
+# grok_sessions in every pressure run, even when they do nothing, so a run
+# whose reclaim failed or was skipped every time still looked like cleaning,
+# and the alert never spoke.
+_RECLAIM_STEPS = frozenset({"hoghunter_reclaim", "janitor_cache_reclaim", "pressure_apps_deps"})
 
 # Set to any value but 0, false, no, off, or empty and notify_macos posts nothing.  Tests and dry runs set it
 # so that a Mac never shows a real banner from code that was only meant to be exercised.
@@ -134,8 +154,152 @@ def evaluate_alerts(
         )
     )
 
+    # Reclaim stopped, whatever the cause: a peer holding the lock for hours,
+    # a tick that never finishes, a reclaim that fails or is skipped every
+    # time.  The overdue alerts above say a cadence is late; this one says the
+    # disk is low and nothing is cleaning it.
+    stalled = reclaim_stalled(store, cfg, now, history)
+    free_gb, hours = stalled if stalled is not None else (0.0, 0)
+    decisions.append(
+        _dedupe(
+            state,
+            key="reclaim_stalled",
+            condition_active=stalled is not None,
+            kind="reclaim_stalled",
+            active_message=(f"Disk space is low ({free_gb:.0f} GB free) and no cleaning run has finished "
+                            f"in {hours} hours.\u00a0 Open Hog Hunter to see what is holding it up."),
+            recovered_message="Cleaning runs are finishing again.",
+            now=now,
+        )
+    )
+
+    # The last cleaner report said its open-file checks were unavailable: lsof
+    # is stuck on a filesystem that is not answering, so the cleaner leaves
+    # alone everything that needs that check.  A run like that still finishes
+    # and fails nothing, so neither alert above would speak.
+    stuck = last_stuck_lsof(history)
+    decisions.append(
+        _dedupe(
+            state,
+            key="lsof_stuck",
+            condition_active=bool(stuck),
+            kind="lsof_stuck",
+            active_message=(f"Disk cleanup is limited: lsof is stuck on a filesystem that is not answering "
+                            f"({stuck or 0} stuck), so anything that needs an open-file check is left alone."),
+            recovered_message="Disk cleanup can check open files again.",
+            now=now,
+        )
+    )
+
     store.save_alert_state(state)
     return [d for d in decisions if d.should_notify]
+
+
+def _ran_cleaning(raw: Any) -> bool:
+    """True for a real run that finished and in which a reclaim step ran
+    (_RECLAIM_STEPS), or any step freed bytes.
+
+    A lock skip, a dry run, an unfinished record, a run of check steps only
+    (the quiet five-minute watch), and a janitor run whose reclaim failed or
+    was skipped while its log and test-database steps reported ran, do not
+    count.  It goes by status, not bytes: a healthy disk under the line whose
+    reclaim ran and found nothing to remove is still being cleaned."""
+    if not _is_real_tick(raw) or VacuumStore.is_lock_skip(raw):
+        return False
+    try:
+        if float(raw.get("ended_at") or 0) <= 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    for step in raw.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        if step.get("status") == "ran" and step.get("step_id") in _RECLAIM_STEPS:
+            return True
+        try:
+            if int(step.get("bytes_freed") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def _stall_hours(cfg: dict[str, Any]) -> float:
+    block = cfg.get("alerts")
+    value = block.get("reclaim_stalled_hours", RECLAIM_STALLED_HOURS) if isinstance(block, dict) else RECLAIM_STALLED_HOURS
+    try:
+        hours = float(value)
+    except (TypeError, ValueError):
+        return RECLAIM_STALLED_HOURS
+    return hours if hours > 0 else RECLAIM_STALLED_HOURS
+
+
+def reclaim_stalled(
+    store: Any, cfg: dict[str, Any], now: float, history: list[dict[str, Any]] | None = None
+) -> tuple[float, int] | None:
+    """(free GB, whole hours since a cleaning run last finished) when reclaim has stalled, else None.
+
+    Stalled means the disk is at or under the pressure line and no cleaning
+    run has finished for `alerts.reclaim_stalled_hours`.  The free space is
+    the watch's last reading, the number the panel shows; with no reading it
+    is unknown and the alert stays quiet rather than guess.  A history with no
+    finished cleaning run at all counts from its oldest record, and an empty
+    history is a Vacuum that has not run yet, which is not a stall."""
+    raw_free = store.scheduler_state().get("prev_disk_free_gb")
+    try:
+        free = float(raw_free)
+    except (TypeError, ValueError):
+        return None
+    if free != free:  # NaN
+        return None
+    try:
+        _crit_gb, pressure_line = disk_free_floors(cfg)
+    except (AttributeError, TypeError, ValueError):
+        # A floor in the config that is not a number would raise out of
+        # evaluate_alerts and silence every alert at once.  Judge against the
+        # default line instead, as _stall_hours does for its own key: a stall
+        # is exactly what the owner must still hear about.
+        _crit_gb, pressure_line = disk_free_floors({})
+    if free > pressure_line:
+        return None
+    history = store.load_history() if history is None else history
+    real = [r for r in history if _is_real_tick(r)]
+    finished = [float(r.get("ended_at") or 0) for r in real if _ran_cleaning(r)]
+    if finished:
+        since = max(finished)
+    else:
+        starts = []
+        for r in real:
+            try:
+                started = float(r.get("started_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            if started > 0:
+                starts.append(started)
+        if not starts:
+            return None
+        since = min(starts)
+    waited = now - since
+    if waited < _stall_hours(cfg) * 3600:
+        return None
+    return free, int(waited // 3600)
+
+
+def last_stuck_lsof(history: list[dict[str, Any]]) -> int | None:
+    """What the newest cleaner report said about lsof (StepResult.stuck_lsof), or None when none said.
+
+    0 means the cleaner asked lsof, lsof answered, and the open-file checks
+    worked, more than 0 is how many lsof processes were stuck.  A run that never
+    asked lsof, or one in which no lsof answered, records no value, so it
+    neither clears nor raises this."""
+    for raw in reversed(history):
+        if not _is_real_tick(raw):
+            continue
+        for step in reversed(raw.get("steps") or []):
+            value = step.get("stuck_lsof") if isinstance(step, dict) else None
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+    return None
 
 
 def _dedupe(

@@ -431,6 +431,15 @@ def load_report(
     exe = argv[0]
     if os.sep in exe and not os.path.exists(exe):
         return _fail(f"doctor command missing: {exe}", command=tuple(argv))
+    if budget.stuck("lsof"):
+        # HH-258.  The doctor runs its own `lsof -d cwd -Fpcn` in a session of
+        # its own on every report, and walks away from it after a kill it
+        # cannot deliver, so each doctor run during a wedge leaves one more
+        # lsof stuck outside every group this tick owns.  Its report would say
+        # lsof is unavailable and be refused below anyway, and the cached one
+        # is no better: the live re-check of each lane needs lsof too.
+        return _fail("lsof is stuck on a filesystem that is not answering; lane doctor not started",
+                     command=tuple(argv))
     runner = doctor_runner or run_doctor_process
     started = clock()
     timeout = budget.timeout(adaptive_doctor_timeout(settings, cache_file))
@@ -626,6 +635,16 @@ class LaneContext:
         if self._cwds is not None or self._cwds_err:
             if now - self._cwds_at < LSOF_CACHE_SECONDS:
                 return self._cwds, self._cwds_err
+        if budget.stuck("lsof"):
+            # An lsof this tick started survived SIGKILL, or the host already has
+            # STUCK_PILE_LIMIT of them stuck in the kernel: lsof is hanging on a
+            # filesystem that is not answering.  Another one would only get stuck
+            # beside them (HH-258), so the check fails as any failed lsof does and
+            # the lane is left alone.
+            self._cwds_at = now
+            self._cwds = None
+            self._cwds_err = "lsof is stuck on a filesystem that is not answering"
+            return self._cwds, self._cwds_err
         res, err = call(self.runner, ["lsof", "-d", "cwd", "-Fn"], 60.0)
         self._cwds_at = now
         self._cwds = None
