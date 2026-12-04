@@ -329,11 +329,17 @@ class Maintenance:
                 self.check()
                 records[image] = self.image_metadata(image)
             retained = self.retained_image_ids(records)
+            parents = self.parent_image_ids(records)
+            # Stashed for the removal-time revalidation in execute: the
+            # set of images with dependent children is an inventory-time
+            # fact, and revalidation must inspect only the candidate
+            # itself (HH-242), so it is carried, not re-derived.
+            self.image_parents = parents
             result = []
             self.image_sizes = {}
             for image in ids:
                 self.check()
-                eligible, size = self.image_eligible(image, records[image], used, retained)
+                eligible, size = self.image_eligible(image, records[image], used, retained, parents)
                 if eligible:
                     result.append(image)
                     self.image_sizes[image] = size
@@ -458,12 +464,21 @@ class Maintenance:
         if not isinstance(identity, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", identity):
             raise ValueError("malformed image identity")
         code, data = self.runner(DOCKER + ["image", "inspect", "--format",
-            '{"created":{{json .Created}},"tags":{{json .RepoTags}},"labels":{{json .Config.Labels}},"size":{{json .Size}}}', identity])
+            '{"created":{{json .Created}},"tags":{{json .RepoTags}},"labels":{{json .Config.Labels}},"size":{{json .Size}},"parent":{{json .Parent}}}', identity])
         if code:
             raise ValueError("image changed during inventory")
         record = json.loads(data)
-        if not isinstance(record, dict) or set(record) != {"created", "tags", "labels", "size"}:
+        if not isinstance(record, dict) or not {"created", "tags", "labels", "size"} <= set(record) <= {"created", "tags", "labels", "size", "parent"}:
             raise ValueError("malformed image metadata")
+        parent = record.get("parent")
+        if parent is not None and not isinstance(parent, str):
+            raise ValueError("malformed image parent")
+        # Docker reports the parent identity in the same sha256 form as
+        # the image identities themselves, or as a bare hex digest on
+        # older daemons; normalize so it can be compared to an identity.
+        if parent and not parent.startswith("sha256:") and re.fullmatch(r"[a-f0-9]{64}", parent):
+            parent = "sha256:" + parent
+        record["parent"] = parent or None
         tags, labels, size = record["tags"], record["labels"], record["size"]
         if ((labels is not None and not isinstance(labels, dict))
                 or (tags is not None and (not isinstance(tags, list) or any(not isinstance(t, str) for t in tags)))
@@ -471,13 +486,24 @@ class Maintenance:
             raise ValueError("malformed image tags, labels or size")
         return record
 
-    def image_eligible(self, identity, record=None, used=None, retained=None):
+    @staticmethod
+    def parent_image_ids(records):
+        """Identities that at least one other inventoried image was built
+        from.  Docker refuses a by-ID removal without force for such an
+        image ("image has dependent child images"), and a refused removal
+        is an unconfirmed dispatch under this tool's fail-closed design,
+        so a parent image is never eligible while a child exists."""
+        return {record["parent"] for identity, record in records.items()
+                if record.get("parent") and record["parent"] != identity}
+
+    def image_eligible(self, identity, record=None, used=None, retained=None, parents=None):
         """Eligibility for one exact image, dangling or tagged (HH-242).
 
         An image is eligible only when it is at least AGE old, carries no
         keep label, is referenced by no container (running or stopped),
-        and — when tagged — is not among the newest KEEP_GENERATIONS
-        generations of any repository it tags.  Called without inventory context (the removal-time
+        has no dependent child image, and — when tagged — is not among
+        the newest KEEP_GENERATIONS generations of any repository it
+        tags.  Called without inventory context (the removal-time
         revalidation in execute), every fact is read fresh, so a container
         reference or a newer retention set that appeared after the scan
         still prevents removal."""
@@ -491,6 +517,11 @@ class Maintenance:
         if used is None:
             used = self.container_image_ids()
         if identity in used:
+            return False, size
+        if parents is None:
+            parents = self.parent_image_ids(
+                {image: self.image_metadata(image) for image in self.image_ids()})
+        if identity in parents:
             return False, size
         tags = self.image_tags(record)
         if tags:
@@ -810,7 +841,8 @@ class Maintenance:
                             # Exact reviewed identities only; never force image removal, containers or volumes.
                             if self.protected(self.path("/var/lib/docker")):
                                 raise ValueError("Docker storage became protected")
-                            if strategy == "docker-images" and not self.image_eligible(identity)[0]:
+                            if strategy == "docker-images" and not self.image_eligible(
+                                    identity, parents=getattr(self, "image_parents", None))[0]:
                                 continue
                             if strategy == "docker-build-cache":
                                 self.verify_local_builder()
