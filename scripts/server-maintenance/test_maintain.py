@@ -80,41 +80,51 @@ class MaintenanceTests(unittest.TestCase):
             return real_device_of(path)
         self.tool.device_of = device_of
 
-    def test_target_on_a_different_real_device_is_not_acted_on_or_credited(self):
-        # The directory name says root filesystem; its resolved device is a
-        # different one, so its bytes must not be credited to the root and
-        # nothing under it may be removed under root accounting.
+    def test_target_on_a_different_real_device_is_acted_on_under_that_device(self):
+        # The directory name says root filesystem; the intended device is
+        # derived as a different one, so the mismatch is recorded, and the
+        # target is still acted on -- but its bytes are accounted to the
+        # device that really holds them, never to the intended device.
+        # (Decided 2026-12-04: refuse-on-mismatch made every strategy
+        # that legitimately lives on its own filesystem, such as
+        # stale-tmp on a /tmp tmpfs, a permanent no-op.)
         p = self.cache()
-        self.fake_devices({"var/cache/apt/archives": 424242})
+        size = p.stat().st_size
+        real_device = self.root.stat().st_dev
+        self.tool.intended_device = lambda absolute: 424242
         result = self.tool.execute("run", ["package-cache"], True)
-        self.assertTrue(p.exists())
+        self.assertFalse(p.exists())
         item = result["strategies"][0]
-        self.assertEqual(item["candidate_count"], 0)
-        self.assertEqual(item["removed_count"], 0)
-        self.assertEqual(item["reclaimable_bytes"], 0)
-        self.assertEqual(result["reclaimable_bytes"], 0)
-        self.assertEqual(result["removed_file_bytes"], 0)
-        self.assertIn("real filesystem differs", item["reason"])
+        self.assertEqual(item["candidate_count"], 1)
+        self.assertEqual(item["removed_count"], 1)
+        self.assertEqual(item["filesystem_devices"], [real_device])
+        self.assertEqual(item["reclaimable_bytes_by_filesystem"], {str(real_device): size})
         mismatches = item["filesystem_mismatches"]
         self.assertEqual(len(mismatches), 1)
         self.assertEqual(mismatches[0]["path"], "/var/cache/apt/archives")
-        self.assertEqual(mismatches[0]["real_device"], 424242)
-        self.assertEqual(mismatches[0]["intended_device"], self.root.stat().st_dev)
+        self.assertEqual(mismatches[0]["real_device"], real_device)
+        self.assertEqual(mismatches[0]["intended_device"], 424242)
         self.assertEqual(result["filesystem_mismatches"], mismatches)
+        self.assertEqual(result["reclaimable_bytes_by_filesystem"],
+                         item["reclaimable_bytes_by_filesystem"])
 
-    def test_walk_root_whose_final_hop_lands_on_another_device_is_skipped(self):
+    def test_walk_root_whose_final_hop_lands_on_another_device_is_walked_under_it(self):
         # A fleet-extra path whose final hop lands on a different device:
-        # the walk must not enter it and must report the mismatch instead.
+        # the mismatch is reported, and the walk proceeds under the real
+        # device's accounting instead of skipping the root outright.
         target = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_abc123")
-        self.fake_devices({"fleet-extra/Code": 424242})
-        self.assertEqual(self.tool.walk_files("git-tmp-pack"), [])
+        real_device = self.root.stat().st_dev
+        self.tool.intended_device = lambda absolute: 424242
+        candidates = self.tool.walk_files("git-tmp-pack")
+        self.assertEqual([name for name, _ in candidates], [str(target)])
         mismatches = [r for r in self.tool.filesystem_mismatches if r["strategy"] == "git-tmp-pack"]
         self.assertEqual(len(mismatches), 1)
         self.assertEqual(mismatches[0]["path"], "/mnt/fleet-extra/Code")
-        self.assertEqual(mismatches[0]["real_device"], 424242)
+        self.assertEqual(mismatches[0]["real_device"], real_device)
+        self.assertEqual(mismatches[0]["intended_device"], 424242)
         result = self.tool.execute("run", ["git-tmp-pack"], True)
-        self.assertTrue(target.exists())
-        self.assertEqual(result["strategies"][0]["removed_count"], 0)
+        self.assertFalse(target.exists())
+        self.assertEqual(result["strategies"][0]["removed_count"], 1)
 
     def test_same_device_target_is_unchanged_and_bytes_follow_the_real_device(self):
         p = self.cache()
@@ -123,8 +133,26 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(item["candidate_count"], 1)
         self.assertEqual(item["reclaimable_bytes"], p.stat().st_size)
         self.assertEqual(item["filesystem_devices"], [self.root.stat().st_dev])
+        self.assertEqual(item["reclaimable_bytes_by_filesystem"],
+                         {str(self.root.stat().st_dev): p.stat().st_size})
+        self.assertEqual(result["reclaimable_bytes_by_filesystem"],
+                         item["reclaimable_bytes_by_filesystem"])
         self.assertEqual(result["filesystem_mismatches"], [])
         self.assertNotIn("filesystem_mismatches", item)
+
+    def test_inventory_exception_keeps_recorded_mismatches(self):
+        # A mismatch recorded before inventory raises still reaches the
+        # result; the evidence is the point of the report.
+        self.cache()
+        def exploding_files(strategy):
+            self.tool.record_mismatch(strategy, "/var/cache/apt/archives", 424242,
+                                      self.root.stat().st_dev, self.root / "var/cache/apt/archives")
+            raise m.StopWork("directory inventory limit")
+        self.tool.files = exploding_files
+        result = self.tool.execute("run", ["package-cache"], True)
+        self.assertEqual(len(result["filesystem_mismatches"]), 1)
+        item = result["strategies"][0]
+        self.assertEqual(item["filesystem_mismatches"], result["filesystem_mismatches"])
 
     def test_symlinked_fleet_extra_mount_is_measured_by_its_resolved_path(self):
         # ismount answers False for any symlink, so detection must run on
