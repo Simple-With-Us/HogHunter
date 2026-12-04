@@ -502,10 +502,11 @@ final class HistoryStore: @unchecked Sendable {
         // prepare time, and "no more rows" and "the read failed" must not look
         // the same to the panel.
         var out: [Aggregate] = []
+        var readOK = false
         while true {
             let code = sqlite3_step(statement)
             guard code == SQLITE_ROW else {
-                _ = check(code, "read aggregates", expected: SQLITE_DONE)
+                readOK = check(code, "read aggregates", expected: SQLITE_DONE)
                 break
             }
             let windowTicks = Int(sqlite3_column_int(statement, 8))
@@ -524,7 +525,19 @@ final class HistoryStore: @unchecked Sendable {
                 )
             )
         }
-        memo = [memoKey: out]
+        // A failed read caches nothing and returns nothing: partial rows
+        // from a scan whose terminal step failed are not valid data, and
+        // memoizing them would serve them as valid until the next
+        // recording (Kody, HH#437).
+        guard readOK else { return [] }
+        // Keep every sort/limit variant asked for since the last
+        // recording: the panel asks for the displayed order and both
+        // shortlist orders on each refresh, and replacing the whole memo
+        // with each answer would evict the previous variant and re-run
+        // the window scan for every ask.  Variants of older recordings
+        // are dropped, so the memo stays bounded.
+        memo = memo.filter { $0.key.lastTs == memoKey.lastTs }
+        memo[memoKey] = out
         return out
     }
 

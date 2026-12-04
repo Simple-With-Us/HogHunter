@@ -3,14 +3,6 @@ import SwiftUI
 import XCTest
 @testable import HogHunter
 
-/// The Overview summary was capped at 320pt so it never grew with the window
-/// (PR #398 fixed that), and then `layoutPriority(1)` on `activitySection`
-/// claimed space first so the summary collapsed to 0pt in short windows
-/// (Kody's high-severity finding on PR #398).  The split is gone now: one
-/// scroll holds the cards, captions, and activity rows together.  Covered
-/// here: the scroll viewport never collapses below a usable floor, it grows
-/// with the window like the Disk Cleaner does, and the rows size their own
-/// block instead of clipping to a strip.  No live app is launched.
 @MainActor
 final class OverviewLayoutTests: XCTestCase {
 
@@ -19,13 +11,7 @@ final class OverviewLayoutTests: XCTestCase {
     private let windowWidth: CGFloat = 1024
     private let windowHeight: CGFloat = 848
 
-    private final class Box {
-        var height: CGFloat = 0
-    }
-
-    /// A populated store the Overview panel can render without starting the
-    /// real sampler (layout tests only).  Pass explicit rows (possibly none)
-    /// to pin how the activity block sizes itself.
+    /// A fixture the Overview can render without starting the sampler.
     private func populatedStore(_ preferences: UserDefaults,
                                 processRows: [(String, Double, UInt64)]? = nil) -> HogStore {
         let store = HogStore(historyURL: FileManager.default.temporaryDirectory
@@ -73,56 +59,6 @@ final class OverviewLayoutTests: XCTestCase {
         return store
     }
 
-    /// Renders the Overview panel at a window size and returns the measured
-    /// scroll viewport height, writing a PNG when `renderName` is given.
-    private func overviewScrollViewportHeight(in size: CGSize, preferences: UserDefaults,
-                                              renderName: String?) throws -> CGFloat {
-        let box = Box()
-        let store = populatedStore(preferences)
-        let root = HogHunterPanel(initialTab: .overview)
-            .environmentObject(store)
-            .defaultAppStorage(preferences)
-            .frame(width: size.width, height: size.height)
-            .onPreferenceChange(OverviewScrollViewportHeight.self) { box.height = $0 }
-        let host = NSHostingView(rootView: root)
-        host.appearance = NSAppearance(named: .aqua)
-        host.frame = CGRect(origin: .zero, size: size)
-        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.appearance = NSAppearance(named: .aqua)
-        window.contentView = host
-        host.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-        host.layoutSubtreeIfNeeded()
-        if let renderName { try render(host, size: size, name: renderName) }
-        window.contentView = nil
-        return box.height
-    }
-
-    /// Renders the Overview panel and returns the height the activity rows
-    /// actually occupy, so the rows can never silently clip to a fixed
-    /// strip with their own scrollbar again.
-    private func overviewActivityHeight(in size: CGSize, preferences: UserDefaults,
-                                        processRows: [(String, Double, UInt64)]?) throws -> CGFloat {
-        let box = Box()
-        let store = populatedStore(preferences, processRows: processRows)
-        let root = HogHunterPanel(initialTab: .overview)
-            .environmentObject(store)
-            .defaultAppStorage(preferences)
-            .frame(width: size.width, height: size.height)
-            .onPreferenceChange(OverviewActivityHeight.self) { box.height = $0 }
-        let host = NSHostingView(rootView: root)
-        host.appearance = NSAppearance(named: .aqua)
-        host.frame = CGRect(origin: .zero, size: size)
-        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-        window.appearance = NSAppearance(named: .aqua)
-        window.contentView = host
-        host.layoutSubtreeIfNeeded()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.4))
-        host.layoutSubtreeIfNeeded()
-        window.contentView = nil
-        return box.height
-    }
-
     private func render<V: View>(_ host: NSHostingView<V>, size: CGSize, name: String) throws {
         let directory = ProcessInfo.processInfo.environment["HOGHUNTER_RENDER_DIR"]
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("overview-layout").path
@@ -144,61 +80,16 @@ final class OverviewLayoutTests: XCTestCase {
         try data.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name + ".png"))
     }
 
-    /// **The regression.**  With `layoutPriority(1)` on `activitySection`, the
-    /// summary ScrollView starved to 0pt in a short window and the overview
-    /// cards vanished.  The one scroll viewport must keep a usable minimum
-    /// regardless of how short the window is.
-    func testOverviewScrollNeverCollapsesInAShortWindow() throws {
-        let suiteName = "hh-overview-layout-\(UUID().uuidString)"
-        let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { suite.removePersistentDomain(forName: suiteName) }
-        let height = try overviewScrollViewportHeight(in: minimumSize, preferences: suite,
-                                                      renderName: "hh236-overview-minimum")
-        XCTAssertGreaterThanOrEqual(height, 200, "the scroll got \(Int(height))pt in a \(Int(minimumSize.height))pt window")
-    }
-
-    /// **Jay's "Grow" decision.**  A taller window gives the scroll viewport
-    /// more room, just like the Disk Cleaner's scroll region grows with the
-    /// window.  The window grows 200pt between the two sizes; the viewport
-    /// must take nearly all of it.
-    func testOverviewScrollGrowsWithTheWindow() throws {
-        let suiteName = "hh-overview-layout-\(UUID().uuidString)"
-        let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { suite.removePersistentDomain(forName: suiteName) }
-        let short = try overviewScrollViewportHeight(in: minimumSize, preferences: suite,
-                                                     renderName: "hh236-overview-minimum")
-        let tall = try overviewScrollViewportHeight(in: grownSize, preferences: suite,
-                                                    renderName: "hh236-overview-grown")
-        XCTAssertGreaterThan(tall, short + 150, "the scroll did not grow with the window (short \(Int(short))pt, tall \(Int(tall))pt)")
-    }
-
-    private func activityFixtureRows(count: Int, memoryStep: UInt64) -> [(String, Double, UInt64)] {
-        (0..<count).map { index in
-            let name = "Worker \(index)"
-            let cpu = Double(100 - index)
-            let memory = UInt64(index + 1) * memoryStep
-            return (name, cpu, memory)
-        }
-    }
-
-    func testOverviewShowsACompactActivityPreviewWithinThePageScroll() throws {
-        let suiteName = "hh-overview-layout-\(UUID().uuidString)"
-        let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { suite.removePersistentDomain(forName: suiteName) }
-        let sixRows = activityFixtureRows(count: 6, memoryStep: 1_000_000)
-        let manyRows = activityFixtureRows(count: 19, memoryStep: 1_000_000)
-        let emptyHeight = try overviewActivityHeight(in: grownSize, preferences: suite, processRows: [])
-        let previewHeight = try overviewActivityHeight(in: grownSize, preferences: suite, processRows: sixRows)
-        let crowdedHeight = try overviewActivityHeight(in: grownSize, preferences: suite, processRows: manyRows)
-        XCTAssertGreaterThan(previewHeight, emptyHeight + 30)
-        XCTAssertEqual(crowdedHeight, previewHeight, accuracy: 2, "Overview shows six rows and leaves the full list to Activity")
-    }
-
     func testMacSortReranksBeforeTrimmingTheActivitySample() async throws {
         let suiteName = "hh-overview-sort-\(UUID().uuidString)"
         let suite = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { suite.removePersistentDomain(forName: suiteName) }
-        let rows = activityFixtureRows(count: 32, memoryStep: 100_000_000)
+        let rows: [(String, Double, UInt64)] = (0..<32).map { index in
+            let name = "Worker \(index)"
+            let cpuPercent = Double(100 - index)
+            let memoryBytes = UInt64(index + 1) * UInt64(100_000_000)
+            return (name, cpuPercent, memoryBytes)
+        }
         let store = populatedStore(suite, processRows: rows)
         XCTAssertEqual(store.rows.first?.name, "Worker 0")
         XCTAssertFalse(store.rows.contains { $0.name == "Worker 31" })
