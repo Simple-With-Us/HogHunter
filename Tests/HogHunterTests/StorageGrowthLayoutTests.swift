@@ -530,9 +530,11 @@ final class StorageGrowthLayoutTests: XCTestCase {
             let lists = views.filter { ($0.documentView?.bounds.height ?? 0) > $0.contentView.bounds.height }
             XCTAssertFalse(lists.isEmpty, "The full process list must scroll, not truncate rows")
             if requiresTwoActivityViewports {
-                XCTAssertEqual(views.count, 2, "Only Mac and Server Activity can scroll in Quick View")
-                XCTAssertEqual(lists.count, 2, "Both Activity lists must have scrollable rows")
-                for list in lists {
+                // A capped summary adds a full-width scroll view of its
+                // own; only the half-width Activity lanes are counted.
+                let lanes = lists.filter { $0.frame.width < host.bounds.width / 2 }
+                XCTAssertEqual(lanes.count, 2, "Both Activity lists must have scrollable rows")
+                for list in lanes {
                     let viewport = list.contentView.convert(list.contentView.bounds, to: host)
                     XCTAssertGreaterThanOrEqual(viewport.height, 90, "Crowded Quick View must reserve room for Activity")
                     XCTAssertTrue(host.bounds.insetBy(dx: -1, dy: -1).contains(viewport),
