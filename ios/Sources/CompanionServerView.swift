@@ -1485,9 +1485,6 @@ private struct ServerCleanupSchedule: View {
                             runDetail(run)
                         }
                     }
-                } else {
-                    Text("Maintenance history is unavailable for this reading.")
-                        .foregroundStyle(.secondary)
                 }
             }
         }
