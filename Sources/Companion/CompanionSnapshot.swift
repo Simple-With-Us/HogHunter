@@ -1378,6 +1378,34 @@ struct CompanionServerMaintenanceRun: Codable, Equatable, Sendable {
     var removedCount: Int? = nil
     var candidateCount: Int? = nil
 
+    var historySummary: String {
+        let modeTitle: String = switch mode {
+        case "scan": "Scan"
+        case "plan": "Plan"
+        case "run": "Manual Run"
+        case "scheduled": "Scheduled Run"
+        default: "Mode Unknown"
+        }
+        let statusTitle = status == "ran" ? "Completed" : status?.capitalized ?? "Status Unknown"
+        var parts = [modeTitle, statusTitle]
+        if let delta = observedFreeDeltaBytes {
+            if delta == 0 {
+                parts.append("Available Space Unchanged")
+            } else {
+                let amount = ByteCountFormatter.string(fromByteCount: Int64(clamping: delta.magnitude), countStyle: .file)
+                parts.append("Available Space \(delta < 0 ? "−" : "+")\(amount)")
+            }
+        }
+        if let removedCount, removedCount > 0 {
+            parts.append("\(removedCount) Removed")
+        } else if let candidateCount, candidateCount >= 0 {
+            parts.append("\(candidateCount) Eligible")
+        } else if removedCount == 0 {
+            parts.append("0 Removed")
+        }
+        return parts.joined(separator: " · ")
+    }
+
     enum CodingKeys: String, CodingKey {
         case finishedAt
         case mode
@@ -1903,11 +1931,21 @@ extension CompanionSnapshot {
     /// for that metric when the Mac sent one, otherwise the active rows an
     /// older Mac sent.  The ranking itself is the existing total order, so
     /// the local choice works the same with Edit off.
+    /// The authoritative shortlist for one metric, or the active rows
+    /// when the Mac sent no usable shortlist for it.  An empty shortlist
+    /// counts as no shortlist: a history aggregate that returned nothing
+    /// (a read or prepare failure on the Mac) must not hide the active
+    /// rows the Mac is showing.
+    func shortlistRows(memoryFirst: Bool) -> [CompanionRow] {
+        let shortlist = memoryFirst ? memoryRows : cpuRows
+        return shortlist?.isEmpty == false ? shortlist! : rows
+    }
+
     func macActivityRows(memoryFirst: Bool) -> [CompanionRow] {
         if memoryFirst {
-            return (memoryRows ?? rows).rankedByMemory()
+            return shortlistRows(memoryFirst: true).rankedByMemory()
         }
-        return (cpuRows ?? rows).rankedByActivity()
+        return shortlistRows(memoryFirst: false).rankedByActivity()
     }
 
 }
