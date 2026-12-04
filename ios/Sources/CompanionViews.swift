@@ -699,7 +699,7 @@ struct DashboardView: View {
         guard issueActionAllowed(action) else { return }
         switch action {
         case .quit:
-            guard let row = snapshot.rows.first(where: { CompanionFlaggedIssue.quitIssueID(forRow: $0.id) == issue.id }), row.canQuit else {
+            guard let row = snapshot.advertisedRows.first(where: { CompanionFlaggedIssue.quitIssueID(forRow: $0.id) == issue.id }), row.canQuit else {
                 model.controlError = "That process is no longer in the list.\u{00A0} Wait for the list to refresh, then try again."
                 return
             }
@@ -774,7 +774,11 @@ struct DashboardView: View {
     private static let editOffNote = "Changing exclusions and the Mac's view from iPhone is off.\u{00A0} Turn on Allow iPhone to Change Exclusions & View in Hog Hunter Settings > iPhone on your Mac."
 
     private var sortedRows: [CompanionRow] {
-        let sorted = snapshot.rows.sorted(by: { a, b in
+        // The authoritative shortlist for the chosen metric (HH-255), so a
+        // local sort with Edit off still ranks the true leaders; an older
+        // Mac sent no shortlist and the active rows are ranked as before.
+        let base = snapshot.shortlistRows(memoryFirst: sortOrder == .memory)
+        let sorted = base.sorted(by: { a, b in
             switch sortOrder {
             case .cpu:
                 let aCpu = a.sortCPU
@@ -1326,7 +1330,11 @@ struct DashboardView: View {
     }
 
     private var overviewActivitySection: some View {
-        let rows = macOverviewRanking == .memory ? snapshot.rows.rankedByMemory() : snapshot.rows.rankedByActivity()
+        // The same shortlist the visible list ranks, so the overview can
+        // never name a process the list cannot show; the overview's own
+        // ranking only reorders that shared set (Kody, HH#437).
+        let base = snapshot.shortlistRows(memoryFirst: sortOrder == .memory)
+        let rows = macOverviewRanking == .memory ? base.rankedByMemory() : base.rankedByActivity()
         return Section("Mac Top Activity") {
             if rows.isEmpty {
                 Text(snapshot.hasBaseline ? "Nothing is busy right now." : "Measuring…")
