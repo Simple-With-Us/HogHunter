@@ -536,6 +536,7 @@ struct HogHunterPanel: View {
             summarySection(capped: capped)
             CompactActivityLists(vps: store.maintain.vpsStore, isOverview: false)
                 .frame(minHeight: 100, maxHeight: .infinity, alignment: .topLeading)
+            panelActionFeedback
         }
         .font(.system(size: 11))
         .padding(.horizontal, 14)
@@ -574,6 +575,8 @@ struct HogHunterPanel: View {
         .padding(.top, 18)
         .fixedSize(horizontal: false, vertical: true)
         .hidden()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { newHeight in
             if quickViewFixedContentHeight != newHeight { quickViewFixedContentHeight = newHeight }
         }
