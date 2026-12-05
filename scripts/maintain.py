@@ -222,7 +222,12 @@ def _prune_wedge_banner_temps(marker: Path) -> None:
     the marker, only plain files, by a look that follows no link, and only
     those untouched for `_WEDGE_BANNER_TEMP_STALE_SEC`.  The age is read
     from the real clock, since it is compared with the files' own times.
-    Anything else is left alone, and nothing here can fail the record."""
+    Anything else is left alone, and nothing here can fail the record.
+    No lock is taken: the scan keeps names only, and each is checked again
+    by `lstat` right before its own `unlink`.  Writers take no lock and never reuse a
+    name (pid and 32 random bits, created `O_EXCL`), so a lock would only
+    order pruners, and a second pruner can only turn an `unlink` into
+    ENOENT (HH-262 review on PR 450)."""
     pattern = re.compile(re.escape(f".{marker.name}.") + r"[0-9]+\.[0-9a-f]{8}\.tmp")
     cutoff = time.time() - _WEDGE_BANNER_TEMP_STALE_SEC
     try:
