@@ -14,9 +14,9 @@ The test fixture hid it.  Its fake doctor reported `cleaner_min_days` 3 whateve
 
 ## What Changed
 
-- **The retention always travels.**  `_doctor_argv` adds `--cleaner-retention-days <configured days>` every time, the default included, so the engine never depends on the doctor's own default.  A configured doctor command that already carries the flag is handled as before: one exact match is kept, and a malformed, repeated or conflicting value refuses to run.
-- **A report that does not say its floor is refused.**  The doctor's schema 2, the oldest the engine accepts, always carries `cleaner_min_days` as a number, and the engine always asks for a floor, so a report without one proves nothing about the floor it applied.  `validate_report` refuses it whatever the configured retention.  Before, such a report was accepted when the configured retention was Hog Hunter's default, on the assumption that it was also the doctor's.
-- **`DEFAULT_RETIRE_MIN_DAYS` is unchanged.**  It is still Hog Hunter's shipped 3 days and still the fallback for an invalid setting.
+- **The retention always travels.**  `_doctor_argv` adds `--cleaner-retention-days <configured days>` every time, the default included, so the engine never depends on the doctor's own default.  A configured doctor command that already carries the flag is handled as before: one exact match is kept, and a malformed, repeated or conflicting value refuses to run.
+- **A report that does not say its floor is refused.**  The doctor's schema 2, the oldest the engine accepts, always carries `cleaner_min_days` as a number, and the engine always asks for a floor, so a report without one proves nothing about the floor it applied.  `validate_report` refuses it whatever the configured retention.  Before, such a report was accepted when the configured retention was Hog Hunter's default, on the assumption that it was also the doctor's.
+- **`DEFAULT_RETIRE_MIN_DAYS` is unchanged.**  It is still Hog Hunter's shipped 3 days and still the fallback for an invalid setting.
 
 The Mac's lane doctor accepts the flag (`~/apps/lane ls --help` lists it, AFC checkout of December 4).  The flag shipped in AFC PR 1176 on October 30.  A doctor older than that rejects the flag, and the engine then falls back to its cached report under the usual checks, as it already did for any retention other than the default.
 
@@ -30,7 +30,7 @@ With the next maintenance run that reads the doctor, merged worktrees idle and o
 
 - `test_shipped_default_loads_from_a_doctor_whose_own_floor_differs` runs a fake doctor that applies 7 days unless told otherwise.  With the old flag condition it fails with the Mac's own error, "doctor cleaner_min_days is 7, expected 3"; with the fix the report loads and the doctor was sent `--cleaner-retention-days 3`.
 - `test_configured_retention_is_passed_to_doctor_every_time` checks that the shipped default and the doctor's own 7 are both sent, along with the earlier nondefault, exact-match and conflict cases.
-- `test_report_retention_metadata_must_match_and_a_silent_report_means_the_doctors_own_floor` checks that a report without `cleaner_min_days` loads only for a configured 7.
+- `test_report_retention_metadata_must_match_and_a_silent_report_is_refused_for_every_retention` checks that a report without `cleaner_min_days`, or with it as a string, is refused for 1, 3, 5, 7 and 90 days, and that the same report stating its floor loads.
 - `test_no_command_is_refused_before_the_cache_even_with_the_retention_flag` (Review Round, below).
 
 ## Review Round
@@ -39,9 +39,11 @@ An independent review on Dec 5 found one defect in the first version, reproduced
 
 Kody's review of `ee434252` raised three findings, all taken:
 
-- **A silent report was still judged against an assumed floor.**  The first version accepted a report without `cleaner_min_days` when the configured retention was 7, the doctor's own default, but the doctor had been told the floor, so its default proves nothing.  Such a report is now refused for every retention, and `DOCTOR_OWN_RETIRE_DAYS` is gone.  No real doctor sends one: schema 2 always carries the floor.  A floor sent as a string is refused the same way.  Test: `test_report_retention_metadata_must_match_and_a_silent_report_is_refused_for_every_retention`.
-- **`INFISICAL.md` still said the retention defaults to 7 and an invalid value falls back to 7.**  It now says 3 for both, and that the engine always sends the floor.
-- **The cleanup playbook no longer said the doctor must accept the flag.**  It now says every retention needs a doctor that does, and what happens with an older one.
+- **A silent report was still judged against an assumed floor.**  The first version accepted a report without `cleaner_min_days` when the configured retention was 7, the doctor's own default, but the doctor had been told the floor, so its default proves nothing.  Such a report is now refused for every retention, and `DOCTOR_OWN_RETIRE_DAYS` is gone.  No real doctor sends one: schema 2 always carries the floor.  A floor sent as a string is refused the same way.  Test: `test_report_retention_metadata_must_match_and_a_silent_report_is_refused_for_every_retention`.
+- **`INFISICAL.md` still said the retention defaults to 7 and an invalid value falls back to 7.**  It now says 3 for both, and that the engine always sends the floor.
+- **The cleanup playbook no longer said the doctor must accept the flag.**  It now says every retention needs a doctor that does, and what happens with an older one.
+
+Kody's follow-up on `dabc4930` found two leftovers, fixed next: the playbook's Behavior paragraph still said the retention defaults to 7, and this record's Tests list still named the test the review removed.  `CHANGELOG.md` still calls the 7-day floor a code constant in an entry for an old release; that entry is history and is left as it was.
 
 ## Known Limits
 

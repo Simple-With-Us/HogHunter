@@ -35,7 +35,7 @@ The table below is the target.  The Python tick reaches it two ways: the `hoghun
 
 **Lane checks, in order.**  Any failure removes nothing and writes the reason.
 
-1. The doctor report must be fresh (15 minutes), schema 2 or newer, from this home, with `lsof` ok and, for removing a lane, `gh` ok (dependency folders do not need `gh`).  A spawn error, timeout (5 minutes), bad JSON, or a future timestamp fails closed.  Report validation and the 24-hour dependency floor remain fixed.  Merged-worktree retention is configurable from 1 to 90 whole days, defaulting to 7; the doctor report must use that same retention.
+1. The doctor report must be fresh (15 minutes), schema 2 or newer, from this home, with `lsof` ok and, for removing a lane, `gh` ok (dependency folders do not need `gh`).  A spawn error, timeout (5 minutes), bad JSON, or a future timestamp fails closed.  Report validation and the 24-hour dependency floor remain fixed.  Merged-worktree retention is configurable from 1 to 90 whole days, defaulting to 3; the engine sends it to the lane doctor on every run, and the doctor report must use that same retention.
 2. The doctor's own conjunction: SAFE-TO-REMOVE, merged-PR evidence by head sha (MERGED, or CLOSED on an exact head match), age and idle at least the configured retention, no keep marker, no process cwd, a lane-like location, not a tool cache, no read errors, and a good `gh` lookup for that repo.
 3. The Vacuum's re-check at plan time and again right before removal:
    - The path is unchanged, not a symlink, and has a `.git` file.  It is not under a never-touch folder (`~/.grok/worktrees` and the rest of the `hoghunter-clean` list).  No keep marker is on disk, and no other checkout from the report sits inside it.
