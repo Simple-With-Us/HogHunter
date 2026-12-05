@@ -45,6 +45,10 @@ Kody's review of `ee434252` raised three findings, all taken:
 
 Kody's follow-up on `dabc4930` found two leftovers, fixed next: the playbook's Behavior paragraph still said the retention defaults to 7, and this record's Tests list still named the test the review removed.  `CHANGELOG.md` still calls the 7-day floor a code constant in an entry for an old release; that entry is history and is left as it was.
 
+## Pre-Merge Review
+
+An adversarial review of the review round found no code defect, and one in text this PR rewrote.  `INFISICAL.md` and the playbook kept two older clauses word for word: a doctor timeout of 5 minutes, and that a timeout or spawn error fails closed.  The timeout is 420 s, raised after a slow run to at most 900 s (`adaptive_doctor_timeout`), and a spawn error, timeout, non-zero exit or bad JSON falls back to a cached report under 24 hours old that passes the same checks, as the playbook's own line on older doctors already said.  Both lines now say what the code does.
+
 ## Known Limits
 
 The engine no longer names the doctor's own default at all.  The tests play a doctor whose default is 7 (`DOCTOR_FRESH_DAYS` in `scripts/test-vacuum-lanes.py`, AFC's `FRESH_DAYS`), and no test can read AFC from this repository, so that number is restated there.  A doctor older than AFC PR 1176 rejects the flag for every retention now, the default included, and the engine then uses its cached report, under the usual checks, until it is 24 hours old.
