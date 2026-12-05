@@ -38,6 +38,7 @@ final class ServerMaintenanceControlTests: XCTestCase {
         let arguments = await recorded.arguments
         XCTAssertEqual(arguments, ["sudo", "-n", "/usr/local/sbin/hoghunter-maintain", "scan", "--manual", "--strategy", "package-cache"])
         XCTAssertEqual(control.result?.candidateCount, 1)
+        XCTAssertEqual(control.lastRequest, request)
         XCTAssertEqual(control.result?.removedFileBytes, 0)
     }
 
@@ -53,6 +54,7 @@ final class ServerMaintenanceControlTests: XCTestCase {
         await control.perform(request, confirmed: true)
         let before = await recorded.count
         XCTAssertEqual(before, 0)
+        XCTAssertNil(control.lastRequest)
         await control.perform(request, confirmed: true, imageRemovalConfirmed: true)
         let after = await recorded.count
         XCTAssertEqual(after, 1)
@@ -66,6 +68,48 @@ final class ServerMaintenanceControlTests: XCTestCase {
         XCTAssertEqual(result.observedFreeDeltaBytes, -4096)
         XCTAssertEqual(result.reclaimedBytes, 0)
         XCTAssertTrue(result.lock.acquired)
+    }
+
+    func testScanEstimatesSizeOnlyFromMeasuredRows() throws {
+        let request = try PendingMaintenanceRequest(host: "server", mode: .scan, strategies: [.packageCache, .images])
+        var answer = try object(mode: "scan", status: "planned")
+        var rows = try XCTUnwrap(answer["strategies"] as? [[String: Any]])
+        rows.append([
+            "id": "docker-images", "status": "planned", "candidate_count": 1,
+            "removed_count": 0, "attempted_count": 0, "inventory_complete": true,
+        ])
+        answer["candidate_count"] = 2
+        answer["strategies"] = rows
+        // The engine sums its known rows even when there are none.
+        answer["reclaimable_bytes"] = 0
+        answer["reclaimable_complete"] = false
+        let unsized = try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(answer)), for: request)
+        XCTAssertNil(unsized.reclaimableBytes)
+        XCTAssertNil(unsized.reclaimableComplete)
+
+        rows[0]["inventory_complete"] = true
+        rows[0]["reclaimable_bytes"] = 8_192
+        answer["strategies"] = rows
+        let partial = try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(answer)), for: request)
+        XCTAssertEqual(partial.reclaimableBytes, 8_192)
+        XCTAssertEqual(partial.reclaimableComplete, false)
+
+        let phoneSummary = CompanionServerActions.summary(partial)
+        XCTAssertEqual(phoneSummary.reclaimableBytesText, "8 KB")
+        XCTAssertEqual(phoneSummary.reclaimableComplete, false)
+        XCTAssertNil(phoneSummary.removedBytesText)
+        XCTAssertNil(phoneSummary.observedChangeText)
+        XCTAssertEqual(phoneSummary.strategies.first?.detail, "1 eligible file · 8 KB candidate size")
+
+        rows[1]["reclaimable_bytes"] = 4_096
+        answer["strategies"] = rows
+        let complete = try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(answer)), for: request)
+        XCTAssertEqual(complete.reclaimableBytes, 12_288)
+        XCTAssertEqual(complete.reclaimableComplete, true)
+
+        rows[1]["reclaimable_bytes"] = -1
+        answer["strategies"] = rows
+        XCTAssertThrowsError(try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(answer)), for: request))
     }
 
     func testMalformedMismatchedOrUnserializedResultsAreRefused() throws {

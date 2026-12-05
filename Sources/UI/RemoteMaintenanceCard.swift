@@ -1,16 +1,11 @@
 import SwiftUI
 
-/// Manual server control is independent of whether Mac maintenance includes it.
+/// Manual server cleanup is independent of whether Mac maintenance includes it.
 struct RemoteMaintenanceCard: View {
     @Environment(\.openSettings) private var openSettings
     @ObservedObject var maintain: MaintainStore
-    /// The server's published reading, for its own maintenance record.  The
-    /// card observes it directly so a fresh snapshot redraws the history even
-    /// when no manual run happened here.
     @ObservedObject var vps: VPSStatusStore
     @StateObject private var control: ServerMaintenanceControl
-    /// The shared process/workload control, so the card stays disabled
-    /// while a server action from any surface runs.
     @ObservedObject var serverControl: ServerControl
     @State private var selected = Set(ServerMaintenanceStrategy.defaults)
     @State private var pending: PendingMaintenanceRequest?
@@ -25,127 +20,250 @@ struct RemoteMaintenanceCard: View {
     }
 
     private var host: String { maintain.coolifyHost.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hostIsCurrent: Bool { !host.isEmpty && host == vps.configuredHost }
     private var busy: Bool { control.isWorking || serverControl.isWorking || maintain.isRunningNow }
 
     var body: some View {
         GroupBox {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Remote Server Maintenance").font(.system(size: 11, weight: .semibold))
-                    Spacer()
-                    if busy { ProgressView().controlSize(.small).accessibilityLabel("Running server maintenance") }
-                }
-                if host.isEmpty {
-                    Text("Add an SSH host to scan or run server maintenance.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text(host).font(.system(size: 11, design: .monospaced))
-                        .lineLimit(1).truncationMode(.middle)
-                }
-                Button(host.isEmpty ? "Configure Server…" : "Edit Connection…") {
-                    HogActions.openSettings(tab: .maintenance, using: openSettings)
-                }
+            VStack(alignment: .leading, spacing: 12) {
+                connection
                 if !host.isEmpty {
-                    Toggle("Include in Mac Maintenance", isOn: Binding(
-                        get: { maintain.isStepEnabled("coolify_remote") },
-                        set: { maintain.setStepEnabled("coolify_remote", enabled: $0) }
-                    ))
-                    .toggleStyle(.switch).controlSize(.small)
-                    .help("Uses this Mac’s maintenance schedule; the server’s own schedule is unchanged.")
-                    if !maintain.stepTogglesPersisted { Text("Saving schedule preference…").foregroundStyle(.secondary) }
-                    Text("Manual actions work with this option off.\u{00A0} The server’s own schedule is unchanged.")
-                        .foregroundStyle(.secondary)
-                    ForEach(ServerMaintenanceStrategy.allCases) { strategy in
-                        Toggle(strategy.title, isOn: Binding(
-                            get: { selected.contains(strategy) },
-                            set: { if $0 { selected.insert(strategy) } else { selected.remove(strategy) } }
-                        )).toggleStyle(.checkbox).disabled(busy)
-                    }
-                    Text("Only age-qualified, unused items are eligible.\u{00A0} Containers, volumes and active logs are protected.\u{00A0} Removing unused Docker images requires a manual run and explicit confirmation.")
-                        .foregroundStyle(.secondary)
-                    HStack {
-                        Button("Scan") { startScan() }
-                        Button("Run Now") { pending = makeRequest(.run) }
-                    }.disabled(busy || selected.isEmpty)
-                }
-                if let message = requestError ?? control.message {
-                    Text(message).foregroundStyle(.secondary)
+                    Divider()
+                    manualCleanup
+                    Divider()
+                    scheduledCleanup
                 }
                 if let error = maintain.lastError {
                     Text(error).foregroundStyle(.red)
                 }
-                if let result = control.result {
-                    ForEach(result.strategies) { row in
-                        let title = ServerMaintenanceStrategy(rawValue: row.id)?.title ?? "Selected Strategy"
-                        let eligibilityKnown = row.eligibilityIsKnown(in: result.status)
-                        if row.id == "package-cache" || row.id == "rotated-logs" {
-                            let eligibility = eligibilityKnown ? "\(row.candidateCount) eligible files" : "eligibility not determined"
-                            Text("\(title): \(eligibility); \(row.removedCount) files removed")
-                        } else {
-                            let eligibility = eligibilityKnown ? "\(row.candidateCount) eligible records" : "eligibility not determined"
-                            Text("\(title): \(eligibility); \(row.attemptedCount) cleanup attempts")
-                        }
-                    }
-                    Text("Removed file bytes (logical): \(HogFormat.memory(UInt64(result.removedFileBytes)))")
-                    Text("Observed available-space change: \(signedBytes(result.observedFreeDeltaBytes))")
-                    Text("Available space also changes with other server activity; Docker requests do not prove physical bytes reclaimed.")
-                        .foregroundStyle(.secondary)
-                }
-                if !host.isEmpty { serverHistory }
             }
             .font(.system(size: 11))
-            .frame(maxWidth: .infinity, alignment: .leading).padding(4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(4)
+        }
+        .onChange(of: host) { _ in
+            if pending != nil {
+                pending = nil
+                requestError = "The server connection changed.\u{00A0} Review the selection and try again."
+            } else {
+                requestError = nil
+            }
+            selected = Set(ServerMaintenanceStrategy.defaults)
         }
         .sheet(item: $pending) { request in
             ServerMaintenanceConfirmation(request: request) { imageAcknowledged in
                 pending = nil
-                Task { await control.perform(request, confirmed: true, imageRemovalConfirmed: imageAcknowledged) }
+                start(request, imageAcknowledged: imageAcknowledged)
             } cancel: { pending = nil }
         }
     }
 
-    private func makeRequest(_ mode: PendingMaintenanceRequest.Mode) -> PendingMaintenanceRequest? {
-        requestError = nil
-        do { return try PendingMaintenanceRequest(host: host, mode: mode, strategies: Array(selected)) }
-        catch { requestError = "Configure a valid SSH host and select at least one strategy."; return nil }
-    }
-
-    private func startScan() {
-        guard let request = makeRequest(.scan) else { return }
-        Task { await control.perform(request) }
-    }
-
-    /// The server's own record, matching what the Mac's Maintenance tab shows
-    /// for this Mac: the schedule's gate and the last finished runs.  Counts
-    /// and measured bytes only; the audit never sends paths or names here.
-    @ViewBuilder private var serverHistory: some View {
-        let maintenance = vps.snapshot?.maintenance.map(CompanionServerStatusBuilder.maintenance)
-        if let percent = maintenance?.thresholdUsedPercent, let free = maintenance?.thresholdFreeBytes {
-            Text("The server's own schedule wakes at \(Int(percent))% used or \(HogFormat.memory(UInt64(max(0, free)))) free.")
-                .foregroundStyle(.secondary)
-        }
-        if let runs = maintenance?.history {
-            if runs.isEmpty {
-                Text("No finished server maintenance yet.").foregroundStyle(.secondary)
-            } else {
-                Text("Recent Server Maintenance").font(.system(size: 11, weight: .semibold))
-                ForEach(Array(runs.prefix(5).enumerated()), id: \.offset) { _, run in
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(run.finishedAt.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Time Unknown")
-                        Spacer()
-                        Text(run.historySummary)
-                    }
-                    .foregroundStyle(.secondary)
+    private var connection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Server Disk Cleaner")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if busy {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel("Server actions are busy")
                 }
             }
-        } else {
-            Text("Maintenance history is unavailable for this reading.").foregroundStyle(.secondary)
+            if host.isEmpty {
+                Text("Add an SSH host to scan and clean server storage.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text(host)
+                    .font(.system(size: 11, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Button(host.isEmpty ? "Configure Server…" : "Edit Connection…") {
+                HogActions.openSettings(tab: .maintenance, using: openSettings)
+            }
         }
+    }
+
+    private var manualCleanup: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("On-Demand Cleanup").fontWeight(.semibold).accessibilityAddTraits(.isHeader)
+            Text("Scan is read-only.\u{00A0} Cleanup rechecks the selected items and protects active logs, containers and volumes.")
+                .foregroundStyle(.secondary)
+            ForEach(ServerMaintenanceStrategy.allCases) { strategy in
+                Toggle(strategy.title, isOn: Binding(
+                    get: { selected.contains(strategy) },
+                    set: { if $0 { selected.insert(strategy) } else { selected.remove(strategy) } }
+                ))
+                .toggleStyle(.checkbox)
+                .disabled(busy)
+            }
+            HStack {
+                Button("Scan Server") {
+                    if let request = makeRequest(.scan) { start(request) }
+                }
+                Button("Clean Selected Items…") { pending = makeRequest(.run) }
+            }
+            .disabled(busy || selected.isEmpty || !hostIsCurrent)
+
+            if !hostIsCurrent {
+                Text("Waiting for the server connection to update.").foregroundStyle(.secondary)
+            }
+            if let requestError {
+                Text(requestError).foregroundStyle(.secondary)
+            } else if hostIsCurrent, control.lastRequest?.host == host {
+                if let message = control.message {
+                    Text(message).foregroundStyle(.secondary)
+                }
+                if let result = control.result {
+                    manualResult(result)
+                }
+            }
+        }
+    }
+
+    private func manualResult(_ result: ServerMaintenanceResult) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            let isScan = result.mode == "scan"
+            Text(isScan ? "Last Scan" : "Last On-Demand Cleanup")
+                .fontWeight(.semibold)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(result.strategies) { row in
+                let strategy = ServerMaintenanceStrategy(rawValue: row.id)
+                let isDocker = strategy == .buildCache || strategy == .images
+                LabeledContent(strategy?.title ?? "Selected Strategy") {
+                    Text(strategyDetail(row, in: result, isDocker: isDocker))
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+            if isScan {
+                if let estimate = result.reclaimableBytes {
+                    LabeledContent(result.reclaimableComplete == true ? "Estimated Candidate Size" : "Estimated Size (Sized Items Only)") {
+                        Text(HogFormat.memory(estimate.magnitude)).monospacedDigit()
+                    }
+                    if result.strategies.contains(where: { $0.id == ServerMaintenanceStrategy.images.rawValue && ($0.reclaimableBytes ?? 0) > 0 }) {
+                        Text("Docker image sizes can include shared layers.").foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("No candidate size estimate was reported.").foregroundStyle(.secondary)
+                }
+            } else {
+                LabeledContent("Logical Bytes in Removed Files") {
+                    Text(HogFormat.memory(result.removedFileBytes.magnitude)).monospacedDigit()
+                }
+                LabeledContent("Observed Available-Space Change") {
+                    Text(signedBytes(result.observedFreeDeltaBytes)).monospacedDigit()
+                }
+                Text("Other server activity can affect the observed change.").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func strategyDetail(_ row: ServerMaintenanceResult.Strategy, in result: ServerMaintenanceResult, isDocker: Bool) -> String {
+        guard row.eligibilityIsKnown(in: result.status) else { return "Eligibility unavailable" }
+        let item = isDocker ? "records" : "files"
+        let eligibility = "\(row.candidateCount) eligible \(item)"
+        if result.mode == "scan" {
+            return row.reclaimableBytes.map { "\(eligibility) · \(HogFormat.memory($0.magnitude)) estimated" } ?? eligibility
+        }
+        let cleanup = isDocker ? "\(row.attemptedCount) cleanup attempts" : "\(row.removedCount) files removed"
+        return "\(eligibility) · \(cleanup)"
+    }
+
+    private var scheduledCleanup: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Scheduled Cleanup").fontWeight(.semibold).accessibilityAddTraits(.isHeader)
+            if hostIsCurrent, let maintenance = vps.snapshot?.maintenance {
+                let record = CompanionServerStatusBuilder.maintenance(maintenance)
+                if vps.isStale || vps.lastReadError != nil ||
+                    CompanionServerStatus.readingState(generatedAt: vps.snapshot?.generatedAtDate, now: Date()) != .ok {
+                    Text("Showing the last published server reading.").foregroundStyle(.secondary)
+                }
+                if let used = record.thresholdUsedPercent, let free = record.thresholdFreeBytes,
+                   used.isFinite, (0...100).contains(used), free >= 0 {
+                    Text("Server policy checks for at least \((used / 100).formatted(.percent)) used space or less than \(HogFormat.memory(UInt64(free))) available.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("The server has yet to report its disk pressure thresholds.").foregroundStyle(.secondary)
+                }
+                if let run = record.lastScheduledRun {
+                    LabeledContent("Latest Recorded Scheduled Run") {
+                        Text("\(run.outcomeTitle) · \(dateText(run.finishedAt))")
+                    }
+                } else if record.history != nil {
+                    Text("No scheduled run in the reported history.").foregroundStyle(.secondary)
+                }
+                if let runs = record.history {
+                    serverHistory(runs)
+                } else {
+                    Text("Server cleanup history has yet to be published.").foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Server schedule and history are unavailable.").foregroundStyle(.secondary)
+            }
+            Toggle("Include in Mac Maintenance", isOn: Binding(
+                get: { maintain.isStepEnabled("coolify_remote") },
+                set: { maintain.setStepEnabled("coolify_remote", enabled: $0) }
+            ))
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .help("Adds server cleanup to this Mac’s Maintenance runs.")
+            Text("The server manages its own schedule independently.").foregroundStyle(.secondary)
+            if !maintain.stepTogglesPersisted {
+                Text("Saving Mac maintenance preference…").foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private func serverHistory(_ runs: [CompanionServerMaintenanceRun]) -> some View {
+        if !runs.isEmpty {
+            Text("Last Runs on the Server").fontWeight(.semibold).accessibilityAddTraits(.isHeader)
+            ForEach(Array(runs.prefix(5).enumerated()), id: \.offset) { _, run in
+                LabeledContent(dateText(run.finishedAt)) {
+                    Text(run.historySummary).multilineTextAlignment(.trailing)
+                }
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+
+    private func dateText(_ date: Date?) -> String {
+        date.map { $0.formatted(date: .abbreviated, time: .shortened) } ?? "Time unknown"
     }
 
     private func signedBytes(_ bytes: Int64) -> String {
-        let magnitude = bytes.magnitude
-        return (bytes < 0 ? "−" : bytes > 0 ? "+" : "") + HogFormat.memory(magnitude)
+        (bytes < 0 ? "−" : bytes > 0 ? "+" : "") + HogFormat.memory(bytes.magnitude)
+    }
+
+    private func makeRequest(_ mode: PendingMaintenanceRequest.Mode) -> PendingMaintenanceRequest? {
+        requestError = nil
+        do {
+            return try PendingMaintenanceRequest(host: host, mode: mode, strategies: Array(selected))
+        } catch {
+            requestError = "Configure a valid SSH host and select at least one category."
+            return nil
+        }
+    }
+
+    private func start(_ request: PendingMaintenanceRequest, imageAcknowledged: Bool = false) {
+        Task {
+            // Recheck the configured target and busy controls right before dispatch.
+            guard hostIsCurrent, request.host == host else {
+                requestError = "The server connection changed.\u{00A0} Review the selection and try again."
+                return
+            }
+            guard !busy else {
+                requestError = "Wait for the current server action or Mac Maintenance run to finish."
+                return
+            }
+            requestError = nil
+            await control.perform(request, confirmed: request.mode == .run, imageRemovalConfirmed: imageAcknowledged)
+            if request.mode == .run, hostIsCurrent, request.host == host {
+                vps.fetch(force: true)
+            }
+        }
     }
 }
 
@@ -157,10 +275,10 @@ private struct ServerMaintenanceConfirmation: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Run Server Maintenance?").font(.headline)
+            Text("Clean Selected Items?").font(.headline)
             Text(request.host).font(.system(.body, design: .monospaced))
             Text(request.strategies.map(\.title).joined(separator: ", "))
-            Text("This permanently removes eligible selected items, even when disk pressure is low.\u{00A0} The server rechecks age, current use, protection markers and the cleanup lock.")
+            Text("This permanently removes eligible items, even when disk pressure is low.\u{00A0} The server rechecks age, current use, protection markers and the cleanup lock.")
             if request.includesImages {
                 Text("Removing old untagged images can remove local rollback options and require downloading or rebuilding them again.")
                 Toggle("I Accept the Rollback and Download Consequences", isOn: $acknowledgeImages)
@@ -169,9 +287,11 @@ private struct ServerMaintenanceConfirmation: View {
             HStack {
                 Spacer()
                 Button("Cancel", action: cancel).keyboardShortcut(.cancelAction)
-                Button("Run Selected Maintenance") { confirm(acknowledgeImages) }
+                Button("Clean Selected Items", role: .destructive) { confirm(acknowledgeImages) }
                     .disabled(request.includesImages && !acknowledgeImages)
             }
-        }.padding(20).frame(width: 440)
+        }
+        .padding(20)
+        .frame(width: 440)
     }
 }

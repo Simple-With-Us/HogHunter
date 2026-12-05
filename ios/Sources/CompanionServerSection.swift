@@ -25,7 +25,7 @@ enum CompanionServerSection: String, CaseIterable, Identifiable {
     var showsStorageReadings: Bool { self == .overview || self == .storage }
     /// The tool states: the maintenance work the server runs.
     var showsTools: Bool { self == .overview || self == .maintenance }
-    /// The Include in Mac Maintenance switch, and the scan and run controls.
+    /// The Mac maintenance switch and server cleanup policy.
     var showsMaintenanceControls: Bool { self == .overview || self == .maintenance }
 
     /// The screenshot lane's flags.  A flag picks the section whatever the
@@ -46,8 +46,8 @@ enum CompanionServerSection: String, CaseIterable, Identifiable {
     /// view body would otherwise copy the process arguments on every update.
     static let screenshotSection = screenshotOverride(arguments: ProcessInfo.processInfo.arguments)
 
-    /// The Scan frame leaves the Include switch out so the scan and run buttons fit on screen.
-    static let screenshotHidesIncludeSwitch = ProcessInfo.processInfo.arguments.contains("-HogHunterServerScan")
+    /// The Scan frame captures the cleaner controls directly in the Server list.
+    static let screenshotShowsCleaner = ProcessInfo.processInfo.arguments.contains("-HogHunterServerScan")
 
     /// The section a stored value names, Overview for anything else.
     static func stored(_ raw: String) -> CompanionServerSection {

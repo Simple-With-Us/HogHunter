@@ -84,7 +84,7 @@ The id is the one stage 1 added: the first 8 bytes of a SHA-256 of the Mac's own
 
 The opt-in and the Tailscale rule are read before the body.  Then the body is read whole or not at all, using a key count taken from the bytes, because `JSONSerialization` silently keeps one copy of a repeated key.  Then `CompanionServerActions` needs a current reading, a known row and `can(action:)`, and only then calls `ServerControl` or `ServerMaintenanceControl`.  Those two are unchanged, so the phone reaches the server through the same fixed argument lists and SSH timeouts as the Mac's menus.
 
-Server maintenance has no row, but it follows the same reading rule, so a phone cannot start it while the Mac's reading is stale.  It also waits for a Maintain run on this Mac, as the Mac's card does.  A phone's Maintain run also waits for a server action from the phone, because a run can include the remote step.
+Server maintenance has no row, but it follows the same reading rule, so a phone cannot start it while the Mac's reading is stale.  The Mac also requires each cleanup's opaque `targetID` to match its current server configuration.  The ID rotates on each server change, even when switching back to an earlier address.  An older phone can scan and must update to run a cleanup.  It also waits for a Maintain run on this Mac, as the Mac's card does.  A phone's Maintain run also waits for a server action from the phone, because a run can include the remote step.
 
 Known limit: the Mac's own menus and card keep their own control instances, and scheduled Maintain runs do not take the phone's slot, so either can overlap a phone action.  That stays, because the server's cleanup lock and the identity checks in `control.py` still apply to every action.
 

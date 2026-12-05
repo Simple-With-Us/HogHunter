@@ -74,9 +74,9 @@ final class CompanionServerActions {
         case .workload(let rowId, let name):
             action = "workload \(name)"
             result = await performWorkload(rowId: rowId, action: name)
-        case .maintain(let mode, let strategies, let acknowledged):
+        case .maintain(let mode, let strategies, let acknowledged, let targetID):
             action = "maintenance \(mode)"
-            result = await performMaintenance(mode: mode, strategies: strategies, acknowledged: acknowledged)
+            result = await performMaintenance(mode: mode, strategies: strategies, acknowledged: acknowledged, targetID: targetID)
         }
         audit(AuditEntry(device: device, action: action, row: result.row, outcome: result.outcome))
         return result.reply
@@ -175,9 +175,23 @@ final class CompanionServerActions {
 
     // MARK: - Maintenance
 
-    private func performMaintenance(mode: String, strategies: [String], acknowledged: Bool) async -> Answer {
+    private func performMaintenance(mode: String, strategies: [String], acknowledged: Bool, targetID: UUID?) async -> Answer {
         let row = "server maintenance"
-        if case .failure(let refusal) = currentReading() { return refusal }
+        let host: String
+        switch currentReading() {
+        case .failure(let refusal): return refusal
+        case .success((_, let configuredHost)): host = configuredHost
+        }
+        guard mode != "run" || targetID != nil else {
+            let response = CompanionServerActionResponse(
+                status: "changed",
+                error: "Server cleanup needs a current server identity.\u{00A0} Update Hog Hunter on this iPhone, then refresh the server reading and review your choices again."
+            )
+            return Self.answer(409, response, row: row, outcome: "changed")
+        }
+        guard targetID == nil || targetID == vps.maintenanceTargetID else {
+            return Self.answer(409, CompanionServerActionResponse(status: "changed", error: "The configured server changed. Refresh its reading and review your choices again."), row: row, outcome: "changed")
+        }
         // The same wait the Mac's card has: a Maintain run on this Mac can be
         // running its own remote step.
         guard !isMaintainRunning() else {
@@ -185,7 +199,7 @@ final class CompanionServerActions {
         }
         let parsed = strategies.compactMap(ServerMaintenanceStrategy.init(rawValue:))
         guard parsed.count == strategies.count, let requestMode = PendingMaintenanceRequest.Mode(rawValue: mode),
-              let pending = try? PendingMaintenanceRequest(host: vps.configuredHost, mode: requestMode, strategies: parsed) else {
+              let pending = try? PendingMaintenanceRequest(host: host, mode: requestMode, strategies: parsed) else {
             return Self.answer(400, CompanionServerActionResponse(status: "rejected", error: "That server maintenance request could not be used, so nothing was done."), row: row, outcome: "rejected")
         }
         // The route already refused a run with images and no acknowledgement.
@@ -200,7 +214,7 @@ final class CompanionServerActions {
         }
         await maintenance.perform(pending, confirmed: requestMode == .run, imageRemovalConfirmed: acknowledged)
         if requestMode == .run { vps.fetch(force: true) }
-        guard let result = maintenance.result else {
+        guard maintenance.lastRequest?.id == pending.id, let result = maintenance.result else {
             let text = maintenance.message ?? "Could not verify server maintenance."
             return Self.answer(502, CompanionServerActionResponse(status: "unknown", error: text), row: row, outcome: "unconfirmed")
         }
@@ -247,17 +261,28 @@ final class CompanionServerActions {
             status: result.status,
             strategies: result.strategies.map { row in
                 let title = ServerMaintenanceStrategy(rawValue: row.id)?.title ?? "Selected Strategy"
-                let known = row.eligibilityIsKnown(in: result.status)
+                let files = row.id == ServerMaintenanceStrategy.packageCache.rawValue ||
+                    row.id == ServerMaintenanceStrategy.rotatedLogs.rawValue
+                let unit = files ? (row.candidateCount == 1 ? "file" : "files") :
+                    (row.candidateCount == 1 ? "record" : "records")
+                let eligibility = row.eligibilityIsKnown(in: result.status)
+                    ? "\(row.candidateCount) eligible \(unit)" : "Eligibility not determined"
                 let detail: String
-                if row.id == ServerMaintenanceStrategy.packageCache.rawValue || row.id == ServerMaintenanceStrategy.rotatedLogs.rawValue {
-                    detail = "\(known ? "\(row.candidateCount) eligible files" : "Eligibility not determined"); \(row.removedCount) files removed"
+                if result.mode == "scan" {
+                    detail = row.reclaimableBytes.map {
+                        "\(eligibility) · \(HogFormat.memory(UInt64($0))) candidate size"
+                    } ?? eligibility
+                } else if files {
+                    detail = "\(eligibility); \(row.removedCount) files removed"
                 } else {
-                    detail = "\(known ? "\(row.candidateCount) eligible records" : "Eligibility not determined"); \(row.attemptedCount) cleanup attempts"
+                    detail = "\(eligibility); \(row.attemptedCount) cleanup attempts"
                 }
                 return CompanionServerMaintenanceRow(id: row.id, title: title, detail: detail)
             },
-            removedBytesText: HogFormat.memory(UInt64(max(0, result.removedFileBytes))),
-            observedChangeText: signedBytes(result.observedFreeDeltaBytes)
+            removedBytesText: result.mode == "run" ? HogFormat.memory(UInt64(result.removedFileBytes)) : nil,
+            observedChangeText: result.mode == "run" ? signedBytes(result.observedFreeDeltaBytes) : nil,
+            reclaimableBytesText: result.reclaimableBytes.map { HogFormat.memory(UInt64($0)) },
+            reclaimableComplete: result.reclaimableComplete
         )
     }
 

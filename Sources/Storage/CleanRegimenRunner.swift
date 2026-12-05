@@ -197,6 +197,9 @@ final class CleanRegimenRunner: ObservableObject {
     /// `~/.claude-disk-janitor/.housekeeper.lock`, and a test has to be able
     /// to point it at a temporary directory instead.
     private let lockProvider: () -> HousekeeperLock
+    /// Retain a failed release across runs so the next scheduler check can retry it.
+    private var pendingLockRelease: HousekeeperLock?
+    private static let pendingLockReleaseReason = "The previous cleanup lock could not be released.\u{00A0} The next check will retry."
 
     /// Seconds since the person last touched the keyboard or the mouse.
     ///
@@ -419,6 +422,7 @@ final class CleanRegimenRunner: ObservableObject {
     /// returned so a test can wait for the run it started.
     @discardableResult
     func tick(regimen plan: CleanRegimen? = nil) -> Task<Void, Never>? {
+        guard retryPendingLockRelease() else { return nil }
         let regimen = (plan ?? CleanRegimen.load()).sanitized()
         let lastRunAt = lastRunDefaults.object(forKey: defaultsKey) as? Date
         guard isDue(regimen: regimen, lastRunAt: lastRunAt) else {
@@ -500,6 +504,21 @@ final class CleanRegimenRunner: ObservableObject {
             return nil
         }
         return runNow(regimen: regimen, scheduled: true)
+    }
+
+    private func retryPendingLockRelease() -> Bool {
+        guard let lock = pendingLockRelease else { return true }
+        guard lock.release(waitForGuard: false) else {
+            waitingReason = Self.pendingLockReleaseReason
+            Self.log.notice("housekeeper lock release still pending")
+            return false
+        }
+        pendingLockRelease = nil
+        if waitingReason == Self.pendingLockReleaseReason {
+            waitingReason = nil
+        }
+        Self.log.info("housekeeper lock release no longer pending")
+        return true
     }
 
     /// Why a due, scheduled run must not start yet, or nil when it may.
@@ -770,6 +789,14 @@ final class CleanRegimenRunner: ObservableObject {
             }
         }
 
+        guard retryPendingLockRelease() else {
+            result.skippedReason = Self.pendingLockReleaseReason
+            recordsRun = false
+            finish(result, regimen: regimen)
+            waitingReason = Self.pendingLockReleaseReason
+            return
+        }
+
         // A build in flight is the one case where waiting beats working: bulk
         // I/O during `xcodebuild` is exactly what made the old --pressure
         // path time out and leave orphans behind.
@@ -790,18 +817,26 @@ final class CleanRegimenRunner: ObservableObject {
         // `acquire()` runs `/bin/ps` to read the owner's start token, and
         // this runner is on the main actor, so the take happens on a detached
         // task: a slow `ps` or a contended guard must not stall the UI.
-        // `release()` spawns no process, so the deferred give-back stays here.
+        // The release does not wait for a contended guard on the main actor.
         let lock = lockProvider()
         let outcome = await Task.detached(priority: .utility) { lock.acquire() }.value
-        Self.log.info("housekeeper lock: \(outcome == .acquired ? "acquired" : "held by peer", privacy: .public)")
+        Self.log.info("housekeeper lock: \(outcome.rawValue, privacy: .public)")
         guard outcome == .acquired else {
-            result.skippedReason = "Another cleanup is already running, so the regimen waited."
-            Self.log.notice("run skipped: housekeeper lock held")
+            result.skippedReason = outcome == .heldByPeer
+                ? "Another cleanup is already running, so the regimen waited."
+                : "The cleanup lock could not be opened or created."
+            Self.log.notice("run skipped: housekeeper lock \(outcome.rawValue, privacy: .public)")
             recordsRun = false
             finish(result, regimen: regimen)
             return
         }
-        defer { lock.release() }
+        defer {
+            if !lock.release(waitForGuard: false) {
+                pendingLockRelease = lock
+                waitingReason = Self.pendingLockReleaseReason
+                Self.log.notice("housekeeper lock release deferred to the next cleanup check")
+            }
+        }
 
         // Nothing to select means nothing to scan.  The scan walks the whole
         // disk, so a regimen with no enabled rules must not pay for it: the

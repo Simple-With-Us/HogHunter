@@ -250,6 +250,24 @@ final class CompanionServerActionParsingTests: XCTestCase {
                        .maintain(mode: "scan", strategies: ["docker-images"], imageRemovalAcknowledged: false), "a scan changes nothing")
     }
 
+    func testMaintenanceTargetMustBeASingleOpaqueUUID() {
+        let path = CompanionService.serverMaintainPath
+        let id = UUID()
+        let request = CompanionServerActionRequest.maintain(
+            mode: "run", strategies: ["package-cache"], imageRemovalAcknowledged: false, targetID: id
+        )
+        XCTAssertEqual(parse(String(decoding: request.body, as: UTF8.self), path: path), request)
+        for invalid in [#"null"#, "1", #"["server.tailnet"]"#, #""server.tailnet""#] {
+            XCTAssertNil(parse(
+                #"{"mode":"run","strategies":["package-cache"],"targetID":\#(invalid)}"#, path: path
+            ))
+        }
+        XCTAssertNil(parse(
+            #"{"mode":"run","strategies":["package-cache"],"targetID":"\#(id.uuidString)","targetID":"\#(id.uuidString)"}"#,
+            path: path
+        ))
+    }
+
     func testWhatThePhoneSendsIsWhatTheMacReads() {
         let requests: [CompanionServerActionRequest] = [
             .process(rowId: id, action: "forceQuit"),
@@ -790,22 +808,71 @@ final class CompanionServerActionsTests: XCTestCase {
         XCTAssertEqual(try decode(reply).maintenance?.status, "planned")
     }
 
+    func testACleanupFromAnOlderPhoneWithoutATargetCannotStart() async throws {
+        let setup = try await make(reading: reading())
+        let reply = await setup.actions.perform(
+            .maintain(mode: "run", strategies: ["package-cache"], imageRemovalAcknowledged: false), device: "iPhone"
+        )
+        XCTAssertEqual(reply.status, 409)
+        let response = try decode(reply)
+        XCTAssertEqual(response.status, "changed")
+        XCTAssertTrue(response.error?.contains("Update Hog Hunter") == true)
+        XCTAssertFalse(setup.maintenance.called)
+    }
+
+    func testAConfirmedCleanupCannotRetargetWhenTheMacSwitchesServers() async throws {
+        let setup = try await make(reading: reading(), maintenance: planned(["package-cache"]))
+        let selectedTarget = setup.vps.maintenanceTargetID
+        setup.vps.setHost("other.tailnet")
+        for _ in 0..<200 where setup.vps.snapshot == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(setup.vps.snapshot)
+
+        let old = await setup.actions.perform(
+            .maintain(mode: "run", strategies: ["package-cache"],
+                      imageRemovalAcknowledged: false, targetID: selectedTarget), device: "iPhone"
+        )
+        XCTAssertEqual(old.status, 409)
+        XCTAssertEqual(try decode(old).status, "changed")
+        XCTAssertFalse(setup.maintenance.called)
+
+        let current = await setup.actions.perform(
+            .maintain(mode: "scan", strategies: ["package-cache"],
+                      imageRemovalAcknowledged: false, targetID: setup.vps.maintenanceTargetID), device: "iPhone"
+        )
+        XCTAssertEqual(current.status, 200)
+        XCTAssertTrue(setup.maintenance.called)
+
+        setup.vps.setHost("server.tailnet")
+        XCTAssertNotEqual(setup.vps.maintenanceTargetID, selectedTarget)
+    }
+
     func testARunWithImagesAndNoAcknowledgementDoesNothing() async throws {
         let setup = try await make(reading: reading())
-        let reply = await setup.actions.perform(.maintain(mode: "run", strategies: ["docker-images"], imageRemovalAcknowledged: false), device: "d")
+        let reply = await setup.actions.perform(
+            .maintain(mode: "run", strategies: ["docker-images"],
+                      imageRemovalAcknowledged: false, targetID: setup.vps.maintenanceTargetID), device: "d"
+        )
         XCTAssertEqual(reply.status, 400)
         XCTAssertFalse(setup.maintenance.called)
     }
 
     func testARunWithTheAcknowledgementReachesTheServerWithConfirm() async throws {
         let setup = try await make(reading: reading())
-        _ = await setup.actions.perform(.maintain(mode: "run", strategies: ["docker-images"], imageRemovalAcknowledged: true), device: "d")
+        _ = await setup.actions.perform(
+            .maintain(mode: "run", strategies: ["docker-images"],
+                      imageRemovalAcknowledged: true, targetID: setup.vps.maintenanceTargetID), device: "d"
+        )
         XCTAssertEqual(setup.maintenance.arguments.first, ["sudo", "-n", "/usr/local/sbin/hoghunter-maintain", "run", "--manual", "--strategy", "docker-images", "--confirm"])
     }
 
     func testAnUnreadableMaintenanceAnswerIsUnconfirmedNotDone() async throws {
         let setup = try await make(reading: reading(), maintenance: "not json")
-        let reply = await setup.actions.perform(.maintain(mode: "run", strategies: ["package-cache"], imageRemovalAcknowledged: false), device: "d")
+        let reply = await setup.actions.perform(
+            .maintain(mode: "run", strategies: ["package-cache"],
+                      imageRemovalAcknowledged: false, targetID: setup.vps.maintenanceTargetID), device: "d"
+        )
         XCTAssertEqual(reply.status, 502)
         XCTAssertEqual(try decode(reply).status, "unknown")
         XCTAssertEqual(try decode(reply).outcome, .unknown, "it may still be going")
@@ -821,12 +888,18 @@ final class CompanionServerActionsTests: XCTestCase {
     func testAMaintenanceAnswerKeepsItsMeaning() async throws {
         let busy = maintenanceAnswer(mode: "run", status: "skipped", rows: "", reason: "shared remote cleanup lock busy; no work started")
         let idle = try await make(reading: reading(), maintenance: busy)
-        let skipped = await idle.actions.perform(.maintain(mode: "run", strategies: ["package-cache"], imageRemovalAcknowledged: false), device: "d")
+        let skipped = await idle.actions.perform(
+            .maintain(mode: "run", strategies: ["package-cache"],
+                      imageRemovalAcknowledged: false, targetID: idle.vps.maintenanceTargetID), device: "d"
+        )
         XCTAssertEqual(try decode(skipped).outcome, .noWork, "busy with no work started is not Done")
 
         let row = #"{"id":"package-cache","status":"partial","candidate_count":3,"removed_count":2,"attempted_count":3,"inventory_complete":true}"#
         let some = try await make(reading: reading(), maintenance: maintenanceAnswer(mode: "run", status: "partial", rows: row, candidates: 3, removedBytes: 900), maintenanceExit: 1)
-        let partial = await some.actions.perform(.maintain(mode: "run", strategies: ["package-cache"], imageRemovalAcknowledged: false), device: "d")
+        let partial = await some.actions.perform(
+            .maintain(mode: "run", strategies: ["package-cache"],
+                      imageRemovalAcknowledged: false, targetID: some.vps.maintenanceTargetID), device: "d"
+        )
         XCTAssertEqual(partial.status, 200)
         XCTAssertEqual(try decode(partial).outcome, .partial, "it deleted files, so it is not Not Done")
         XCTAssertEqual(try decode(partial).maintenance?.status, "partial")

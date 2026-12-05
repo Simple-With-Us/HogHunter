@@ -345,10 +345,10 @@ struct HogHunterPanel: View {
                 Text("Remote per-process connections and network rates are unavailable.")
                     .foregroundStyle(.secondary)
             case .maintenance:
-                // RemoteMaintenanceCard carries its own title, so no
-                // "Server Status" heading stacks above it any more.
                 remoteMaintenanceCard
-            case .overview, .activity, .storage:
+            case .storage:
+                Button("Open Server Disk Cleaner") { selectedTab = .maintenance }
+            case .overview, .activity:
                 EmptyView()
             }
             // The card directly, the way the Activity branch draws it:

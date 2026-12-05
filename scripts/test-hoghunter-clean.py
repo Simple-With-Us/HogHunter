@@ -4776,6 +4776,153 @@ def _test_cache_fixture(home, base_name="zc-lane-92524eaa8430"):
     return cache_root, base, tree
 
 
+def _test_cache_with_unproven_history(home):
+    _, base, tree = _test_cache_fixture(home)
+    clone = git_repo(tree / "SourcePackages" / "checkouts" / "dependency")
+    artifact = blob(tree / "SourcePackages" / "artifacts" / "Dependency.xcframework" / "binary")
+    output = tree / "Build" / "Intermediates.noindex"
+    blob(output / "XCBuildData" / "build.db")
+    settle(base, 30)
+    return base, tree, output, clone, artifact
+
+
+def test_test_cache_keeps_unproven_history_and_cleans_only_intermediates(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        base, tree, output, clone, artifact = _test_cache_with_unproven_history(home)
+        args = ["--clean", "--json", "--categories=xcode-artifacts,xcode-scratch"]
+        above_floor = clean_main(hh, args, 61.0)
+        assert above_floor["applied_count"] == 0 and output.is_dir(), above_floor
+        report = clean_main(hh, args, 30.0)
+        assert report["applied_count"] == 1, report
+        assert any(c["op"] == "report" and "no remote holds" in c["reason"]
+                   for c in report["candidates"]), report
+        assert not output.exists()
+        assert all(p.exists() for p in (
+            clone / ".git", clone / "main.swift", artifact, tree / "Build" / "Products",
+            tree / "Logs", tree / "info.plist", base / "SDKStatCaches.noindex",
+        ))
+
+
+def test_xcode_artifacts_rechecks_nested_history_before_removing_a_checkout(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        candidate, = (c for c in hh.rule_xcode_artifacts() if c.path == str(base))
+        clone = git_repo(tree / "SourcePackages" / "checkouts" / "dependency")
+        settle(tree, 30)
+        hh.apply_candidate(candidate)
+        assert not candidate.applied and "no remote holds" in candidate.refused, candidate
+        assert clone.is_dir()
+
+
+def test_test_cache_incomplete_git_walk_reports_and_refuses_both_rules(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        rules = (hh.rule_xcode_artifacts, hh.rule_xcode_scratch)
+        candidates = [next(c for c in rule() if c.path == str(base) and c.op == "delete") for rule in rules]
+        actual_run = subprocess.run
+
+        def partial_walk(argv, *args, **kwargs):
+            if argv[0] == "/usr/bin/find" and argv[2:5] == ["-iname", ".git", "-prune"]:
+                return subprocess.CompletedProcess(argv, 1, b"", b"find: unreadable directory")
+            return actual_run(argv, *args, **kwargs)
+
+        with mock.patch.object(hh.subprocess, "run", side_effect=partial_walk), \
+                mock.patch.object(hh, "tree_in_use", side_effect=AssertionError("probed open files")):
+            for rule, candidate in zip(rules, candidates):
+                report, = (c for c in rule() if c.path == str(base))
+                assert report.op == "report" and report.tier == "ask-first", report
+                assert "could not complete the nested repository walk" in report.reason, report
+                hh.apply_candidate(candidate)
+                assert not candidate.applied and "nested repository walk" in candidate.refused, candidate
+        assert base.is_dir() and tree.is_dir()
+
+
+def test_test_cache_existing_base_refusal_skips_clone_proof(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        with mock.patch.object(hh, "_test_cache_scope", return_value=(tree, base, "base refused")), \
+                mock.patch.object(hh, "_test_cache_scratch_finding", side_effect=AssertionError("proved clones")):
+            report, = hh.rule_xcode_scratch()
+        assert report.op == "report" and "base refused" in report.reason, report
+
+
+def test_test_cache_active_build_skips_open_file_probe_for_intermediates(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _, _, output, _, _ = _test_cache_with_unproven_history(home)
+        with mock.patch.object(hh, "_build_running", return_value=True), \
+                mock.patch.object(hh, "tree_in_use", side_effect=AssertionError("probed open files")):
+            report, = hh.rule_xcode_scratch()
+        assert report.op == "report" and "no remote holds" in report.reason, report
+        assert output.is_dir()
+
+
+def test_test_cache_intermediates_preserve_other_refusals(hh):
+    for obstruction in ("dirty-clone", "foreign-repo", "link", "marker", "recent"):
+        with fake_home(hh) as home, gates_open(hh):
+            base, tree, output, _, _ = _test_cache_with_unproven_history(home)
+            if obstruction == "dirty-clone":
+                clone = upstream_clone(home, tree / "SourcePackages" / "checkouts" / "other")
+                (clone / "edit.swift").write_text("local edits", encoding="utf-8")
+            elif obstruction == "foreign-repo":
+                git_repo(tree / "Build" / "Products" / "other")
+            elif obstruction == "link":
+                (output / "redirect").symlink_to(home)
+            elif obstruction == "marker":
+                (output / "XCBuildData" / hh.KEEP_SENTINEL).touch()
+            settle(base, 30)
+            if obstruction == "recent":
+                (output / "XCBuildData" / "build.db").touch()
+            assert not any(c.op == "delete" for c in hh.rule_xcode_scratch()), obstruction
+            assert output.is_dir(), obstruction
+
+
+def test_test_cache_intermediates_recheck_refuses_pressure_activity_or_replacement(hh):
+    for gate in ("pressure", "build", "handles", "cwd", "process", "replacement", "marker"):
+        with fake_home(hh) as home, gates_open(hh):
+            _, _, output, clone, _ = _test_cache_with_unproven_history(home)
+            candidate, = (c for c in hh.rule_xcode_scratch() if c.op == "delete")
+            assert candidate.path == str(output)
+            if gate == "replacement":
+                output.rename(output.with_name("old-intermediates"))
+                output.mkdir()
+            elif gate == "marker":
+                marker = output / "XCBuildData" / hh.KEEP_SENTINEL
+                marker.touch()
+                age(marker.parent, 30)
+                age(marker, 30)
+            probe, reading = {
+                "pressure": ("read_disk_free", 61),
+                "build": ("_build_running", True),
+                "handles": ("tree_in_use", True),
+                "cwd": ("repo_has_process_cwd", True),
+                "process": ("process_names_path", True),
+            }.get(gate, ("read_disk_free", 30))
+            with mock.patch.object(hh, probe, return_value=reading):
+                hh.apply_candidate(candidate)
+            assert candidate.refused and not candidate.applied, (gate, candidate)
+            assert output.is_dir() and clone.is_dir(), gate
+
+
+def test_test_cache_intermediates_refuse_mount_and_ownership_changes(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _, _, output, _, _ = _test_cache_with_unproven_history(home)
+        original_lstat = os.lstat
+        for field in ("st_dev", "st_uid"):
+            def changed_lstat(path, *args, **kwargs):
+                st = original_lstat(path, *args, **kwargs)
+                if os.fspath(path) != str(output):
+                    return st
+                values = {name: getattr(st, name) for name in dir(st) if name.startswith("st_")}
+                values[field] += 1
+                return types.SimpleNamespace(**values)
+
+            candidate, = (c for c in hh.rule_xcode_scratch() if c.op == "delete")
+            with mock.patch.object(hh.os, "lstat", side_effect=changed_lstat):
+                assert not any(c.op == "delete" for c in hh.rule_xcode_scratch()), field
+                hh.apply_candidate(candidate)
+            assert candidate.refused and not candidate.applied and output.is_dir(), (field, candidate)
+
+
 def test_test_cache_sweep_covers_the_app_deriveddata_cache(hh):
     """The app's own test-build cache (xcodegen-post's default DerivedData)
     joins the sweep: same shape gates, same pressure line.  17 GB of

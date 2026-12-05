@@ -1249,7 +1249,7 @@ enum CompanionServerControl {
 enum CompanionServerActionRequest: Equatable, Sendable {
     case process(rowId: String, action: String)
     case workload(rowId: String, action: String)
-    case maintain(mode: String, strategies: [String], imageRemovalAcknowledged: Bool)
+    case maintain(mode: String, strategies: [String], imageRemovalAcknowledged: Bool, targetID: UUID? = nil)
 
     var isMaintenance: Bool {
         if case .maintain = self { return true }
@@ -1262,9 +1262,10 @@ enum CompanionServerActionRequest: Equatable, Sendable {
         switch self {
         case .process(let rowId, let action), .workload(let rowId, let action):
             object = ["rowId": rowId, "action": action]
-        case .maintain(let mode, let strategies, let acknowledged):
+        case .maintain(let mode, let strategies, let acknowledged, let targetID):
             var fields: [String: Any] = ["mode": mode, "strategies": strategies]
             if acknowledged { fields["acknowledgeImageRemoval"] = true }
+            if let targetID { fields["targetID"] = targetID.uuidString }
             object = fields
         }
         return (try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])) ?? Data("{}".utf8)
@@ -1366,6 +1367,12 @@ struct CompanionServerMaintenance: Codable, Equatable, Sendable {
     /// ...or at or below this free level.
     var thresholdFreeBytes: Int64? = nil
     var history: [CompanionServerMaintenanceRun]? = nil
+
+    var lastScheduledRun: CompanionServerMaintenanceRun? {
+        history?.lazy.filter { $0.mode == "scheduled" }.max {
+            ($0.finishedAt ?? .distantPast) < ($1.finishedAt ?? .distantPast)
+        }
+    }
 }
 
 /// One finished server maintenance run.
@@ -1377,6 +1384,18 @@ struct CompanionServerMaintenanceRun: Codable, Equatable, Sendable {
     var observedFreeDeltaBytes: Int64? = nil
     var removedCount: Int? = nil
     var candidateCount: Int? = nil
+
+    var outcomeTitle: String {
+        switch status {
+        case "ran": return "Completed"
+        case "planned": return "Planned"
+        case "skipped": return "Skipped"
+        case "partial": return "Partial"
+        case "failed": return "Failed"
+        case "cancelled": return "Canceled"
+        default: return "Status Unknown"
+        }
+    }
 
     var historySummary: String {
         let modeTitle: String = switch mode {
@@ -1458,6 +1477,8 @@ struct CompanionServerMaintenanceSummary: Codable, Equatable, Sendable {
     var strategies: [CompanionServerMaintenanceRow]
     var removedBytesText: String? = nil
     var observedChangeText: String? = nil
+    var reclaimableBytesText: String? = nil
+    var reclaimableComplete: Bool? = nil
 }
 
 struct CompanionServerMaintenanceRow: Codable, Equatable, Identifiable, Sendable {
@@ -1535,6 +1556,8 @@ struct CompanionServerStatus: Codable, Equatable, Sendable {
     /// The server's own maintenance record: the pressure gate its scheduled
     /// run uses and the last finished runs, newest first.
     var maintenance: CompanionServerMaintenance? = nil
+    /// Opaque ID of the Mac's server configuration used to confirm cleanup.
+    var maintenanceTargetID: UUID? = nil
 
     /// Whether anything in the block came from a reading.
     var hasReading: Bool { generatedAt != nil || cpu != nil || memory != nil || devices?.isEmpty == false }

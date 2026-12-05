@@ -80,9 +80,10 @@ struct ServerMaintenanceResult: Decodable, Equatable, Sendable {
         let removedCount: Int64
         let attemptedCount: Int64
         let inventoryComplete: Bool?
+        let reclaimableBytes: Int64?
         enum CodingKeys: String, CodingKey {
             case id, status, candidateCount = "candidate_count", removedCount = "removed_count", attemptedCount = "attempted_count"
-            case inventoryComplete = "inventory_complete"
+            case inventoryComplete = "inventory_complete", reclaimableBytes = "reclaimable_bytes"
         }
 
         func eligibilityIsKnown(in resultStatus: String) -> Bool {
@@ -119,6 +120,26 @@ struct ServerMaintenanceResult: Decodable, Equatable, Sendable {
         case durationSeconds = "duration_seconds"
     }
 
+    /// Candidate sizes describe inventory. An incomplete inventory may not
+    /// have any known sizes, even when the engine's aggregate is zero.
+    var reclaimableBytes: Int64? {
+        guard mode == "scan" else { return nil }
+        let sizes = strategies.compactMap(\.reclaimableBytes)
+        guard !sizes.isEmpty else { return nil }
+        var total: Int64 = 0
+        for size in sizes {
+            let (sum, overflow) = total.addingReportingOverflow(size)
+            guard !overflow else { return nil }
+            total = sum
+        }
+        return total
+    }
+
+    var reclaimableComplete: Bool? {
+        guard reclaimableBytes != nil else { return nil }
+        return strategies.allSatisfy { $0.reclaimableBytes != nil }
+    }
+
     static func parse(_ response: ServerMaintenanceResponse, for request: PendingMaintenanceRequest) throws -> Self {
         guard let data = response.output.data(using: .utf8), data.count <= 1_048_576 else {
             throw ServerMaintenanceFailure.invalid
@@ -143,6 +164,12 @@ struct ServerMaintenanceResult: Decodable, Equatable, Sendable {
                   (0...1_000_000).contains(row.candidateCount), row.removedCount >= 0, row.attemptedCount >= 0,
                   row.removedCount <= row.candidateCount, row.attemptedCount <= row.candidateCount else {
                 throw ServerMaintenanceFailure.invalid
+            }
+            if request.mode == .scan, let size = row.reclaimableBytes {
+                guard size >= 0, row.inventoryComplete != false,
+                      row.candidateCount > 0 || size == 0 else {
+                    throw ServerMaintenanceFailure.invalid
+                }
             }
             if row.inventoryComplete == false {
                 guard ["partial", "failed"].contains(row.status), row.candidateCount == 0,
@@ -204,6 +231,7 @@ final class ServerMaintenanceControl: ObservableObject {
     typealias Runner = @Sendable (_ host: String, _ arguments: [String]) async throws -> ServerMaintenanceResponse
     @Published private(set) var isWorking = false
     @Published private(set) var result: ServerMaintenanceResult?
+    @Published private(set) var lastRequest: PendingMaintenanceRequest?
     @Published private(set) var message: String?
     private let runner: Runner
 
@@ -218,6 +246,7 @@ final class ServerMaintenanceControl: ObservableObject {
         isWorking = true
         result = nil
         message = nil
+        lastRequest = request
         defer { isWorking = false }
         do {
             let response = try await runner(request.host, request.arguments)

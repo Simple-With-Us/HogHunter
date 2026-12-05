@@ -3056,7 +3056,8 @@ final class HogStore: ObservableObject {
             error: vps.lastReadError,
             fetchedAt: vps.lastFetchDate,
             readingState: CompanionServerStatus.readingState(generatedAt: vps.snapshot?.generatedAtDate, now: now),
-            cpuScale: cpuScale
+            cpuScale: cpuScale,
+            maintenanceTargetID: vps.maintenanceTargetID
         )
         return serverStatusMemo.status(for: key) {
             CompanionServerStatusBuilder.make(
@@ -3068,6 +3069,7 @@ final class HogStore: ObservableObject {
                 databaseChange: { vps.databasePercentChange(key: $0) },
                 directoryChange: { vps.directoryPercentChange(path: $0) },
                 cpuScale: cpuScale,
+                maintenanceTargetID: vps.maintenanceTargetID,
                 now: now
             )
         }
