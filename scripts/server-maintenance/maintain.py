@@ -650,10 +650,10 @@ class Maintenance:
         return candidates
 
     def scratch_candidates(self):
-        """Idle regular files (>= SCRATCH_AGE) under SCRATCH_ROOTS, skipping .git."""
+        """Idle regular files (>= SCRATCH_AGE) under SCRATCH_ROOTS, skipping .git and node_modules."""
         candidates = []
-        visited = 0
         for root_path in SCRATCH_ROOTS:
+            visited = 0
             root = self.path(root_path)
             if not root.exists() or root.is_symlink() or self.protected(root):
                 continue
@@ -688,7 +688,8 @@ class Maintenance:
                             self.record_mismatch("fleet-scratch", "/" + str(Path(entry.path).relative_to(self.root)),
                                                  intended, s.st_dev, Path(entry.path))
                             continue
-                        if depth < 8 and not entry.is_symlink() and entry.name != ".git":
+                        if (depth < 8 and not entry.is_symlink()
+                                and entry.name not in (".git", "node_modules")):
                             stack.append((Path(entry.path), depth + 1))
                         continue
                     if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
@@ -727,7 +728,7 @@ class Maintenance:
                 visited += 1
                 if visited > LANE_DEPS_WALK_LIMIT:
                     return None
-                if entry.name == ".git":
+                if entry.name == ".git" or entry.name.casefold() == ".janitor-keep":
                     return None
                 try:
                     s = entry.stat(follow_symlinks=False)
@@ -820,7 +821,7 @@ class Maintenance:
                                 self.record_mismatch("fleet-lane-deps", "/" + str(Path(entry.path).relative_to(self.root)),
                                                      intended, ds.st_dev, Path(entry.path))
                                 continue
-                            if self.protected(Path(entry.path)) or (ds.st_dev, ds.st_ino) in active:
+                            if self.protected(Path(entry.path).parent) or (ds.st_dev, ds.st_ino) in active:
                                 continue
                             if self.clock() - max(ds.st_mtime, ds.st_ctime) < LANE_DEPS_AGE:
                                 continue
@@ -841,7 +842,7 @@ class Maintenance:
         for full_path, before in candidates:
             self.check()
             tree = Path(full_path)
-            if self.protected(tree):
+            if self.protected(tree.parent):
                 raise ValueError("directory became protected")
             try:
                 after = tree.stat(follow_symlinks=False)
@@ -868,7 +869,7 @@ class Maintenance:
                 for entry in found:
                     self.check()
                     visited += 1
-                    if visited > LANE_DEPS_WALK_LIMIT or entry.name == ".git":
+                    if visited > LANE_DEPS_WALK_LIMIT or entry.name == ".git" or entry.name.casefold() == ".janitor-keep":
                         failed = True
                         break
                     try:
@@ -894,11 +895,11 @@ class Maintenance:
                         break
             if failed:
                 continue
+            if self.protected(tree.parent):
+                raise ValueError("directory became protected")
             for path, s, _is_dir, is_link in sorted((e for e in entries if not e[2]), key=lambda e: e[0], reverse=True):
                 self.check()
                 parent = Path(path).parent
-                if self.protected(parent):
-                    raise ValueError("directory became protected")
                 try:
                     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 except OSError:
@@ -1275,7 +1276,7 @@ class Maintenance:
         for full_path, before in candidates:
             self.check()
             tree = Path(full_path)
-            if self.protected(tree):
+            if self.protected(tree.parent):
                 raise ValueError("directory became protected")
             try:
                 after = tree.stat(follow_symlinks=False)

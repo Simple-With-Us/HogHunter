@@ -651,6 +651,49 @@ class MaintenanceTests(unittest.TestCase):
         expected_bytes = len(b"singlelink") + len(b"bin")
         self.assertEqual(result["removed_file_bytes"], expected_bytes)
 
+    def test_fleet_lane_deps_handles_over_limit_pnpm_subdirs_without_partial_abort(self):
+        # A node_modules or .pnpm subdirectory with >= LIMIT (1000) entries
+        # must still delete completely without triggering self.protected()'s
+        # 1000-entry directory cap mid-deletion.
+        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-dense-pnpm"
+        lane.mkdir(parents=True)
+        (lane / ".git").write_text("gitdir: x\n")
+        pnpm_dir = lane / "node_modules/.pnpm"
+        pnpm_dir.mkdir(parents=True)
+        for i in range(15):
+            (pnpm_dir / f"pkg-{i}.txt").write_bytes(b"p")
+        with patch.object(m, "LIMIT", 10):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["status"], "ran")
+        self.assertFalse((lane / "node_modules").exists())
+        # Ancestor lane .janitor-keep and nested .janitor-keep inside node_modules still protect
+        keep_lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-kept-pnpm"
+        keep_lane.mkdir(parents=True)
+        (keep_lane / ".git").write_text("gitdir: x\n")
+        kept_file = keep_lane / "node_modules/.pnpm/kept.txt"
+        kept_file.parent.mkdir(parents=True)
+        kept_file.write_bytes(b"k")
+        (keep_lane / "node_modules/.JANITOR-KEEP").touch()
+        with patch.object(m, "LIMIT", 10):
+            res2 = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(res2["status"], "skipped")
+        self.assertTrue(kept_file.exists())
+
+    def test_fleet_scratch_skips_node_modules_and_isolates_per_root_walk_limit(self):
+        # node_modules inside scratch must be skipped, and each SCRATCH_ROOTS entry
+        # has its own walk counter rather than sharing across roots.
+        for i in range(8):
+            self.make_file(f"mnt/fleet-extra/apps/scratch/proj/node_modules/p{i}.js", b"nm")
+        for i in range(3):
+            self.make_file(f"mnt/fleet-extra/apps/scratch/old-{i}.txt", b"s")
+        for i in range(3):
+            self.make_file(f"mnt/fleet-extra/agent-cache/tmp/tmp-{i}.log", b"t")
+        with patch.object(m, "WALK_LIMIT", 5):
+            result = self.tool.execute("run", ["fleet-scratch"], True)
+        self.assertEqual(result["status"], "ran")
+        self.assertEqual(result["strategies"][0]["removed_count"], 6)
+        self.assertTrue((self.root / "mnt/fleet-extra/apps/scratch/proj/node_modules/p0.js").exists())
+
     def test_unknown_legacy_or_live_lock_is_preserved(self):
         self.tool.lock.mkdir()
         self.assertEqual(self.tool.execute()["status"], "partial")
