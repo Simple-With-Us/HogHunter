@@ -792,6 +792,27 @@ final class MaintainStore: ObservableObject {
         return !coolifyHost.isEmpty
     }
 
+    /// HH-271 red run:  owners over main's writers, handing off the values shown.
+    func infisicalSeedOwners() -> [String: InfisicalSeedOwner] {
+        var owners: [String: InfisicalSeedOwner] = [
+            InfisicalKey.maintainJanitorRetireMinDays: InfisicalSeedOwner(save: { [weak self] in
+                self?.saveWorktreeRetireMinDays()
+            }),
+            InfisicalKey.maintainCoolifySshHost: InfisicalSeedOwner(save: { [weak self] in
+                guard let self else { return }
+                self.setCoolifyHost(self.coolifyHost)
+            }),
+        ]
+        for entry in Self.catalog {
+            let stepId = entry.id
+            owners["\(InfisicalKey.maintainStepPrefix)\(stepId)"] = InfisicalSeedOwner(save: { [weak self] in
+                guard let self else { return }
+                self.setStepEnabled(stepId, enabled: self.isStepEnabled(stepId))
+            })
+        }
+        return owners
+    }
+
     private func loadStepToggles() -> [String: Bool] {
         var toggles: [String: Bool] = [:]
         for entry in visibleCatalog {

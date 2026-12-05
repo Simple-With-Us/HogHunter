@@ -1404,7 +1404,7 @@ private struct AdvancedSettingsTab: View {
             }
 
             Section("Seed") {
-                Text("Push the current local values of the migrated settings to Infisical.\u{00A0} Secrets are never pushed from here; fill those in the Infisical dashboard.")
+                Text("Seeds the settings Infisical is missing, with this Mac's value where it keeps one and the shipped default otherwise.\u{00A0} Push also sends this Mac's Active Refresh, CPU Above and alert minutes when Infisical holds other values.\u{00A0} Nothing else Infisical already holds changes.\u{00A0} Secrets are never pushed from here; fill those in the Infisical dashboard.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1482,25 +1482,11 @@ private struct AdvancedSettingsTab: View {
         Task { @MainActor in
             defer { isWorking = false }
             do {
-                // Live values for the knobs the store owns; shipped defaults
-                // for the rest.  alertWebhookURL is a secret and is never
-                // pushed from here.
-                var values = InfisicalDefaults.values
-                values[InfisicalKey.refreshInterval] = String(store.refreshInterval)
-                values[InfisicalKey.alertThresholdPercent] = String(store.alertThresholdPercent)
-                values[InfisicalKey.alertSustainedMinutes] = String(store.alertSustainedMinutes)
-                // The one Maintain knob the app writes to Infisical itself:
-                // its live value, never the shipped default over the owner's
-                // choice (HH-270).
-                values[InfisicalKey.maintainJanitorRetireMinDays] = String(store.maintain.worktreeRetireMinDays)
-                for (key, value) in values {
-                    try await infisical.set(value, forKey: key, expectedGeneration: expectedGeneration)
-                }
-                await infisical.refresh()
-                guard infisical.connectionGeneration == expectedGeneration else { throw InfisicalError.configurationChanged }
-                notice = "Pushed \(values.count) settings to Infisical."
+                // A seed that overwrites only three settings (HH-271):  see `InfisicalSeed`.
+                // alertWebhookURL is a secret and is never pushed from here.
+                notice = try await store.pushToInfisical(expectedGeneration: expectedGeneration).summary
             } catch {
-                notice = "Push failed: \(InfisicalSettings.safeMessage(for: error))"
+                notice = InfisicalSeed.failureMessage(for: error)
             }
         }
     }
