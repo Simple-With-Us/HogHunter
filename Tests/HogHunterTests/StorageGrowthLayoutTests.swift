@@ -661,11 +661,14 @@ final class StorageGrowthLayoutTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         try Data(#"{"coolify_ssh_host":"fixture"}"#.utf8)
             .write(to: directory.appendingPathComponent("config.json"))
+        let longFeedback = String(repeating: "More fixture action details. ", count: 24)
+        let serverFeedback = "Refused a protected process. " + longFeedback
         let serverProcesses: [VPSProcess] = (0..<30).map { index in
             VPSProcess(pid: 90000 + index, name: "Server worker \(index + 1)",
                 startTime: Int64(index + 1), owner: "fixture", container: nil,
                 cpuPercent: Double(95 - index), memoryBytes: 300_000_000,
-                bootID: "fixture-boot", allowedActions: index == 0 ? [] : ["quit"], protectionReason: nil)
+                bootID: "fixture-boot", allowedActions: index == 0 ? [] : ["quit"],
+                protectionReason: index == 0 ? serverFeedback : nil)
         }
         let snapshot = VPSStatusSnapshot(generatedAt: ISO8601DateFormatter().string(from: Date()),
             host: "Fixture server",
@@ -704,8 +707,11 @@ final class StorageGrowthLayoutTests: XCTestCase {
         let probeHistory: [Double] = (0..<30).map { Double(25 + ($0 * 13) % 55) }
         let probeDisk = DiskSpace(freeBytes: 20_000_000_000, totalBytes: 500_000_000_000)
         store.applyLayoutSnapshotForTest(probeSnapshot, cpuHistory: probeHistory, diskSpace: probeDisk)
-        store.lastNotice = "Probe notice: a maintenance step finished."
-        store.lastError = "Probe error: a refresh failed and will retry."
+        store.lastNotice = "A maintenance step finished. " + longFeedback
+        store.lastError = "A refresh failed and will retry. " + longFeedback
+        // The protected fixture refuses the action before opening a server connection.
+        await store.serverControl.stop(process: serverProcesses[0], host: "")
+        XCTAssertEqual(store.serverControl.lastOutcome, .refused(serverFeedback))
         XCTAssertGreaterThanOrEqual(store.flaggedIssues.count, 4, "The test must actually build the worst case, not an empty panel")
         let drives = MountedDriveStore(probe: {
             (1...12).map { index in

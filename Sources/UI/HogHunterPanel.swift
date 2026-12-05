@@ -1700,6 +1700,40 @@ private struct MacSortDirectionButton: View {
     }
 }
 
+/// A single line in the existing Activity heading keeps outcomes visible
+/// without taking a row from the lists. The column buttons open full details.
+private struct QuickViewActionFeedback: View {
+    var notice: String?
+    var error: String?
+    @ObservedObject var control: ServerControl
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            if let message = error ?? notice {
+                outcomeText("Mac: \(message)", isError: error != nil)
+            }
+            if let outcome = control.lastOutcome {
+                switch outcome {
+                case .acted(let message):
+                    outcomeText("Server: \(message)", isError: false)
+                case .refused(let message), .failed(let message):
+                    outcomeText("Server: \(message)", isError: true)
+                }
+            }
+        }
+        .font(.system(size: 9.5))
+    }
+
+    private func outcomeText(_ message: String, isError: Bool) -> some View {
+        Text(message)
+            .foregroundStyle(isError ? Color.red : Color.secondary)
+            .lineLimit(1)
+            .frame(maxWidth: 290, alignment: .trailing)
+            .help(message)
+            .accessibilityLabel(message)
+    }
+}
+
 /// Both surfaces use separate, full-height Activity lists for each host.
 private struct CompactActivityLists: View {
     @EnvironmentObject private var store: HogStore
@@ -1712,8 +1746,13 @@ private struct CompactActivityLists: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HHSectionHeader("Activity", systemImage: "chart.bar.xaxis", density: .compact) {
-                if vps.configuredHost.isEmpty {
-                    ServerControlOutcomeView(control: store.serverControl, compact: true)
+                if isOverview {
+                    if vps.configuredHost.isEmpty {
+                        ServerControlOutcomeView(control: store.serverControl, compact: true)
+                    }
+                } else {
+                    QuickViewActionFeedback(notice: store.lastNotice, error: store.lastError,
+                                            control: store.serverControl)
                 }
             }
             HStack(alignment: .top, spacing: 6) {
