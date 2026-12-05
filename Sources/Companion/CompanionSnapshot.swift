@@ -1229,8 +1229,19 @@ enum CompanionServerControl {
     static let packageCacheStrategy = "package-cache"
     static let rotatedLogsStrategy = "rotated-logs"
     static let buildCacheStrategy = "docker-build-cache"
+    static let fleetScratchStrategy = "fleet-scratch"
+    static let fleetAgentCacheStrategy = "fleet-agent-cache"
+    static let fleetLaneDepsStrategy = "fleet-lane-deps"
     static let imageStrategy = "docker-images"
-    static let strategies = [packageCacheStrategy, rotatedLogsStrategy, buildCacheStrategy, imageStrategy]
+    static let strategies = [
+        packageCacheStrategy,
+        rotatedLogsStrategy,
+        buildCacheStrategy,
+        fleetScratchStrategy,
+        fleetAgentCacheStrategy,
+        fleetLaneDepsStrategy,
+        imageStrategy,
+    ]
 
     /// The refusal a local-network phone hears, and the sentence the phone
     /// shows in place of the actions.  Shared, so the two cannot differ.

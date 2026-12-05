@@ -81,14 +81,14 @@ def parse_server_maintenance_result(text: str) -> dict[str, Any]:
     if obj["status"] == "ran" and (lock["acquired"] is not True or lock.get("released") is not True):
         raise ValueError("unserialized success")
     strategies = obj.get("strategies")
-    if not isinstance(strategies, list) or len(strategies) > 9:
+    if not isinstance(strategies, list) or len(strategies) > 13:
         raise ValueError("invalid strategies")
     seen = set()
     for item in strategies:
         if (not isinstance(item, dict) or item.get("id") not in
                 ("package-cache", "rotated-logs", "docker-images", "docker-build-cache",
                  "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived",
-                 "agent-tmp-dirs")
+                 "agent-tmp-dirs", "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps")
                 or item["id"] in seen or item.get("status") not in ("ran", "skipped", "failed", "partial",
                                                                     "report-only")):
             raise ValueError("invalid strategy result")

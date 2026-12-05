@@ -74,8 +74,11 @@ class MaintenanceTests(unittest.TestCase):
         # every other path keeps the fixture's real device.
         real_device_of = self.tool.device_of
         def device_of(path):
+            rel = str(path)
+            if str(self.root) in rel and str(path) == str(self.root):
+                return real_device_of(path)
             for fragment, device in overrides.items():
-                if fragment in str(path):
+                if rel.endswith(fragment) or f"/{fragment}/" in rel[len(str(self.root)):]:
                     return device
             return real_device_of(path)
         self.tool.device_of = device_of
@@ -534,10 +537,262 @@ class MaintenanceTests(unittest.TestCase):
     def test_new_strategies_are_in_scheduled_defaults_without_docker_images(self):
         result = self.tool.execute()
         ids = [item["id"] for item in result["strategies"]]
-        for strategy in ("git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived"):
+        for strategy in ("git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived",
+                         "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps"):
             self.assertIn(strategy, ids)
         self.assertNotIn("docker-images", ids)
         self.assertFalse(any("image" in part for command in self.commands for part in command))
+
+    def test_buildx_relative_human_duration_last_used_at_is_supported(self):
+        self.assertEqual(self.tool.buildx_age_seconds("Less than a second ago"), 0)
+        self.assertEqual(self.tool.buildx_age_seconds("About a minute ago"), 0)
+        self.assertEqual(self.tool.buildx_age_seconds("6 hours ago"), 6 * 3600)
+        self.assertEqual(self.tool.buildx_age_seconds("8 days ago"), 8 * 86400)
+        self.assertEqual(self.tool.buildx_age_seconds("2 weeks ago"), 14 * 86400)
+        self.assertEqual(self.tool.buildx_age_seconds("a month ago"), 28 * 86400)
+        for bad in ("", "unknown", "just now", None, 42):
+            with self.assertRaises(ValueError):
+                self.tool.buildx_age_seconds(bad)
+        records = [
+            dict(ID="old1234567890", Reclaimable=True, Mutable=False, Shared=False, Type="regular",
+                 LastUsedAt="2 weeks ago", Size="1.5MB"),
+            dict(ID="fresh12345678", Reclaimable=True, Mutable=False, Shared=False, Type="regular",
+                 LastUsedAt="6 hours ago", Size="10GB"),
+            dict(ID="about1234567890", Reclaimable=True, Mutable=False, Shared=False, Type="regular",
+                 LastUsedAt="About a day ago", Size="5GB"),
+            dict(ID="weird1234567890", Reclaimable=True, Mutable=False, Shared=False, Type="regular",
+                 LastUsedAt="sometime last decade", Size="5GB"),
+            dict(ID="null1234567890", Reclaimable=True, Mutable=False, Shared=False, Type="regular",
+                 LastUsedAt=None, Size="5GB"),
+        ]
+        # 2026-12-05 minus 6 hours is <7d; missing/unrecognized LastUsedAt records are skipped instead
+        # of aborting valid old records; "About a week ago" stays strictly under 7d so rounded
+        # go-units strings cannot prune recent cache records; "About a month ago" is eligible.
+        records.append(dict(ID="aboutw123456789", Reclaimable=True, Mutable=False, Shared=False, Type="regular",
+                            LastUsedAt="About a week ago", Size="7GB"))
+        records.append(dict(ID="aboutm123456789", Reclaimable=True, Mutable=False, Shared=False, Type="regular",
+                            LastUsedAt="About a month ago", Size="8GB"))
+        self.tool.runner = lambda argv: (0, "Driver: docker\nEndpoint: default\n" if argv[-1] == "inspect" else "\n".join(map(json.dumps, records)))
+        self.assertEqual(self.tool.docker_candidates("docker-build-cache"), ["old1234567890", "aboutm123456789"])
+
+    def test_git_tmp_pack_finds_nested_repos_and_uses_seven_day_floor(self):
+        # Dense source tree must not consume WALK_LIMIT or hide pack tmp files,
+        # nested repos up to max_depth are found, and the 7-day floor protects SMB writes.
+        target = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_1234", b"packdata")
+        nested = self.make_file("mnt/fleet-extra/Code/org/subrepo/.git/objects/pack/tmp_pack_nested", b"nest")
+        recent = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_fresh", b"fresh")
+        for i in range(15):
+            self.make_file(f"mnt/fleet-extra/Code/repo/src/dir{i}/file.ts", b"code")
+        os.utime(recent, (self.now - 3 * 86400, self.now - 3 * 86400))
+        with patch.object(m, "WALK_LIMIT", 10):
+            candidates = self.tool.walk_files("git-tmp-pack")
+        self.assertEqual([p for p, _ in candidates], [str(nested), str(target)])
+
+    def test_walk_limit_overflow_fails_only_that_strategy_closed(self):
+        for i in range(5):
+            self.make_file(f"root/.npm/_cacache/sub/{i}.dat", b"x")
+        deb = self.cache()
+        with patch.object(m, "WALK_LIMIT", 2):
+            result = self.tool.execute("run", ["node-package-cache", "package-cache"], True)
+        self.assertEqual(result["status"], "partial")
+        by_id = {row["id"]: row for row in result["strategies"]}
+        self.assertEqual(by_id["node-package-cache"]["status"], "failed")
+        self.assertEqual(by_id["package-cache"]["status"], "ran")
+        self.assertFalse(deb.exists())
+
+    def test_fleet_scratch_and_agent_cache_reclaim_and_attribute_bytes_by_filesystem(self):
+        scratch = self.make_file("mnt/fleet-extra/apps/scratch/old.json", b"scratch")
+        agent_tmp = self.make_file("mnt/fleet-extra/agent-cache/tmp/junk.log", b"tmp")
+        uv_cache = self.make_file("mnt/fleet-extra/agent-cache/cache/uv/wheel.whl", b"wheeldata")
+        git_keep = self.make_file("mnt/fleet-extra/apps/scratch/repo/.git/config", b"git")
+        wt_marker = self.make_file("mnt/fleet-extra/apps/scratch/worktree/.git", b"gitdir: /somewhere\n")
+        wt_file = self.make_file("mnt/fleet-extra/apps/scratch/worktree/notes.txt", b"keepwt")
+        kept = self.make_file("mnt/fleet-extra/apps/scratch/protected/file.txt", b"keep")
+        (kept.parent / ".janitor-keep").touch()
+        result = self.tool.execute("run", ["fleet-scratch", "fleet-agent-cache"], True)
+        self.assertEqual(result["status"], "ran")
+        self.assertFalse(scratch.exists())
+        self.assertFalse(agent_tmp.exists())
+        self.assertFalse(uv_cache.exists())
+        self.assertTrue(git_keep.exists())
+        self.assertTrue(wt_marker.exists())
+        self.assertTrue(wt_file.exists())
+        self.assertTrue(kept.exists())
+        dev_key = str(self.root.stat().st_dev)
+        expected_bytes = len(b"scratch") + len(b"tmp") + len(b"wheeldata")
+        self.assertEqual(result["removed_file_bytes"], expected_bytes)
+        self.assertEqual(result["removed_file_bytes_by_filesystem"], {dev_key: expected_bytes})
+
+    def test_fleet_lane_deps_safety_guards_cargo_symlinks_and_hardlinks(self):
+        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-old-lane"
+        lane.mkdir(parents=True)
+        (lane / ".git").write_text("gitdir: /mnt/fleet-extra/Code/BotFleet/.git/worktrees/codex-old-lane\n")
+        nm_file = lane / "node_modules/pkg/index.js"
+        nm_file.parent.mkdir(parents=True)
+        nm_file.write_bytes(b"singlelink")
+        bin_dir = lane / "node_modules/.bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "tool").symlink_to("../pkg/index.js")
+        # Hardlinked file inside pnpm node_modules must be unlinked but credit 0 bytes
+        store_file = self.make_file("mnt/fleet-extra/.pnpm-store/v3/shared", b"shared1234567890")
+        os.link(store_file, lane / "node_modules/pkg/shared.js")
+        # Cargo target WITH sibling Cargo.toml -> eligible; WITHOUT Cargo.toml -> kept
+        (lane / "Cargo.toml").write_text("[package]\nname='x'\n")
+        cargo_obj = lane / "target/debug/out"
+        cargo_obj.parent.mkdir(parents=True)
+        cargo_obj.write_bytes(b"bin")
+        non_cargo = self.make_file("mnt/fleet-extra/apps/lanes/Other/ag-a/target/data.txt", b"keep")
+        (self.root / "mnt/fleet-extra/apps/lanes/Other/ag-a/.git").write_text("gitdir: x\n")
+        # Nested .git inside node_modules -> entire dep dir refused
+        bad_lane = self.root / "mnt/fleet-extra/apps/lanes/Other/ag-nested"
+        bad_lane.mkdir(parents=True)
+        (bad_lane / ".git").write_text("gitdir: x\n")
+        nested_git = bad_lane / "node_modules/vendor/.git/HEAD"
+        nested_git.parent.mkdir(parents=True)
+        nested_git.write_text("ref: main\n")
+        # Primary clone (.git is dir, not file) -> refused
+        clone_lane = self.root / "mnt/fleet-extra/apps/lanes/Other/primary-clone"
+        (clone_lane / ".git").mkdir(parents=True)
+        clone_nm = clone_lane / "node_modules/x.js"
+        clone_nm.parent.mkdir(parents=True)
+        clone_nm.write_bytes(b"clone")
+
+        result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["status"], "ran")
+        self.assertEqual(result["candidate_count"], 2)
+        self.assertEqual(result["strategies"][0]["candidate_count"], 2)
+        self.assertEqual(result["strategies"][0]["removed_count"], 2)
+        self.assertFalse((lane / "node_modules").exists())
+        self.assertFalse((lane / "target").exists())
+        self.assertTrue(store_file.exists())
+        self.assertTrue(non_cargo.exists())
+        self.assertTrue(nested_git.exists())
+        self.assertTrue(clone_nm.exists())
+        expected_bytes = len(b"singlelink") + len(b"bin")
+        self.assertEqual(result["removed_file_bytes"], expected_bytes)
+
+    def test_fleet_lane_deps_skips_tracked_trees_and_git_probe_failures(self):
+        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-tracked"
+        lane.mkdir(parents=True)
+        (lane / ".git").write_text("gitdir: x\n")
+        tracked = lane / "node_modules/vendor/index.js"
+        tracked.parent.mkdir(parents=True)
+        tracked.write_bytes(b"tracked")
+        self.tool.runner = lambda argv: (0, "node_modules/vendor/index.js\0")
+        self.assertEqual(self.tool.lane_deps_candidates(), [])
+        self.tool.runner = lambda argv: (128, "")
+        self.assertEqual(self.tool.lane_deps_candidates(), [])
+        self.tool.runner = lambda argv: (0, "")
+        self.assertEqual(len(self.tool.lane_deps_candidates()), 1)
+
+    def test_fleet_lane_deps_handles_over_limit_pnpm_subdirs_without_partial_abort(self):
+        # A node_modules or .pnpm subdirectory with >= LIMIT (1000) entries
+        # must still delete completely without triggering self.protected()'s
+        # 1000-entry directory cap mid-deletion.
+        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-dense-pnpm"
+        lane.mkdir(parents=True)
+        (lane / ".git").write_text("gitdir: x\n")
+        pnpm_dir = lane / "node_modules/.pnpm"
+        pnpm_dir.mkdir(parents=True)
+        for i in range(15):
+            (pnpm_dir / f"pkg-{i}.txt").write_bytes(b"p")
+        with patch.object(m, "LIMIT", 10):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["status"], "ran")
+        self.assertFalse((lane / "node_modules").exists())
+        # Ancestor lane .janitor-keep and nested .janitor-keep inside node_modules still protect
+        keep_lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-kept-pnpm"
+        keep_lane.mkdir(parents=True)
+        (keep_lane / ".git").write_text("gitdir: x\n")
+        kept_file = keep_lane / "node_modules/.pnpm/kept.txt"
+        kept_file.parent.mkdir(parents=True)
+        kept_file.write_bytes(b"k")
+        (keep_lane / "node_modules/.JANITOR-KEEP").touch()
+        with patch.object(m, "LIMIT", 10):
+            res2 = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(res2["status"], "skipped")
+        self.assertTrue(kept_file.exists())
+
+    def test_fleet_scratch_skips_node_modules_and_isolates_per_root_walk_limit(self):
+        # node_modules inside scratch must be skipped, and each SCRATCH_ROOTS entry
+        # has its own walk counter rather than sharing across roots.
+        for i in range(8):
+            self.make_file(f"mnt/fleet-extra/apps/scratch/proj/node_modules/p{i}.js", b"nm")
+        for i in range(3):
+            self.make_file(f"mnt/fleet-extra/apps/scratch/old-{i}.txt", b"s")
+        for i in range(3):
+            self.make_file(f"mnt/fleet-extra/agent-cache/tmp/tmp-{i}.log", b"t")
+        with patch.object(m, "WALK_LIMIT", 5):
+            result = self.tool.execute("run", ["fleet-scratch"], True)
+        self.assertEqual(result["status"], "ran")
+        self.assertEqual(result["strategies"][0]["removed_count"], 6)
+        self.assertTrue((self.root / "mnt/fleet-extra/apps/scratch/proj/node_modules/p0.js").exists())
+
+    def test_fleet_scratch_preserves_recovery_archives_databases_and_bins(self):
+        tar_gz = self.make_file("mnt/fleet-extra/apps/scratch/codex/botfleet-pr761-recovery.tar.gz", b"tar")
+        tar_zst = self.make_file("mnt/fleet-extra/apps/scratch/save.tar.zst", b"zst")
+        tar_br = self.make_file("mnt/fleet-extra/apps/scratch/archive.tar.br", b"br")
+        db_file = self.make_file("mnt/fleet-extra/apps/scratch/state.sqlite", b"db")
+        wal_file = self.make_file("mnt/fleet-extra/apps/scratch/state.sqlite-wal", b"wal")
+        jrn_file = self.make_file("mnt/fleet-extra/apps/scratch/state.sqlite3-journal", b"jrn")
+        db_wal = self.make_file("mnt/fleet-extra/apps/scratch/app.db-wal", b"dbwal")
+        recovery_note = self.make_file("mnt/fleet-extra/apps/scratch/recovery-notes.txt", b"note")
+        bin_tool = self.make_file("mnt/fleet-extra/apps/scratch/bin/helper", b"bin")
+        shim_tool = self.make_file("mnt/fleet-extra/apps/scratch/bin-shim/shim", b"shim")
+        junk = self.make_file("mnt/fleet-extra/apps/scratch/temp-output.log", b"junk")
+        result = self.tool.execute("run", ["fleet-scratch"], True)
+        self.assertEqual(result["status"], "ran")
+        self.assertFalse(junk.exists())
+        for kept_path in (tar_gz, tar_zst, tar_br, db_file, wal_file, jrn_file, db_wal, recovery_note, bin_tool, shim_tool):
+            self.assertTrue(kept_path.exists(), f"should keep {kept_path}")
+
+    def test_fleet_agent_cache_isolates_walk_limit_per_root_while_node_cache_stays_aggregate(self):
+        # fleet-agent-cache gives each root its own WALK_LIMIT budget, while
+        # node-package-cache preserves the single aggregate WALK_LIMIT across roots.
+        uv_files = [self.make_file(f"mnt/fleet-extra/agent-cache/cache/uv/u{i}.whl", b"u") for i in range(4)]
+        pip_files = [self.make_file(f"mnt/fleet-extra/agent-cache/cache/pip/p{i}.whl", b"p") for i in range(4)]
+        npm_a = [self.make_file(f"root/.npm/_cacache/a{i}.dat", b"a") for i in range(4)]
+        npm_b = [self.make_file(f"home/jay/.npm/_cacache/b{i}.dat", b"b") for i in range(4)]
+        with patch.object(m, "WALK_LIMIT", 5):
+            result = self.tool.execute("run", ["fleet-agent-cache", "node-package-cache"], True)
+        self.assertEqual(result["status"], "partial")
+        by_id = {row["id"]: row for row in result["strategies"]}
+        self.assertEqual(by_id["fleet-agent-cache"]["status"], "ran")
+        self.assertEqual(by_id["fleet-agent-cache"]["removed_count"], 8)
+        self.assertEqual(by_id["node-package-cache"]["status"], "failed")
+        self.assertTrue(all(not f.exists() for f in uv_files + pip_files))
+        self.assertTrue(all(f.exists() for f in npm_a + npm_b))
+
+    def test_fleet_lane_deps_bounds_aggregate_visits_and_marks_incomplete_when_truncated(self):
+        lane1 = self.root / "mnt/fleet-extra/apps/lanes/App/a-first"
+        lane1.mkdir(parents=True)
+        (lane1 / ".git").write_text("gitdir: x\n")
+        nm1 = self.make_file("mnt/fleet-extra/apps/lanes/App/a-first/node_modules/a.js", b"1")
+        lane2 = self.root / "mnt/fleet-extra/apps/lanes/App/b-second"
+        lane2.mkdir(parents=True)
+        (lane2 / ".git").write_text("gitdir: x\n")
+        nm2 = [self.make_file(f"mnt/fleet-extra/apps/lanes/App/b-second/node_modules/f{i}.js", b"2") for i in range(10)]
+        deb = self.cache()
+        with patch.object(m, "LANE_DEPS_WALK_LIMIT", 6):
+            scan = self.tool.execute("scan", ["fleet-lane-deps", "package-cache"], False, manual=True)
+            self.assertEqual(scan["status"], "partial")
+            by_id = {row["id"]: row for row in scan["strategies"]}
+            self.assertEqual(by_id["fleet-lane-deps"]["status"], "partial")
+            self.assertFalse(by_id["fleet-lane-deps"]["inventory_complete"])
+            self.assertEqual(by_id["fleet-lane-deps"]["candidate_count"], 0)
+            self.assertEqual(by_id["fleet-lane-deps"]["removed_count"], 0)
+            self.assertEqual(scan["candidate_count"], by_id["package-cache"]["candidate_count"])
+            self.assertNotIn("reclaimable_bytes", by_id["fleet-lane-deps"])
+            self.assertFalse(scan["reclaimable_complete"])
+            self.assertTrue(by_id["package-cache"]["inventory_complete"])
+            run_res = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertTrue(nm1.exists())
+        self.assertTrue(all(f.exists() for f in nm2))
+        self.assertEqual(run_res["status"], "partial")
+        self.assertEqual(run_res["strategies"][0]["status"], "partial")
+        self.assertFalse(run_res["strategies"][0]["inventory_complete"])
+        self.assertEqual(run_res["strategies"][0]["candidate_count"], 0)
+        self.assertTrue(deb.exists())
 
     def test_unknown_legacy_or_live_lock_is_preserved(self):
         self.tool.lock.mkdir()
@@ -1139,7 +1394,8 @@ class CallerTests(unittest.TestCase):
     def test_parser_accepts_all_current_strategies_including_new_ids(self):
         valid = self.response()
         ids = ("package-cache", "rotated-logs", "docker-images", "docker-build-cache",
-               "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived")
+               "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived",
+               "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps")
         strategies = [dict(id=strategy, status="skipped", candidate_count=0, removed_count=0,
                            attempted_count=0) for strategy in ids]
         parsed = parse_server_maintenance_result(json.dumps(dict(valid, strategies=strategies, candidate_count=0)))
