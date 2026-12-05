@@ -800,7 +800,7 @@ final class CleanRegimenRunner: ObservableObject {
         // A build in flight is the one case where waiting beats working: bulk
         // I/O during `xcodebuild` is exactly what made the old --pressure
         // path time out and leave orphans behind.
-        if regimen.avoidDuringBuilds, Self.buildInFlight() {
+        if regimen.avoidDuringBuilds, await Task.detached(priority: .utility, operation: Self.buildInFlight).value {
             result.skippedReason = "A build is running, so the regimen waited."
             Self.log.notice("run skipped: build in flight")
             recordsRun = false
@@ -848,7 +848,7 @@ final class CleanRegimenRunner: ObservableObject {
         // Off the main actor: `current()` reads purgeable capacity, the
         // CacheDelete accounting that hung the panel on a full disk
         // (HOGHUNTER-5).  Same detached shape as the lock take above.
-        let pressure = await Task.detached(priority: .utility) { CleanPressure.current() }.value
+        let pressure = await Task.detached(priority: .utility) { await CleanPressure.current() }.value
         let exclusions = exclusionsProvider()
         // The valve rides scheduled runs only, and stays shut when the owner
         // excluded the Trash category:  an explicit exclusion outranks the
@@ -1237,39 +1237,26 @@ final class CleanRegimenRunner: ObservableObject {
     /// True when a real build is in flight.  A lone `xcodebuild` hours old
     /// with zero compiler children is stalled, not building, so the compiler
     /// children are what count.
-    static func buildInFlight() -> Bool {
-        for name in ["clang", "swift-frontend", "swiftc"] where countProcesses(named: name) > 0 {
-            return true
-        }
-        return false
-    }
-
-    /// Count live processes with an exact name.
-    ///
-    /// Deliberately counts names, not command lines.  This machine's
-    /// processes carry live credentials in their arguments, so a bare `ps` or
-    /// `pgrep -l` would write secrets into logs.  `proc_name` supplies the
-    /// short name only, which is all this check needs.
-    static func countProcesses(named name: String) -> Int {
+    nonisolated static func buildInFlight() -> Bool {
+        let compilerNames: Set<String> = ["clang", "swift-frontend", "swiftc"]
         let stride = MemoryLayout<pid_t>.stride
-        var byteCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
-        guard byteCount > 0 else { return 0 }
-        let capacity = Int(byteCount) / stride
+        let size = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard size > 0 else { return false }
+        // Leave room for processes created between sizing and filling the buffer.
+        let capacity = Int(size) / stride + 32
         var pids = [pid_t](repeating: 0, count: capacity)
-        byteCount = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(capacity * stride))
-        guard byteCount > 0 else { return 0 }
+        let bytesRead = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(capacity * stride))
+        guard bytesRead > 0 else { return false }
 
-        let count = Int(byteCount) / stride
-        var found = 0
-        for pid in pids.prefix(count) {
-            guard let procName = procName(of: pid), procName == name else { continue }
-            found += 1
+        // Inspect short process names only. Arguments may carry credentials.
+        return pids.prefix(Int(bytesRead) / stride).contains { pid in
+            guard let name = procName(of: pid) else { return false }
+            return compilerNames.contains(name)
         }
-        return found
     }
 
     /// The short process name, or nil.  Reads `p_comm` only.
-    private static func procName(of pid: pid_t) -> String? {
+    nonisolated private static func procName(of pid: pid_t) -> String? {
         var info = proc_bsdshortinfo()
         let size = proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdshortinfo>.size))
         guard size == Int32(MemoryLayout<proc_bsdshortinfo>.size) else { return nil }

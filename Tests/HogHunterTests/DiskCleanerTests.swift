@@ -786,6 +786,34 @@ final class DiskCleanerTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: plain.path), "an unmarked lane still goes")
     }
 
+    func testAMarkerDeepInsideAnOrdinaryCacheTreeIsNeverRemoved() async throws {
+        // The bounded scan walk cannot see a marker below its depth bound,
+        // so the scan may offer the row.  The clean is the last line: it
+        // deletes the whole tree, so it must ask the whole-tree question
+        // for every tree, not only for Hog Hunter Debug Builds (HH-263).
+        let fm = FileManager.default
+        let deep = tempDirectory.appendingPathComponent("Library/Caches/DeepCache", isDirectory: true)
+        let holder = deep.appendingPathComponent("a/b/c/d/e/f/g/h", isDirectory: true)
+        try fm.createDirectory(at: holder, withIntermediateDirectories: true)
+        XCTAssertTrue(fm.createFile(atPath: holder.appendingPathComponent(KeepSentinel.fileName).path, contents: Data()))
+        try "payload".write(to: deep.appendingPathComponent("data.bin"), atomically: true, encoding: .utf8)
+        let plain = tempDirectory.appendingPathComponent("Library/Caches/PlainCache", isDirectory: true)
+        try fm.createDirectory(at: plain, withIntermediateDirectories: true)
+        try "payload".write(to: plain.appendingPathComponent("data.bin"), atomically: true, encoding: .utf8)
+
+        let cleaner = DiskCleaner(homeDirectory: tempDirectory)
+        XCTAssertFalse(KeepSentinel.containsMarker(url: deep), "the bounded walk cannot see this marker")
+        XCTAssertFalse(cleaner.isSafeToDelete(url: deep, category: .userCaches),
+                       "the clean-time safety check must walk the whole tree")
+        XCTAssertTrue(cleaner.isSafeToDelete(url: plain, category: .userCaches))
+
+        let items = cleaner.scanUserCaches().filter { ["DeepCache", "PlainCache"].contains($0.url.lastPathComponent) }
+        XCTAssertEqual(Set(items.map { $0.url.lastPathComponent }), ["DeepCache", "PlainCache"])
+        _ = await cleaner.clean(items: items, createSnapshot: false)
+        XCTAssertTrue(fm.fileExists(atPath: deep.path), "a marked tree stays, marker and all")
+        XCTAssertFalse(fm.fileExists(atPath: plain.path), "an unmarked tree still goes")
+    }
+
     func testTheDebugBuildsRootIsNeverCleanedWhole() async throws {
         let lane = try makeDebugBuildsLane("lane-plain", markerIn: nil)
         let root = lane.deletingLastPathComponent()

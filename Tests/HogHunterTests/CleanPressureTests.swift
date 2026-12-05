@@ -70,6 +70,25 @@ final class CleanPressureTests: XCTestCase {
 
     // MARK: - Busy is not thrashing
 
+    func testCPUIdleUsesTheRecentDelta() async throws {
+        var ticks: [(idle: UInt64, total: UInt64)] = [(900, 1_000), (905, 1_100)]
+        let result = await CleanPressure.sampleCPUIdlePercent(read: { ticks.removeFirst() }, pause: {})
+        XCTAssertEqual(try XCTUnwrap(result), 5, accuracy: 0.001)
+    }
+
+    func testCPUIdleIsUnknownWhenTheSampleIsCancelled() async {
+        var readCount = 0
+        let result = await CleanPressure.sampleCPUIdlePercent(
+            read: {
+                readCount += 1
+                return (idle: 900, total: 1_000)
+            },
+            pause: { throw CancellationError() }
+        )
+        XCTAssertNil(result)
+        XCTAssertEqual(readCount, 1)
+    }
+
     func testHighLoadWithHighIdleIsNotThrashing() {
         // Measured 2026-10-02 21:00: load1 25.68, 27% idle, kernel_task absent
         // from the top-CPU sample.  That is real fleet work.
