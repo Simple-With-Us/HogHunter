@@ -1,9 +1,14 @@
 import XCTest
 @testable import HogHunter
 
+/// The fixture's project.  Synthetic, like every value in this file.
+private let seedProject = "00000000-1111-2222-3333-444444444444"
+
 /// A fake Infisical whose writes become visible to the next fetch, and which
 /// can hold one chosen key's write until the test releases it.  The held write
-/// lands when it is released, the way a slow request would.  Synthetic values
+/// lands when it is released, the way a slow request would.  It answers as a
+/// scoped service token that reads and writes `/` in `prod`, the only kind of
+/// connection the owner allows for a new configuration.  Synthetic values
 /// only; no URLSession and no Keychain.
 @MainActor
 private final class SeedClient: InfisicalServing {
@@ -15,7 +20,15 @@ private final class SeedClient: InfisicalServing {
     /// The next write of this key, other than a held one, fails once.
     var failKey: String?
 
-    func login(clientId: String, clientSecret: String) async throws -> String { "synthetic-token" }
+    func login(clientId: String, clientSecret: String) async throws -> String {
+        XCTFail("A service-token connection never logs in")
+        throw InfisicalError.invalidScope
+    }
+
+    func tokenMetadata(token: String) async throws -> InfisicalTokenMetadata {
+        InfisicalTokenMetadata(projectId: seedProject, scopes: [.init(environment: "prod", secretPath: "/")],
+                               permissions: ["read", "write"])
+    }
 
     func fetchSecrets(accessToken: String, environment: String, projectId: String) async throws -> [String: String] {
         if failFetch { throw InfisicalError.httpStatus(500, "") }
@@ -98,7 +111,11 @@ final class InfisicalSeedTests: XCTestCase {
             client: client,
             store: cache,
             credentialProvider: {
-                InfisicalCredential(clientId: "id", clientSecret: "secret", projectId: "00000000-1111-2222-3333-444444444444", mode: .machineIdentity)
+                InfisicalCredential(
+                    clientId: "", clientSecret: "", projectId: seedProject, mode: .serviceTokens, secretPath: "/",
+                    serviceTokens: [InfisicalServiceToken(projectId: seedProject, secretPath: "/",
+                                                          token: "synthetic-seed-token", reads: true, writes: true)]
+                )
             }
         )
         if refreshed {
