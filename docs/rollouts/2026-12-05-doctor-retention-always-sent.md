@@ -15,7 +15,7 @@ The test fixture hid it.  Its fake doctor reported `cleaner_min_days` 3 whateve
 ## What Changed
 
 - **The retention always travels.**  `_doctor_argv` adds `--cleaner-retention-days <configured days>` every time, the default included, so the engine never depends on the doctor's own default.  A configured doctor command that already carries the flag is handled as before: one exact match is kept, and a malformed, repeated or conflicting value refuses to run.
-- **The doctor's own floor has its own name.**  `DOCTOR_OWN_RETIRE_DAYS` (7) is the AFC doctor's `FRESH_DAYS`.  It is used only to judge a report that carries no `cleaner_min_days`: such a doctor applied its own floor, so the report is accepted only when the configured retention is 7.  Before, it was judged against Hog Hunter's default, which is no longer the doctor's.
+- **A report that does not say its floor is refused.**  The doctor's schema 2, the oldest the engine accepts, always carries `cleaner_min_days` as a number, and the engine always asks for a floor, so a report without one proves nothing about the floor it applied.  `validate_report` refuses it whatever the configured retention.  Before, such a report was accepted when the configured retention was Hog Hunter's default, on the assumption that it was also the doctor's.
 - **`DEFAULT_RETIRE_MIN_DAYS` is unchanged.**  It is still Hog Hunter's shipped 3 days and still the fallback for an invalid setting.
 
 The Mac's lane doctor accepts the flag (`~/apps/lane ls --help` lists it, AFC checkout of December 4).  The flag shipped in AFC PR 1176 on October 30.  A doctor older than that rejects the flag, and the engine then falls back to its cached report under the usual checks, as it already did for any retention other than the default.
@@ -37,6 +37,12 @@ With the next maintenance run that reads the doctor, merged worktrees idle and o
 
 An independent review on Dec 5 found one defect in the first version, reproduced with a scratch script.  `lane_settings` turns an unusable doctor command (an empty list, or an override with an unterminated quote) into no command, and `load_report` refuses no command with "no doctor command configured".  Once the flag was always added, no command became a command named `--cleaner-retention-days`; its run failed, and `load_report` fell back to a cached report up to 24 hours old and called it good.  `_doctor_argv` now leaves no command as no command, and `test_no_command_is_refused_before_the_cache_even_with_the_retention_flag` holds both forms against a young cache.  The same review corrected the `lane_settings` docstring, which still said an invalid retention falls back to 7 days; it falls back to 3.
 
+Kody's review of `ee434252` raised three findings, all taken:
+
+- **A silent report was still judged against an assumed floor.**  The first version accepted a report without `cleaner_min_days` when the configured retention was 7, the doctor's own default, but the doctor had been told the floor, so its default proves nothing.  Such a report is now refused for every retention, and `DOCTOR_OWN_RETIRE_DAYS` is gone.  No real doctor sends one: schema 2 always carries the floor.  A floor sent as a string is refused the same way.  Test: `test_report_retention_metadata_must_match_and_a_silent_report_is_refused_for_every_retention`.
+- **`INFISICAL.md` still said the retention defaults to 7 and an invalid value falls back to 7.**  It now says 3 for both, and that the engine always sends the floor.
+- **The cleanup playbook no longer said the doctor must accept the flag.**  It now says every retention needs a doctor that does, and what happens with an older one.
+
 ## Known Limits
 
-`DOCTOR_OWN_RETIRE_DAYS` restates AFC's `FRESH_DAYS`, and no test can read AFC from this repository.  Since the retention now always travels, the constant only matters for a report that carries no `cleaner_min_days`, which schema 2 doctors always include.
+The engine no longer names the doctor's own default at all.  The tests play a doctor whose default is 7 (`DOCTOR_FRESH_DAYS` in `scripts/test-vacuum-lanes.py`, AFC's `FRESH_DAYS`), and no test can read AFC from this repository, so that number is restated there.  A doctor older than AFC PR 1176 rejects the flag for every retention now, the default included, and the engine then uses its cached report, under the usual checks, until it is 24 hours old.

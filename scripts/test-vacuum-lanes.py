@@ -124,6 +124,9 @@ install_notify_leak_guard()
 NEVER = re.compile(r"(?!)")
 SHA_A = "a" * 40
 REPO_SLUG = "Simple-With-Us/HogHunter"
+# The floor AFC's lane doctor applies when it is not told one (scripts/fleet_lanes/doctor.py FRESH_DAYS).
+# The engine never relies on it, so only tests name it, to play a doctor whose default is not Hog Hunter's.
+DOCTOR_FRESH_DAYS = 7
 
 
 # --------------------------------------------------------------------------- fixtures
@@ -751,8 +754,9 @@ class TestSettings(unittest.TestCase):
         self.assertTrue(report.ok, report.reason)
         self.assertEqual(seen[0], [*settings.command, "--cleaner-retention-days", "5"])
 
-        # HH-268: the shipped default travels too, because the doctor's own default is not Hog Hunter's.
-        for days in (lanes.DEFAULT_RETIRE_MIN_DAYS, lanes.DOCTOR_OWN_RETIRE_DAYS):
+        # HH-268: the shipped default travels too, because the doctor's own default is not Hog Hunter's,
+        # and so does the doctor's own default.
+        for days in (lanes.DEFAULT_RETIRE_MIN_DAYS, DOCTOR_FRESH_DAYS):
             argv, error = lanes._doctor_argv(sb.settings(retire_min_days=days))
             self.assertEqual(error, "")
             self.assertEqual(argv, [*settings.command, "--cleaner-retention-days", str(days)], days)
@@ -772,35 +776,37 @@ class TestSettings(unittest.TestCase):
         self.assertIn("conflicts", refused.reason)
         self.assertEqual(len(seen), 2, "a conflicting configured command must not run")
 
-    def test_report_retention_metadata_must_match_and_a_silent_report_means_the_doctors_own_floor(self) -> None:
+    def test_report_retention_metadata_must_match_and_a_silent_report_is_refused_for_every_retention(self) -> None:
         sb = Sandbox(self)
         settings = sb.settings(retire_min_days=5)
         mismatched = lanes.validate_report(sb.report([], cleaner_min_days=7), settings, sb.home)
         self.assertFalse(mismatched.ok)
         self.assertIn("expected 5", mismatched.reason)
 
-        # A report without cleaner_min_days applied the doctor's own floor, which is not Hog Hunter's default.
+        # HH-268 review (Kody): the engine always asks for a floor and schema 2 always reports one, so a
+        # report that does not say which floor it applied proves nothing, the doctor's own 7 included.
         missing = sb.report([])
         del missing["cleaner_min_days"]
-        missing_doctor_floor = lanes.validate_report(
-            missing, sb.settings(retire_min_days=lanes.DOCTOR_OWN_RETIRE_DAYS), sb.home)
-        self.assertTrue(missing_doctor_floor.ok, missing_doctor_floor.reason)
-        for other in (settings, sb.settings()):
-            missing_other = lanes.validate_report(missing, other, sb.home)
-            self.assertFalse(missing_other.ok, other.retire_min_days)
-            self.assertIn("no cleaner_min_days", missing_other.reason)
+        as_text = sb.report([], cleaner_min_days="3")
+        for days in (1, lanes.DEFAULT_RETIRE_MIN_DAYS, 5, DOCTOR_FRESH_DAYS, 90):
+            for silent in (missing, as_text):
+                refused = lanes.validate_report(silent, sb.settings(retire_min_days=days), sb.home)
+                self.assertFalse(refused.ok, (days, silent.get("cleaner_min_days")))
+                self.assertIn("no cleaner_min_days", refused.reason)
+            self.assertTrue(lanes.validate_report(sb.report([], cleaner_min_days=days),
+                                                  sb.settings(retire_min_days=days), sb.home).ok, days)
 
     def test_shipped_default_loads_from_a_doctor_whose_own_floor_differs(self) -> None:
         # HH-268: a doctor applies its own 7 days unless told otherwise.  With the shipped 3 days the
         # engine used to send no flag, the doctor answered 7, and every report was refused.
         sb = Sandbox(self)
         settings = sb.settings()
-        self.assertNotEqual(settings.retire_min_days, lanes.DOCTOR_OWN_RETIRE_DAYS)
+        self.assertNotEqual(settings.retire_min_days, DOCTOR_FRESH_DAYS)
         seen = []
 
         def doctor(argv, timeout):
             seen.append(list(argv))
-            floor = lanes.DOCTOR_OWN_RETIRE_DAYS
+            floor = DOCTOR_FRESH_DAYS
             if lanes.DOCTOR_RETIRE_DAYS_FLAG in argv:
                 floor = int(argv[argv.index(lanes.DOCTOR_RETIRE_DAYS_FLAG) + 1])
             return subprocess.CompletedProcess(argv, 0, json.dumps(sb.report([], cleaner_min_days=floor)), "")
