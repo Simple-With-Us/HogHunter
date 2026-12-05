@@ -233,17 +233,19 @@ struct CompanionRootView: View {
                     }
                     if model.saved != nil {
                         ToolbarItem(placement: .topBarTrailing) {
-                            Button { model.showForgetConfirm = true } label: {
-                                Image(systemName: "link")
-                            }
-                            if model.saved != nil {
-                                Button("Forget Mac…", systemImage: "link.badge.minus", role: .destructive) {
-                                    model.showForgetConfirm = true
+                            Menu {
+                                Button { model.showForgetConfirm = true } label: {
+                                    Image(systemName: "link")
                                 }
+                                if model.saved != nil {
+                                    Button("Forget Mac…", systemImage: "link.badge.minus", role: .destructive) {
+                                        model.showForgetConfirm = true
+                                    }
+                                }
+                            } label: {
+                                Label("Mac Connection", systemImage: "network.badge.shield.half.filled")
+                                    .labelStyle(.iconOnly)
                             }
-                        } label: {
-                            Label("Mac Connection", systemImage: "network.badge.shield.half.filled")
-                                .labelStyle(.iconOnly)
                         }
                     }
                 }
