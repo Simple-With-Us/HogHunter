@@ -105,7 +105,7 @@ Each of these mutants, one change to the lane engine, fails at least one of them
 
 A scene-by-scene comparison with the engine from `origin/main` found no scene where the lane offers the intermediates and `main` deleted neither them nor the root or base.  It read 17 test-cache scenes: a clone directly in the root's checkouts that is clean, unpushed, stashed, without a remote, edited, with a skip-worktree edit, with an untracked file hidden by config or with an ignored file; a mirror alone; each of the four git-directory shapes beside a clean clone, inside the intermediates or under `Build/Products`, and a `HEAD` with `commondir` alone; and a clean or unpushed clone and a mirror store deeper in the root.
 
-Nothing here was run on macOS: the Mac's Pythons, BSD find and APFS's case folding were not exercised by this change.  The walk is HH-258's, which ran on the Mac under both Pythons before PR 441 merged.
+On the owner's Mac on Dec 5, in a throwaway copy with HOME pointed at a throwaway folder, `test-hoghunter-clean.py` passed 356 of 356 at `95debebe` under both Homebrew Python 3.15 and the system Python 3.9, so the walks ran against BSD find on APFS.  The other suites failed under 3.9 only where unchanged `main` fails (`test-bounded-process.py` needs Python 3.13, and two server-maintenance tests need 3.10), and two real-process timing tests that failed once in a full run at reduced priority passed 3 of 3 alone; both are HH-269.
 
 ## Review on PR 449
 
