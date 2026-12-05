@@ -57,7 +57,7 @@ final class SystemStats {
 
     func read(previous: Raw?) -> Reading {
         let now = CpuMath.now()
-        let load = cpuLoad()
+        let load = Self.cpuLoad(host: host) ?? (idle: 0, total: 0)
         let vm = vmStatistics()
         let swap = swapUsage()
         let cores = max(1, ProcessInfo.processInfo.activeProcessorCount)
@@ -142,7 +142,7 @@ final class SystemStats {
 
     // MARK: - Kernel reads
 
-    private func cpuLoad() -> (idle: UInt64, total: UInt64) {
+    static func cpuLoad(host: host_t) -> (idle: UInt64, total: UInt64)? {
         var info = host_cpu_load_info_data_t()
         var count = mach_msg_type_number_t(
             MemoryLayout<host_cpu_load_info_data_t>.stride / MemoryLayout<integer_t>.stride
@@ -152,7 +152,7 @@ final class SystemStats {
                 host_statistics(host, HOST_CPU_LOAD_INFO, raw, &count)
             }
         }
-        guard result == KERN_SUCCESS else { return (0, 0) }
+        guard result == KERN_SUCCESS else { return nil }
         let user = UInt64(info.cpu_ticks.0)
         let system = UInt64(info.cpu_ticks.1)
         let idle = UInt64(info.cpu_ticks.2)

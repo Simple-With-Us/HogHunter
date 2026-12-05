@@ -697,6 +697,21 @@ final class HousekeeperLockTests: XCTestCase {
         return nil
     }
 
+    func testAnUnavailableGuardPreventsTakingOverAStaleLock() throws {
+        let files = FileManager.default
+        try files.createDirectory(at: lockPath, withIntermediateDirectories: false)
+        let staleDate = Date().addingTimeInterval(-(HousekeeperLock.defaultStaleMinutes + 5) * 60)
+        try files.setAttributes([.modificationDate: staleDate], ofItemAtPath: lockPath.path)
+        let before = try files.attributesOfItem(atPath: lockPath.path)
+        try files.createDirectory(at: guardURL, withIntermediateDirectories: false)
+
+        let lock = HousekeeperLock(path: lockPath)
+        XCTAssertEqual(lock.acquire(), .unavailable)
+        let after = try files.attributesOfItem(atPath: lockPath.path)
+        XCTAssertEqual(before[.systemFileNumber] as? NSNumber, after[.systemFileNumber] as? NSNumber)
+        XCTAssertEqual(before[.modificationDate] as? Date, after[.modificationDate] as? Date)
+    }
+
     func testTheAcquireWaitsForAGuardAnotherProcessHolds() throws {
         // The acquire holds the guard across the ownership check, the
         // stale takeover, the removal, the `mkdir` and the owner-file

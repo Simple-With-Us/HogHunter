@@ -2638,7 +2638,7 @@ final class DiskCleaner: @unchecked Sendable {
         let activeItems = items.filter {
             !exclusions.isCategoryExcluded($0.category)
                 && !exclusions.isPathExcluded($0.path)
-                && !isHandsOff($0.url)
+                && !isHandsOff($0.url, wholeTree: false)
         }
         let snapshotItems = activeItems.filter { $0.category == .apfsSnapshots }
         let hasSnapshotItems = !snapshotItems.isEmpty
@@ -2729,7 +2729,7 @@ final class DiskCleaner: @unchecked Sendable {
             if itemIsLink, item.category != .trash, linkTarget.path != item.url.path {
                 let targetPath = denormalizedCleanPath(linkTarget.path)
                 let targetURL = URL(fileURLWithPath: targetPath)
-                if exclusions.isPathExcluded(targetPath) || isHandsOff(targetURL) {
+                if exclusions.isPathExcluded(targetPath) || isHandsOff(targetURL, wholeTree: false) {
                     errors.append("Safety check failed for path: \(item.url.path) (symlink target is excluded or hands off)")
                     continue
                 }
@@ -2885,8 +2885,8 @@ final class DiskCleaner: @unchecked Sendable {
         let home = (userHomeURL.path as NSString).standardizingPath
 
         // Disallow root or critical system directories
-        let prohibitedPrefixes = [
-            "/System", "/Library", "/usr", "/bin", "/sbin", "/Applications", "/Users",
+        let prohibitedPaths = [
+            "/", "/System", "/Library", "/usr", "/bin", "/sbin", "/Applications", "/Users",
             home,
             home + "/Library",
             home + "/Desktop",
@@ -2896,7 +2896,7 @@ final class DiskCleaner: @unchecked Sendable {
             home + "/apps"
         ]
 
-        if prohibitedPrefixes.contains(path) {
+        if prohibitedPaths.contains(path) {
             return false
         }
 
@@ -2917,15 +2917,6 @@ final class DiskCleaner: @unchecked Sendable {
             return false
         }
 
-        // A `.janitor-keep` marker on this path, on any parent of it, or
-        // anywhere inside it means the operator marked that tree hands off.
-        // This is the choke point every delete passes through, so it asks the
-        // inside question as well as the parent one: a tree is deleted whole,
-        // and deleting it would take the marker with it.
-        if isHandsOff(URL(fileURLWithPath: path)) {
-            return false
-        }
-
         // Never touch Hog Hunter's own namespaces (bundle caches, Application
         // Support, Logs).  Use path markers — not a raw "hoghunter" substring —
         // so a temp folder named HogHunterTest_* cannot poison the allowlist.
@@ -2938,7 +2929,12 @@ final class DiskCleaner: @unchecked Sendable {
             return false
         }
 
-        // Category-specific bounds
+        // Reject ineligible paths before walking a directory for keep markers.
+        guard isAllowedCleanPath(path, url: url, home: home, category: category) else { return false }
+        return !isHandsOff(URL(fileURLWithPath: path))
+    }
+
+    private func isAllowedCleanPath(_ path: String, url: URL, home: String, category: CleanCategory) -> Bool {
         switch category {
         case .userCaches:
             let cachesPrefix = home + "/Library/Caches/"
@@ -3259,9 +3255,8 @@ final class DiskCleaner: @unchecked Sendable {
     /// A symlink item has its *target's* children trashed (see `clean`), so the
     /// inside question is asked of the resolved target.
     ///
-    /// `wholeTree` is off only for the scan's filter, which must not spend its bounded
-    /// time on a lane.  A row there can hold a marker the bounded walk did not see, and
-    /// the clean, which walks the whole lane, refuses it.
+    /// Discovery and the preflight filter use a bounded walk.  The deletion
+    /// guard uses a full, time-bounded walk and refuses anything it cannot verify.
     private func isHandsOff(_ url: URL, wholeTree: Bool = true) -> Bool {
         if KeepSentinel.isKept(url: url, fileManager: fileManager) { return true }
         let tree = url.resolvingSymlinksInPath()
@@ -3269,10 +3264,7 @@ final class DiskCleaner: @unchecked Sendable {
         guard fileManager.fileExists(atPath: tree.path, isDirectory: &isDir), isDir.boolValue else {
             return false
         }
-        // A checkout's Debug builds run to hundreds of thousands of entries, so the
-        // bounded walk would spend its cap in the index and miss a marker in the
-        // lane.  These trees get the whole walk, which fails closed.
-        if wholeTree, isUnderHogHunterDebugBuilds(tree) {
+        if wholeTree {
             return KeepSentinel.containsMarkerInWholeTree(url: tree, fileManager: fileManager)
         }
         return KeepSentinel.containsMarker(url: tree, fileManager: fileManager)

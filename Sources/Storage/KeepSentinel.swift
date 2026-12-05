@@ -46,11 +46,8 @@ enum KeepSentinel {
     /// within the bound answers "no marker found in what was read" rather
     /// than blocking the whole tree forever, because a tree of more than
     /// 2,000 entries is the normal state of an Xcode or package cache.  That
-    /// makes this a best-effort check and not a guarantee: a marker deeper or
-    /// further in than the bound is not seen, and `clean()` trashes the whole
-    /// tree, including the parts the walk did not read.  HH-184 replaces the
-    /// bound with a complete walk under a time budget that fails closed on
-    /// timeout, as the Python engine does.
+    /// makes this a best-effort discovery check.  Before a deletion, the
+    /// caller uses `containsMarkerInWholeTree` to check the parts skipped here.
     static func containsMarker(url: URL,
                                maxDepth: Int = 6,
                                fileCap: Int = 2_000,
@@ -59,8 +56,8 @@ enum KeepSentinel {
         // cannot read, and a marker inside the skipped part would otherwise
         // be missed and the tree trashed with it.  Skipping the clean of one
         // tree is the safe side; the cap and depth bounds below stay
-        // best-effort (HH-184), because trees over 2,000 entries are the
-        // cleaner's normal workload, not an error.
+        // best-effort because trees over 2,000 entries are a normal discovery
+        // candidate.  The deletion guard checks them again.
         var sawError = false
         var visited = 0
         guard let enumerator = fileManager.enumerator(
@@ -92,8 +89,8 @@ enum KeepSentinel {
     /// The whole tree, with no bound on entries or depth, because the one bound
     /// here fails closed: a walk that runs out of time, or cannot read part of the
     /// tree, or is cancelled, answers "kept".  `containsMarker` stays bounded for the trees where
-    /// that would hide every row.  Use this for a tree whose normal state is far
-    /// past that bound and that holds someone's marked work, one tree at a time.
+    /// that would hide every row.  Check each directory chosen for deletion
+    /// separately so a scan stays bounded.
     static func containsMarkerInWholeTree(url: URL,
                                           timeBudget: TimeInterval = 30,
                                           fileManager: FileManager = .default,

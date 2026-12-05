@@ -129,7 +129,7 @@ struct CleanPressure: Equatable, Sendable {
 
     /// Live pressure.  Kept deliberately cheap -- this runs on a timer and
     /// must never become a reason the machine is busy.
-    static func current() -> CleanPressure {
+    static func current() async -> CleanPressure {
         let reading = DiskSpace.current()
         let freeBytes = reading?.freeBytes ?? 0
         return CleanPressure(
@@ -137,7 +137,7 @@ struct CleanPressure: Equatable, Sendable {
             diskFreeKnown: reading != nil,
             swapUsedPercent: swapUsedPercent(),
             load1: currentLoad(),
-            cpuIdlePercent: currentCPUIdlePercent(),
+            cpuIdlePercent: await currentCPUIdlePercent(),
             kernelTaskPercent: currentKernelTaskPercent()
         )
     }
@@ -161,24 +161,32 @@ struct CleanPressure: Equatable, Sendable {
         return load[0]
     }
 
-    /// Idle percentage via `host_statistics`.  Same source the sampler uses
-    /// for CPU busy, read standalone so a regimen can run between ticks.
-    /// `nil` on failure, never 0.
-    static func currentCPUIdlePercent() -> Double? {
-        var info = host_cpu_load_info_data_t()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size
+    /// A short live sample so the boot-time average cannot hide current load.
+    static func currentCPUIdlePercent() async -> Double? {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        return await sampleCPUIdlePercent(
+            read: { SystemStats.cpuLoad(host: host) },
+            pause: { try await Task.sleep(for: .milliseconds(150)) }
         )
-        let result = withUnsafeMutablePointer(to: &info) { infoPtr in
-            infoPtr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { rebound in
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, rebound, &count)
-            }
+    }
+
+    static func sampleCPUIdlePercent(
+        read: () -> (idle: UInt64, total: UInt64)?,
+        pause: () async throws -> Void
+    ) async -> Double? {
+        guard let previous = read() else { return nil }
+        do {
+            try await pause()
+        } catch {
+            return nil
         }
-        guard result == KERN_SUCCESS else { return nil }
-        let ticks = info.cpu_ticks
-        let total = Double(ticks.0) + Double(ticks.1) + Double(ticks.2) + Double(ticks.3)
-        guard total > 0 else { return nil }
-        return 100.0 * Double(ticks.3) / total
+        guard let current = read(),
+              let busy = CpuMath.machinePercent(
+                idle: current.idle, total: current.total,
+                previousIdle: previous.idle, previousTotal: previous.total
+              ) else { return nil }
+        return 100 - busy
     }
 
     /// `kernel_task` CPU share, for diagnostics only.
