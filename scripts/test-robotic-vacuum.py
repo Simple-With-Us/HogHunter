@@ -3181,7 +3181,7 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
         rewritten and the banner goes out, so nothing in it can silence the
         banner for good.  That holds whatever the parse or the check raises,
         not only the errors json names: an integer too big for a float raises
-        OverflowError, and on Python 3.9 (launchd's) a deeply nested file
+        OverflowError, and on Python 3.9 (the Mac's system Python) a deeply nested file
         raises RecursionError."""
         import maintain
 
@@ -3260,7 +3260,7 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
         writer = Mock(side_effect=AssertionError("a suppressed banner wrote its marker"))
         where = Mock(side_effect=AssertionError("a suppressed banner looked up its marker"))
         with patch.object(maintain, "_wedge_banner_marker_state", reader), \
-             patch.object(maintain, "_claim_wedge_banner", writer), \
+             patch.object(maintain, "_record_wedge_banner", writer), \
              patch.object(maintain, "_wedge_banner_marker", where):
             for i, value in enumerate(("1", "yes", "true", "anything", " On ")):
                 marker = self.root / f"quiet{i}" / "watchdog-wedge-banner.json"
@@ -3283,8 +3283,8 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
 
     def test_every_could_not_check_line_is_followed_by_what_happened_to_the_banner(self):
         """Whatever the banner did, the next log line says so: posted, one
-        recorded too recently, turned off, not macOS, refused, unrecorded,
-        failed, or an outcome the log does not know."""
+        recorded too recently, turned off, not macOS, refused, posted but not
+        recorded, failed, or an outcome the log does not know."""
         import maintain
 
         could_not = "[hoghunter] watchdog could not check the alerts: the tick never finished its imports"
@@ -3294,7 +3294,8 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
             "suppressed": "watchdog posted no banner: HOGHUNTER_NO_NOTIFY turns banners off",
             "not_macos": "watchdog posted no banner: this is not macOS",
             "refused": "watchdog posted no banner: its marker is a link or not a plain file",
-            "unrecorded": "watchdog posted no banner: it could not record one in the Maintain data folder",
+            "posted_unrecorded": ("watchdog posted a banner saying the tick is stuck in its imports, but could "
+                                  "not record it in the Maintain data folder, so the next wedged tick may post another"),
             "failed: OSError: osascript exited 1": "watchdog banner failed: OSError: osascript exited 1",
             "something new": "watchdog banner gave an outcome this log does not know: 'something new'",
             "": "watchdog banner gave an outcome this log does not know: ''",
@@ -3345,11 +3346,12 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
         def boom(title, body):
             raise RuntimeError("osascript exploded")
 
-        # A post that fails after it was recorded is said, not raised, and waits out the six hours.
+        # A post that fails is said, not raised, and records nothing, so the next wedged tick tries again.
         self.assertEqual(self.banner(maintain, notifier=boom), "failed: RuntimeError: osascript exploded")
+        self.assertFalse(self.marker.parent.exists())
         self.clock[0] += 60
-        self.assertEqual(self.banner(maintain), "recent")
-        self.assertEqual(self.posted, [])
+        self.assertEqual(self.banner(maintain), "posted")
+        self.assertEqual(len(self.posted), 1)
 
         uncaught = []
         with self.wedged(maintain), patch.object(threading, "excepthook", uncaught.append):
@@ -3385,7 +3387,7 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
                     if worker.name == "hoghunter-watchdog-alerts":
                         worker.join(5)
         self.assertLess(elapsed, 2.0)
-        # The hung post was recorded before it started, so it still counts once it ends.
+        # The hung post is recorded once it ends, and the log says so then.
         self.assertIn("watchdog posted a banner", err.getvalue())
 
     def test_the_default_notifier_runs_osascript_with_an_argument_list_and_only_on_macos(self):
@@ -3418,7 +3420,8 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
 
     def test_a_banner_that_did_not_show_is_never_logged_as_posted(self):
         """osascript that times out, is missing or exits non-zero posted no
-        banner, so the outcome and the log say it failed.  Off macOS nothing is
+        banner, so the outcome and the log say it failed, and nothing is
+        recorded, so the next wedged tick tries again.  Off macOS nothing is
         recorded or posted at all."""
         import maintain
 
@@ -3435,6 +3438,7 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
             outcome = self.banner(maintain, notifier=notifier, marker=self.root / f"fails{i}" / "m.json")
             self.assertTrue(outcome.startswith(said), outcome)
             fake.assert_called_once()
+            self.assertFalse((self.root / f"fails{i}").exists(), outcome)
 
         with self.wedged(maintain):
             fake = Mock(return_value=subprocess.CompletedProcess(["osascript"], 1))
@@ -3446,11 +3450,13 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
         self.assertFalse((self.root / "linux").exists())
         self.assertEqual(self.posted, [])
 
-    def test_a_marker_that_cannot_be_written_or_is_not_a_plain_file_posts_nothing(self):
-        """When the banner cannot be recorded it is not posted: posting it would
-        repeat every tick, about every 20 minutes.  A link at the marker's path is
-        never followed, and a link or anything else that is not a plain file is
-        left as it is."""
+    def test_a_banner_that_cannot_be_recorded_still_goes_out_and_a_marker_that_is_not_a_file_posts_nothing(self):
+        """The banner is posted first and recorded only once it went out
+        (HH-262 review, the team's rule for saved data).  When it cannot be
+        recorded it still goes out, and the log says the next wedged tick may
+        post another: a wedge nobody hears about is the worse failure.  A link
+        at the marker's path is never followed, and a link or anything else
+        that is not a plain file is left as it is and posts nothing."""
         import maintain
 
         blocker = self.root / "Maintain"
@@ -3458,12 +3464,14 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
         unwritable = blocker / "watchdog-wedge-banner.json"
         for minutes in (0, 20, 40, 60):
             self.clock[0] = self.T0 + minutes * 60
-            self.assertEqual(self.banner(maintain, marker=unwritable), "unrecorded")
-        self.assertEqual(self.posted, [])
+            self.assertEqual(self.banner(maintain, marker=unwritable), "posted_unrecorded")
+        self.assertEqual(len(self.posted), 4)
         with self.wedged(maintain):
             log = self.watchdog(maintain, marker=unwritable)
-        self.assertIn("posted no banner: it could not record one", log)
-        self.assertEqual(self.posted, [])
+        self.assertIn("but could not record it in the Maintain data folder", log)
+        self.assertEqual(len(self.posted), 5)
+        self.assertTrue(blocker.is_file())
+        self.posted.clear()
 
         self.marker.parent.mkdir(parents=True)
         elsewhere = self.root / "elsewhere.json"
@@ -3485,6 +3493,71 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
         self.assertEqual(self.banner(maintain), "refused")
         self.assertTrue(self.marker.is_dir())
         self.assertEqual(self.posted, [])
+
+    def test_the_marker_is_left_readable_whatever_the_umask(self):
+        """HH-262 review (Kody): the process umask applies to the marker's
+        open.  The open still succeeds, but under a umask that masks the
+        owner's read bit the marker was left unreadable, the next tick read it
+        as due, and the six-hour limit did not hold.  Its mode is now set
+        after the open."""
+        import maintain
+
+        self.marker.parent.mkdir(parents=True)
+        for mask in (0o277, 0o377, 0o777):
+            self.clock[0] += 7 * 3600
+            old = os.umask(mask)
+            try:
+                self.assertEqual(self.banner(maintain), "posted", oct(mask))
+            finally:
+                os.umask(old)
+            self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600, oct(mask))
+            self.clock[0] += 60
+            self.assertEqual(self.banner(maintain), "recent", oct(mask))
+        self.assertEqual(len(self.posted), 3)
+
+    def test_a_record_removes_temporary_records_a_watchdog_exit_left_behind(self):
+        """HH-262 review (Kody): the watchdog stops a tick with os._exit,
+        which runs no cleanup, so a record it cut short left its temporary
+        file behind for good.  The next record removes those once they are an
+        hour old: only the names a record writes, only plain files, never
+        through a link.  A failed look for them never fails the record."""
+        import maintain
+
+        folder = self.marker.parent
+        folder.mkdir(parents=True)
+        two_hours_ago = time.time() - 2 * 3600
+        old_leftover = folder / f".{self.marker.name}.4242.deadbeef.tmp"
+        fresh_leftover = folder / f".{self.marker.name}.4243.cafef00d.tmp"
+        other_names = [
+            folder / f".{self.marker.name}.4244.deadbeef.tmp.bak",
+            folder / f".{self.marker.name}.x.deadbeef.tmp",
+            folder / f".{self.marker.name}.4245.DEADBEEF.tmp",
+            folder / ".other.json.4246.deadbeef.tmp",
+            folder / "partial-run.json.1c0465eaec4843ff817eb9f2d30ea4de.tmp",
+        ]
+        for path in [old_leftover, fresh_leftover, *other_names]:
+            path.write_text("{}", encoding="utf-8")
+        target = self.root / "kept-target.json"
+        target.write_text("keep", encoding="utf-8")
+        link = folder / f".{self.marker.name}.4247.0badf00d.tmp"
+        link.symlink_to(target)
+        for path in [old_leftover, target, *other_names]:
+            os.utime(path, (two_hours_ago, two_hours_ago))
+        os.utime(link, (two_hours_ago, two_hours_ago), follow_symlinks=False)
+
+        self.assertEqual(self.banner(maintain), "posted")
+        self.assertFalse(old_leftover.exists())
+        for path in [fresh_leftover, *other_names]:
+            self.assertTrue(path.exists(), path.name)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8")), {"posted_at": self.T0})
+
+        self.clock[0] += 7 * 3600
+        with patch.object(maintain.os, "scandir", side_effect=PermissionError(13, "sealed")):
+            self.assertEqual(self.banner(maintain), "posted")
+        self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8")), {"posted_at": self.clock[0]})
+        self.assertEqual(len(self.posted), 2)
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs mkfifo")
     def test_a_special_file_swapped_in_after_the_first_look_is_still_refused(self):

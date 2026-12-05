@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -124,9 +125,14 @@ _WEDGE_BANNER_LOG = {
     "recent": "watchdog posted no banner: one was recorded less than six hours ago",
     "suppressed": "watchdog posted no banner: HOGHUNTER_NO_NOTIFY turns banners off",
     "not_macos": "watchdog posted no banner: this is not macOS",
-    "unrecorded": "watchdog posted no banner: it could not record one in the Maintain data folder",
+    "posted_unrecorded": ("watchdog posted a banner saying the tick is stuck in its imports, but could not record "
+                          "it in the Maintain data folder, so the next wedged tick may post another"),
     "refused": "watchdog posted no banner: its marker is a link or not a plain file",
 }
+# A temporary record older than this was left by a watchdog exit that cut
+# its write short (`os._exit` runs no cleanup), and the next record removes
+# it.  A record takes milliseconds, so nothing live is ever this old.
+_WEDGE_BANNER_TEMP_STALE_SEC = 3600.0
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
@@ -178,8 +184,8 @@ def _wedge_banner_marker_state(marker: Path, now: float) -> str:
     file that cannot be read, that is not JSON, that nests too deep to parse,
     or whose time is not a number, is not finite or is too big for a float.
     A time ahead of the clock is due too.  Nothing in the file can then
-    silence the banner for good, because the claim that follows rewrites it.
-    A marker that cannot be rewritten still posts nothing."""
+    silence the banner for good, because the banner that goes out rewrites
+    it."""
     try:
         before = os.lstat(marker)
     except Exception:  # noqa: BLE001 -- no marker, or none that can be seen, is due
@@ -209,23 +215,55 @@ def _wedge_banner_marker_state(marker: Path, now: float) -> str:
             pass
 
 
-def _claim_wedge_banner(marker: Path, now: float) -> bool:
-    """Record a banner at `now`, before it is posted.
+def _prune_wedge_banner_temps(marker: Path) -> None:
+    """Remove temporary records a watchdog exit cut short.
+
+    Only names a record writes (`.<marker name>.<pid>.<8 hex>.tmp`) beside
+    the marker, only plain files, by a look that follows no link, and only
+    those untouched for `_WEDGE_BANNER_TEMP_STALE_SEC`.  The age is read
+    from the real clock, since it is compared with the files' own times.
+    Anything else is left alone, and nothing here can fail the record."""
+    pattern = re.compile(re.escape(f".{marker.name}.") + r"[0-9]+\.[0-9a-f]{8}\.tmp")
+    cutoff = time.time() - _WEDGE_BANNER_TEMP_STALE_SEC
+    try:
+        with os.scandir(marker.parent) as entries:
+            leftovers = [entry.path for entry in entries if pattern.fullmatch(entry.name)]
+    except (OSError, ValueError):
+        return
+    for path in leftovers:
+        try:
+            st = os.lstat(path)
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                os.unlink(path)
+        except (OSError, ValueError):
+            pass
+
+
+def _record_wedge_banner(marker: Path, now: float) -> bool:
+    """Record a banner that went out at `now`.
 
     The record goes to a new temporary file beside the marker, opened without
     following a link, and is renamed into place, so a reader sees the old
-    marker or the new one and never half of one.  The Maintain data folder is
-    created when it is missing.  False when the banner cannot be recorded, and
-    then none is posted: a banner that cannot be recorded would be posted
-    again by every tick."""
+    marker or the new one and never half of one.  Its mode is set with fchmod
+    as well as asked for at the open, because the process umask applies to
+    the open: under one that masks the owner's read bit the marker would be
+    left unreadable, read as due, and the six-hour limit would not hold
+    (HH-262 review).  The Maintain data folder is created when it is missing,
+    and leftovers of records a watchdog exit cut short are removed first.
+    False when the banner cannot be recorded."""
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
+    except (OSError, ValueError):
+        return False
+    _prune_wedge_banner_temps(marker)
+    try:
         temp = marker.with_name(f".{marker.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
     except (OSError, ValueError):
         return False
     try:
         try:
+            os.fchmod(fd, 0o600)
             payload = json.dumps({"posted_at": now}).encode("ascii")
             while payload:
                 payload = payload[os.write(fd, payload):]
@@ -245,13 +283,14 @@ def _wedge_banner(*, notifier=None, clock=None, marker=None, env=None, platform:
     """Post the banner for a tick wedged in its imports, at most once every
     `_WEDGE_BANNER_EVERY_SEC` across ticks, and say what happened.
 
-    Returns `suppressed`, `not_macos`, `recent`, `refused`, `unrecorded`,
-    `posted` or `failed: <error>`.  `posted` means the notifier returned, and the
-    default one returns only when osascript exited 0.  The banner is recorded
-    before it is posted, so a marker that cannot be written posts nothing
-    rather than a banner every tick, and a post that fails after it was
-    recorded waits out the six hours like one that went out; the log says
-    which.  Off macOS nothing is recorded or posted.  The notifier, the clock,
+    Returns `suppressed`, `not_macos`, `recent`, `refused`, `posted`,
+    `posted_unrecorded` or `failed: <error>`.  `posted` means the notifier
+    returned, and the default one returns only when osascript exited 0.  The
+    banner is posted first and recorded only once it went out, as the team's
+    rule for saved data asks (HH-262 review): a post that fails records
+    nothing, so the next wedged tick tries again, and a banner that went out
+    but cannot be recorded is `posted_unrecorded`, so the log says the next
+    wedged tick may post another.  Off macOS nothing is recorded or posted.  The notifier, the clock,
     the marker path, the environment and the platform can all be injected.
     The one test that takes every default points HOME at a temporary folder
     and replaces `subprocess.run`, so no test runs osascript or touches the
@@ -265,12 +304,12 @@ def _wedge_banner(*, notifier=None, clock=None, marker=None, env=None, platform:
     state = _wedge_banner_marker_state(path, now)
     if state != "due":
         return state
-    if not _claim_wedge_banner(path, now):
-        return "unrecorded"
     try:
         (_post_wedge_banner if notifier is None else notifier)(_WEDGE_BANNER_TITLE, _WEDGE_BANNER_BODY)
     except Exception as exc:  # noqa: BLE001 -- a banner must never break the barrier
         return f"failed: {type(exc).__name__}: {str(exc)[:200]}"
+    if not _record_wedge_banner(path, now):
+        return "posted_unrecorded"
     return "posted"
 
 
