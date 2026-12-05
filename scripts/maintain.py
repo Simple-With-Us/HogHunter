@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
+import subprocess
 import sys
 import threading
 import time
@@ -55,9 +57,10 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 # in the middle of its work.
 #
 # vacuum.config is a leaf module with no heavy imports, so importing it here
-# -- before the watchdog is armed -- is safe.  The heavier vacuum imports
-# still happen below, after the watchdog is up.
-from vacuum.config import TICK_WATCHDOG_SEC  # noqa: E402
+# -- before the watchdog is armed -- is safe.  The heavier vacuum imports
+# still happen below, after the watchdog is up.  The watchdog's own banner for
+# a tick wedged in those imports takes the Maintain data folder from it too.
+from vacuum.config import DEFAULT_DATA_DIR, TICK_WATCHDOG_SEC, expand_path  # noqa: E402
 
 # vacuum.lock is a leaf module too: standard library only, no vacuum imports.
 # The watchdog needs it because `os._exit` skips `finally` and `atexit`, so a
@@ -82,8 +85,196 @@ _WATCHDOG_ALERT_EVERY_SEC = 3600.0
 # import from the watchdog would wait on it forever.
 _WATCHDOG_ALERT_JOIN_SEC = 30.0
 
+# A tick that wedges inside its own vacuum imports never defines
+# `_check_alerts_now`, so its watchdog cannot run the alert check: the check
+# needs those modules, and an import from the watchdog would wait on the
+# tick's.  When the wedge is deterministic every tick wedges the same way, and
+# the log used to be the only place it showed (HH-262).  The watchdog then
+# posts one banner of its own, with the standard library alone.  Everything
+# it needs is defined here, above the arm, because nothing below the arm
+# exists while the tick is wedged.
+_WEDGE_BANNER_TITLE = "Hog Hunter"
+_WEDGE_BANNER_BODY = (
+    "The maintenance tick is stuck before it could check the disk alerts.\u00a0 "
+    "Hog Hunter keeps trying, and the maintain log says more."
+)
+# At most one such banner in this long, across ticks.  A wedged tick is
+# stopped after TICK_WATCHDOG_SEC and launchd starts the next one about five
+# minutes later, so without a limit a deterministic wedge would post a banner
+# about every 20 minutes.
+_WEDGE_BANNER_EVERY_SEC = 6 * 3600.0
+# The marker that carries that limit from one tick to the next, in the
+# Maintain data folder.  It holds the wall-clock time of the last banner.
+_WEDGE_BANNER_MARKER_NAME = "watchdog-wedge-banner.json"
+_WEDGE_BANNER_MARKER_MAX_BYTES = 4096
+# osascript gets this long, well inside the alert thread's join.
+_WEDGE_BANNER_POST_TIMEOUT_SEC = 10.0
+# The switch vacuum.alerts reads (`NO_NOTIFY_ENV`, `_FALSY`): any value but
+# empty, 0, false, no or off and no banner is posted.  vacuum.alerts imports
+# the store, so it cannot be imported before the watchdog is armed, and these
+# copies are held to it by test_the_no_notify_copy_matches_vacuum_alerts.
+_WEDGE_NO_NOTIFY_ENV = "HOGHUNTER_NO_NOTIFY"
+_WEDGE_NO_NOTIFY_FALSY = frozenset({"", "0", "false", "no", "off"})
+# One log line for each outcome of `_wedge_banner`.  It follows the line that
+# says the alert check could not run, once the banner returns.  A banner
+# that outlasts the alert thread's join writes it late, or never if the tick
+# exits first.  An outcome not listed here gets a line of its own too.
+_WEDGE_BANNER_LOG = {
+    "posted": "watchdog posted a banner saying the tick is stuck in its imports",
+    "recent": "watchdog posted no banner: one was recorded less than six hours ago",
+    "suppressed": "watchdog posted no banner: HOGHUNTER_NO_NOTIFY turns banners off",
+    "not_macos": "watchdog posted no banner: this is not macOS",
+    "unrecorded": "watchdog posted no banner: it could not record one in the Maintain data folder",
+    "refused": "watchdog posted no banner: its marker is a link or not a plain file",
+}
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
-def _watchdog_alerts(join_seconds: float = _WATCHDOG_ALERT_JOIN_SEC) -> None:
+
+def _wedge_banner_suppressed(env=None) -> bool:
+    """True when HOGHUNTER_NO_NOTIFY asks for no banners, read exactly as
+    vacuum.alerts.notifications_suppressed reads it."""
+    env = os.environ if env is None else env
+    return env.get(_WEDGE_NO_NOTIFY_ENV, "").strip().lower() not in _WEDGE_NO_NOTIFY_FALSY
+
+
+def _wedge_banner_marker() -> Path:
+    """Where the watchdog records its last wedge banner: the Maintain data folder."""
+    return expand_path(DEFAULT_DATA_DIR) / _WEDGE_BANNER_MARKER_NAME
+
+
+def _post_wedge_banner(title: str, body: str, *, run=None, platform: str | None = None) -> None:
+    """Post a macOS banner with osascript, as vacuum.alerts.notify_macos does.
+
+    Standard library only, an argument list and never a shell, and only on
+    macOS.  It raises when the banner was not posted (not macOS, osascript
+    missing, too slow or failing), so the caller says so in the log instead
+    of claiming a banner that never showed."""
+    if (sys.platform if platform is None else platform) != "darwin":
+        raise OSError("not macOS")
+    run = subprocess.run if run is None else run
+
+    def escaped(text: str) -> str:
+        return text.replace("\\", "\\\\").replace('"', '\\"')
+
+    script = f'display notification "{escaped(body)}" with title "{escaped(title)}"'
+    try:
+        result = run(["osascript", "-e", script], check=False, timeout=_WEDGE_BANNER_POST_TIMEOUT_SEC)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(f"osascript did not finish in {_WEDGE_BANNER_POST_TIMEOUT_SEC:.0f}s") from None
+    code = getattr(result, "returncode", 0)
+    if code:
+        raise OSError(f"osascript exited {code}")
+
+
+def _wedge_banner_marker_state(marker: Path, now: float) -> str:
+    """`recent` while the marker holds a banner recorded less than
+    `_WEDGE_BANNER_EVERY_SEC` ago, `refused` when something other than a
+    plain file sits at its path, and `due` otherwise.
+
+    A link is never followed: a link, a folder or anything else that is not a
+    plain file is refused and left alone.  Any error while a plain file is
+    opened, read, parsed or checked makes it due, whatever the error is: a
+    file that cannot be read, that is not JSON, that nests too deep to parse,
+    or whose time is not a number, is not finite or is too big for a float.
+    A time ahead of the clock is due too.  Nothing in the file can then
+    silence the banner for good, because the claim that follows rewrites it.
+    A marker that cannot be rewritten still posts nothing."""
+    try:
+        before = os.lstat(marker)
+    except Exception:  # noqa: BLE001 -- no marker, or none that can be seen, is due
+        return "due"
+    if not stat.S_ISREG(before.st_mode):
+        return "refused"
+    try:
+        fd = os.open(marker, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+    except Exception:  # noqa: BLE001 -- a marker that cannot be opened is not a recent banner
+        return "due"
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "refused"
+        data = os.read(fd, _WEDGE_BANNER_MARKER_MAX_BYTES + 1)
+        posted_at = json.loads(data.decode("utf-8"))["posted_at"]
+        if isinstance(posted_at, bool) or not isinstance(posted_at, (int, float)):
+            return "due"
+        # NaN and both infinities fail this range check, and an integer too big
+        # for a float raises OverflowError here, which the guard makes due.
+        return "recent" if 0 <= now - posted_at < _WEDGE_BANNER_EVERY_SEC else "due"
+    except Exception:  # noqa: BLE001 -- OverflowError and RecursionError too (HH-262 review)
+        return "due"
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _claim_wedge_banner(marker: Path, now: float) -> bool:
+    """Record a banner at `now`, before it is posted.
+
+    The record goes to a new temporary file beside the marker, opened without
+    following a link, and is renamed into place, so a reader sees the old
+    marker or the new one and never half of one.  The Maintain data folder is
+    created when it is missing.  False when the banner cannot be recorded, and
+    then none is posted: a banner that cannot be recorded would be posted
+    again by every tick."""
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        temp = marker.with_name(f".{marker.name}.{os.getpid()}.{os.urandom(4).hex()}.tmp")
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, 0o600)
+    except (OSError, ValueError):
+        return False
+    try:
+        try:
+            payload = json.dumps({"posted_at": now}).encode("ascii")
+            while payload:
+                payload = payload[os.write(fd, payload):]
+        finally:
+            os.close(fd)
+        os.replace(temp, marker)
+        return True
+    except (OSError, ValueError):
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
+        return False
+
+
+def _wedge_banner(*, notifier=None, clock=None, marker=None, env=None, platform: str | None = None) -> str:
+    """Post the banner for a tick wedged in its imports, at most once every
+    `_WEDGE_BANNER_EVERY_SEC` across ticks, and say what happened.
+
+    Returns `suppressed`, `not_macos`, `recent`, `refused`, `unrecorded`,
+    `posted` or `failed: <error>`.  `posted` means the notifier returned, and the
+    default one returns only when osascript exited 0.  The banner is recorded
+    before it is posted, so a marker that cannot be written posts nothing
+    rather than a banner every tick, and a post that fails after it was
+    recorded waits out the six hours like one that went out; the log says
+    which.  Off macOS nothing is recorded or posted.  The notifier, the clock,
+    the marker path, the environment and the platform can all be injected.
+    The one test that takes every default points HOME at a temporary folder
+    and replaces `subprocess.run`, so no test runs osascript or touches the
+    real data folder."""
+    if _wedge_banner_suppressed(env):
+        return "suppressed"
+    if (sys.platform if platform is None else platform) != "darwin":
+        return "not_macos"
+    now = (time.time if clock is None else clock)()
+    path = _wedge_banner_marker() if marker is None else Path(marker)
+    state = _wedge_banner_marker_state(path, now)
+    if state != "due":
+        return state
+    if not _claim_wedge_banner(path, now):
+        return "unrecorded"
+    try:
+        (_post_wedge_banner if notifier is None else notifier)(_WEDGE_BANNER_TITLE, _WEDGE_BANNER_BODY)
+    except Exception as exc:  # noqa: BLE001 -- a banner must never break the barrier
+        return f"failed: {type(exc).__name__}: {str(exc)[:200]}"
+    return "posted"
+
+
+def _watchdog_alerts(join_seconds: float = _WATCHDOG_ALERT_JOIN_SEC, banner=None) -> None:
     """Run the alert check without letting it hold up the watchdog.
 
     No failure may delay or break the watchdog: its one job is the lock
@@ -92,9 +283,14 @@ def _watchdog_alerts(join_seconds: float = _WATCHDOG_ALERT_JOIN_SEC) -> None:
     uses them as they are, so it never imports anything.  A watchdog that
     fires while those imports are still wedged finds it undefined, and cannot
     check the alerts then: the check needs those modules, and an import from
-    here would wait on the main thread's.  It writes that to the log, the one
-    case where a stopped tick still tells nobody (Known Limits in the HH-258
-    rollout).  Any other failure of the check is written to the log too."""
+    here would wait on the main thread's.  It writes that to the log and posts
+    a banner of its own instead, standard library only and at most once every
+    six hours across ticks (`_wedge_banner`, HH-262; `banner` stands in for it
+    in tests).  A second line says whether the banner went out, or why not,
+    once the banner returns: one still running when the join ends writes it
+    late, or never if the tick exits first.  The banner runs in the same bounded thread as the check, so it
+    cannot hold up the barrier either.  Any other failure of the check is
+    written to the log too."""
     def say(line: str) -> None:
         try:
             sys.stderr.write(line)
@@ -109,6 +305,16 @@ def _watchdog_alerts(join_seconds: float = _WATCHDOG_ALERT_JOIN_SEC) -> None:
         check = globals().get("_check_alerts_now")
         if check is None:
             say("[hoghunter] watchdog could not check the alerts: the tick never finished its imports\n")
+            try:
+                outcome = str((banner or _wedge_banner)())
+            except BaseException as exc:  # noqa: BLE001 -- observability must never break the barrier
+                outcome = f"failed: {type(exc).__name__}: {str(exc)[:200]}"
+            line = _WEDGE_BANNER_LOG.get(outcome)
+            if line is None and outcome.startswith("failed"):
+                line = f"watchdog banner {outcome[:300]}"
+            elif line is None:
+                line = f"watchdog banner gave an outcome this log does not know: {outcome[:200]!r}"
+            say(f"[hoghunter] {line}\n")
             return
         try:
             check()
