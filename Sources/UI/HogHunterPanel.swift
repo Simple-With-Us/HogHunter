@@ -374,14 +374,15 @@ struct HogHunterPanel: View {
     }
 
     private var activityContent: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        let issues = store.flaggedIssues
+        return VStack(alignment: .leading, spacing: 9) {
             // The quick view's card caps at three.  Every flagged issue is
             // listed here, with the same per-issue actions, so View-all lands
             // on the whole set rather than on a tab that hides them.
-            if !store.flaggedIssues.isEmpty {
+            if !issues.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     HHSectionHeader("Flagged Issues")
-                    ForEach(store.flaggedIssues) { issue in
+                    ForEach(issues) { issue in
                         flaggedIssueRow(issue)
                     }
                 }
@@ -729,12 +730,15 @@ struct HogHunterPanel: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(issue.title)
                     .font(.system(size: 9.5, weight: .semibold))
-                    .lineLimit(1)
+                    .lineLimit(isQuickView ? 1 : 2)
                 Text(issue.message)
                     .font(.system(size: 8.5))
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(isQuickView ? 2 : 3)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("\(issue.title), \(issue.message)")
+            .help("\(issue.title)\n\(issue.message)")
 
             Spacer(minLength: 4)
 
@@ -745,8 +749,24 @@ struct HogHunterPanel: View {
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
                 .font(.system(size: 8.5))
+                .accessibilityLabel(issueActionLabel(action, for: issue))
+                .accessibilityHint(issue.message)
             }
         }
+    }
+
+    private func issueActionLabel(_ action: String, for issue: FlaggedIssue) -> String {
+        if action == "Quit", let row = quitTarget(for: issue) {
+            return "Quit \(row.name), \(row.detail)"
+        }
+        if issue.id.hasPrefix("mac.drive.") {
+            return "\(action), \(issue.title), \(issue.message)"
+        }
+        return "\(action), \(issue.title), \(issue.host.rawValue)"
+    }
+
+    private func quitTarget(for issue: FlaggedIssue) -> HogRow? {
+        store.rows.first { $0.canQuit && CompanionFlaggedIssue.quitIssueID(forRow: $0.id) == issue.id }
     }
 
     private static func chipTone(_ priority: FlaggedPriority) -> ContrastChip.Tone {
@@ -772,9 +792,7 @@ struct HogHunterPanel: View {
         case "Retry":
             store.maintain.vpsStore.fetch(force: true)
         case "Quit":
-            if let hog = store.rows.first(where: { CompanionFlaggedIssue.quitIssueID(forRow: $0.id) == issue.id }) {
-                pendingQuit = hog
-            }
+            pendingQuit = quitTarget(for: issue)
         default:
             if isQuickView { HogActions.hidePanels() }
             DetachedWindowManager.shared.openActivity(store: store)
@@ -1721,6 +1739,7 @@ struct HogHunterPanel: View {
     }
 
     private var emptyMessage: String {
+        if store.isReadingHistory { return "Reading history…" }
         if !store.hasBaseline { return HHReadingText.measuring }
         if store.window == .now { return "Nothing heavy right now." }
         return "No history yet.\u{00A0} Leave Hog Hunter open to build it."
@@ -1761,8 +1780,8 @@ private struct MacSortDirectionButton: View {
                 )
         }
         .buttonStyle(.plain)
-        .help(ascending ? "Lowest first.\u{00A0} Click to show highest first." : "Highest first.\u{00A0} Click to show lowest first.")
-        .accessibilityLabel("Change Mac Sort Direction")
+        .help(ascending ? "Lowest First Among the Top \(HogStore.rowLimit)" : "Highest First Among the Top \(HogStore.rowLimit)")
+        .accessibilityLabel("Change Sort Direction for the Top \(HogStore.rowLimit) Mac Results")
         .accessibilityValue(ascending ? "Lowest First" : "Highest First")
     }
 }
@@ -1808,7 +1827,9 @@ private struct CompactActivityLists: View {
             }
             MacSortDirectionButton(ascending: $store.sortAscending)
         } rows: {
-            if store.rows.isEmpty {
+            if store.isReadingHistory {
+                emptyMessage("Reading history…")
+            } else if store.rows.isEmpty {
                 emptyMessage(store.hasBaseline ? "Nothing heavy in this reading." : HHReadingText.measuring)
             }
             ForEach(store.rows) { row in

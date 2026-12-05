@@ -63,14 +63,16 @@ extension CompanionModel {
             cleanerError = Self.notConnected
             return
         }
+        let connection = connectionID
         do {
             let report = try await CompanionConnection.fetchCleanReport(endpoint: endpoint, token: saved.token, useTLS: isUsingTLS(for: saved))
+            guard connection == connectionID, !Task.isCancelled else { return }
             applyCleanReport(report)
             if report.state == "scanning" {
-                await followScan(endpoint: endpoint, token: saved.token)
+                await followScan(endpoint: endpoint, mac: saved, connection: connection)
             }
         } catch {
-            reportCleanerFailure(error)
+            reportCleanerFailure(error, mac: saved, connection: connection)
         }
     }
 
@@ -78,10 +80,13 @@ extension CompanionModel {
     /// A Mac that no longer vouches for the scan (an older one, or the opt-in
     /// turned off) takes the scan on screen with it: it must not stay on
     /// screen to be cleaned from.
-    private func reportCleanerFailure(_ error: Error) {
-        if error is CancellationError || Task.isCancelled { return }
+    private func reportCleanerFailure(_ error: Error, mac: SavedMac, connection: UUID) {
+        guard connection == connectionID, !(error is CancellationError), !Task.isCancelled else { return }
         switch error as? CompanionClientError {
-        case .tooOld?, .forbidden?, .unauthorized?:
+        case .unauthorized?:
+            handleRejectedCredential(mac, connection: connection)
+            return
+        case .tooOld?, .forbidden?:
             resetCleaner()
         default:
             break
@@ -148,6 +153,7 @@ extension CompanionModel {
             cleanerError = Self.notConnected
             return
         }
+        let connection = connectionID
         isStartingScan = true
         do {
             let response = try await CompanionConnection.startCleanScan(
@@ -158,9 +164,11 @@ extension CompanionModel {
                 useTLS: isUsingTLS(for: saved),
                 depth: depth
             )
+            guard connection == connectionID else { return }
             isStartingScan = false
+            guard !Task.isCancelled else { return }
             if response.status == "scanning" {
-                await followScan(endpoint: endpoint, token: saved.token)
+                await followScan(endpoint: endpoint, mac: saved, connection: connection)
             } else if response.status == "busy" {
                 // Something is already scanning or cleaning.  Show it.
                 cleanerError = response.error
@@ -169,31 +177,35 @@ extension CompanionModel {
                 cleanerError = response.error ?? "The Mac did not start the scan."
             }
         } catch {
+            guard connection == connectionID else { return }
             isStartingScan = false
-            reportCleanerFailure(error)
+            reportCleanerFailure(error, mac: saved, connection: connection)
         }
     }
 
     /// Polls the report while the Mac scans.  A scan walks a lot of folders
     /// and can take a minute or two; the limit keeps a stuck Mac from holding
     /// the screen on a spinner for good.
-    private func followScan(endpoint: NWEndpoint, token: String) async {
+    private func followScan(endpoint: NWEndpoint, mac: SavedMac, connection: UUID) async {
         guard !isFollowingScan else { return }
         isFollowingScan = true
-        defer { isFollowingScan = false }
+        defer {
+            if connection == connectionID { isFollowingScan = false }
+        }
         let started = Date()
-        while !Task.isCancelled, Date().timeIntervalSince(started) < 10 * 60 {
+        while !Task.isCancelled, connection == connectionID, Date().timeIntervalSince(started) < 10 * 60 {
             do {
-                let report = try await CompanionConnection.fetchCleanReport(endpoint: endpoint, token: token, useTLS: isUsingTLS(for: saved))
+                let report = try await CompanionConnection.fetchCleanReport(endpoint: endpoint, token: mac.token, useTLS: isUsingTLS(for: mac))
+                guard connection == connectionID, !Task.isCancelled else { return }
                 applyCleanReport(report)
                 if report.state != "scanning" { return }
             } catch {
-                reportCleanerFailure(error)
+                reportCleanerFailure(error, mac: mac, connection: connection)
                 return
             }
             try? await Task.sleep(for: .milliseconds(1_200))
         }
-        if !Task.isCancelled, cleanReport?.state == "scanning" {
+        if !Task.isCancelled, connection == connectionID, cleanReport?.state == "scanning" {
             cleanerError = "The scan is taking a long time.\u{00A0} It keeps running on the Mac; come back to this screen to see it."
         }
     }
@@ -205,9 +217,12 @@ extension CompanionModel {
     func cleanSelection() async {
         guard !isCleaningSelection, let report = cleanReport, report.state == "ready",
               let scanId = report.scanId, !selectedCleanRefs.isEmpty else { return }
+        let connection = connectionID
         cleanerError = nil
         isCleaningSelection = true
-        defer { isCleaningSelection = false }
+        defer {
+            if connection == connectionID { isCleaningSelection = false }
+        }
         if isDemoMode {
             await demoClean(report: report)
             return
@@ -226,32 +241,43 @@ extension CompanionModel {
         // Poll the snapshot meanwhile so its progress shows.
         let progress = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 600_000_000)
-                await self?.refresh()
+                try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled, let self, self.connectionID == connection else { return }
+                await self.refresh()
             }
         }
         defer { progress.cancel() }
         do {
-            lastCleanResult = try await CompanionConnection.triggerClean(endpoint: endpoint, token: saved.token, request: request, useTLS: isUsingTLS(for: saved))
+            let result = try await CompanionConnection.triggerClean(endpoint: endpoint, token: saved.token, request: request, useTLS: isUsingTLS(for: saved))
+            guard connection == connectionID else { return }
+            lastCleanResult = result
             await refresh()
+        } catch CompanionClientError.unauthorized {
+            handleRejectedCredential(saved, connection: connection)
+            return
         } catch CompanionClientError.forbidden(let reason) {
+            guard connection == connectionID else { return }
             // Refused before anything ran: the scan and the person's ticks stand.
             cleanerError = reason
             return
         } catch CompanionClientError.rejected(let reason) {
+            guard connection == connectionID else { return }
             cleanerError = reason
             // The Mac may have dropped the scan (stale, busy).  Show what it holds.
             await refreshCleanReport()
             return
         } catch CompanionClientError.tooOld {
+            guard connection == connectionID else { return }
             // An older Mac has no choose-and-clean route; nothing ran.
             resetCleaner()
             cleanerError = CompanionClientError.tooOld.errorDescription
             return
         } catch {
+            guard connection == connectionID else { return }
             // The reply can be lost while the Mac keeps cleaning.  Look
             // before calling it a failure.
             await refresh()
+            guard connection == connectionID else { return }
             if snapshot?.cleanProgress?.isCleaning == true {
                 cleanerError = "Lost the connection while the Mac was cleaning.\u{00A0} It is still running; its progress shows here."
             } else {
@@ -260,6 +286,7 @@ extension CompanionModel {
         }
         // The Mac ran it (or may have): the scan is spent, what it listed is
         // gone or changing.  The refreshed report says idle and clears the ticks.
+        guard connection == connectionID else { return }
         await refreshCleanReport()
     }
 
@@ -286,16 +313,22 @@ extension CompanionModel {
     // MARK: - Demo mode
 
     private func demoScan() async {
+        let connection = connectionID
         isFollowingScan = true
-        defer { isFollowingScan = false }
+        defer {
+            if connection == connectionID { isFollowingScan = false }
+        }
         cleanReport = CompanionCleanReport(state: "scanning", scanId: "demo", tier: cleanTier, scanningCategory: "User Caches")
         try? await Task.sleep(for: .milliseconds(900))
+        guard connection == connectionID else { return }
         cleanReport?.scanningCategory = "Developer Junk"
         try? await Task.sleep(for: .milliseconds(900))
+        guard connection == connectionID else { return }
         applyCleanReport(Self.sampleCleanReport(state: "ready", tier: cleanTier, scanId: "demo-\(UUID().uuidString.prefix(6))"))
     }
 
     private func demoClean(report: CompanionCleanReport) async {
+        let connection = connectionID
         let bytes = selectedCleanBytes
         let count = selectedCleanItems.count
         demoSetCleanProgress(CompanionCleanProgress(
@@ -304,6 +337,7 @@ extension CompanionModel {
             snapshotName: nil, error: nil
         ))
         try? await Task.sleep(for: .milliseconds(800))
+        guard connection == connectionID else { return }
         demoSetCleanProgress(CompanionCleanProgress(
             isCleaning: false, phase: "completed", progress: 1.0,
             statusText: "Clean complete: Reclaimed \(iPhoneStorage.format(bytes: bytes))",

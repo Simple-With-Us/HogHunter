@@ -34,9 +34,10 @@ The audited legacy cron had no writer lock.  Wrap both commands with one `flock
 on `/root/.vps-storage-watch/collector.lock` when integrating it.
 Register any deployed helper in the fleet process inventory and its owner note.
 
-Each directory scan has an eight second deadline and stays on one filesystem.
-Failed or inaccessible measurements are omitted, preserving an honest gap in
-history.  The Mac records source timestamps, so fetching the same snapshot twice
+Directory measurement stays on one filesystem and has a 16-second budget for
+the whole pass, with an eight-second ceiling per probe.  Timed-out, inaccessible
+and skipped measurements are omitted, preserving a gap in history.  Tools,
+processes and workloads share one allowlisted Docker inventory for the snapshot.  The Mac records source timestamps, so fetching the same snapshot twice
 does not create fresh history.  Real 24-hour changes require a baseline collected
 by the server or Mac; absent baselines are intentionally unavailable.  New
 directory observations persist atomically in the separate

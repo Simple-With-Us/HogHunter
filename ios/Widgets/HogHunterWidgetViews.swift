@@ -458,6 +458,10 @@ struct HogHunterSmallWidgetView: View {
                         .font(.caption.weight(.bold))
                         .lineLimit(1)
                     Spacer(minLength: 0)
+                    Text(snap.sampledAt, style: .relative)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
                 // CPU
@@ -530,6 +534,11 @@ struct HogHunterMediumWidgetView: View {
                             .foregroundStyle(Color.accentColor)
                         Text(snap.hostName)
                             .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text(snap.sampledAt, style: .relative)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
 

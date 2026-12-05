@@ -16,7 +16,6 @@ final class HogStore: ObservableObject {
     // MARK: - Published state
 
     @Published private(set) var pulse = MachinePulse.empty
-    @Published private(set) var rows: [HogRow] = []
     @Published private(set) var recentCpuPercents: [Double] = []
     @Published private(set) var cpuMinuteHistory = CpuMinuteHistory()
     @Published private(set) var hasBaseline = false
@@ -28,10 +27,6 @@ final class HogStore: ObservableObject {
     /// A neutral summary of what a quit actually did, which is often not an
     /// error at all ("Quit 1, skipped Safari is a system process.").
     @Published var lastNotice: String?
-    /// The history database's own last failure, kept apart so a history tick
-    /// cannot wipe a quit or sample message, and so a recovered database
-    /// clears its own stale string.
-    @Published private(set) var historyError: String?
     /// Only `toggleLoginItem` writes this, so Settings can show it beside the
     /// toggle it actually belongs to.
     @Published private(set) var loginItemError: String?
@@ -59,8 +54,7 @@ final class HogStore: ObservableObject {
 
     private var visiblePanelTokens = Set<UUID>()
 
-    /// Set by the panel.  Metadata resolution beyond the menu bar's top hog and
-    /// all history aggregation are gated on this.
+    /// Set by the panel.  History also refreshes while iPhone sharing is on.
     @Published var panelVisible = false {
         didSet {
             guard panelVisible != oldValue else { return }
@@ -455,21 +449,49 @@ final class HogStore: ObservableObject {
     private var menuBarAppearanceObserver: NSKeyValueObservation?
 
     private var samples: [ProcessKey: ProcessSample] = [:]
-    private var liveRows: [HogRow] = []
-    private var historyRows: [HogRow] = []
-    /// The authoritative top rows by CPU and by Memory from the same sample,
-    /// window and grouping as `rows` (HH-255).  `rows` keeps the Mac's active
-    /// sort for older clients; these shortlists are what a current phone
-    /// ranks when the person picks CPU or Memory locally.
-    private var liveCPURows: [HogRow] = []
-    private var liveMemoryRows: [HogRow] = []
-    private var historyCPURows: [HogRow] = []
-    private var historyMemoryRows: [HogRow] = []
+    private struct ActivitySelection: Equatable {
+        var window: TimeWindow
+        var grouping: HogGrouping
+        var sort: HogSort
+        var ascending: Bool
+    }
 
-    /// The authoritative shortlists for the window currently on show.
-    private var companionCPURows: [HogRow] { window == .now ? liveCPURows : historyCPURows }
-    private var companionMemoryRows: [HogRow] { window == .now ? liveMemoryRows : historyMemoryRows }
-    private var coverage = HistoryStore.Coverage(tickCount: 0, sampledSeconds: 0, firstTimestamp: nil)
+    private struct RankedActivity {
+        var selection: ActivitySelection
+        var rows: [HogRow]
+        // Both companion shortlists use the same sample, window and grouping.
+        var cpuRows: [HogRow]
+        var memoryRows: [HogRow]
+    }
+
+    private struct HistoryActivity {
+        var rankings: RankedActivity
+        var coverage: HistoryStore.Coverage
+        var error: String?
+    }
+
+    @Published private var liveActivity: RankedActivity?
+    @Published private var historyActivity: HistoryActivity?
+
+    private var activitySelection: ActivitySelection {
+        ActivitySelection(window: window, grouping: grouping, sort: sort, ascending: sortAscending)
+    }
+
+    private var selectedHistory: HistoryActivity? {
+        guard historyActivity?.rankings.selection == activitySelection else { return nil }
+        return historyActivity
+    }
+
+    private var selectedActivity: RankedActivity? {
+        if window != .now { return selectedHistory?.rankings }
+        guard liveActivity?.selection == activitySelection else { return nil }
+        return liveActivity
+    }
+
+    var rows: [HogRow] { selectedActivity?.rows ?? [] }
+    var historyError: String? { selectedHistory?.error }
+    var isReadingHistory: Bool { window != .now && selectedHistory == nil }
+
     /// The full, untruncated snapshot from the last tick -- not display-sorted
     /// or cut to 25 -- so `currentTopHog` can find the true busiest row even
     /// when it would not have made the panel's own list.
@@ -482,7 +504,7 @@ final class HogStore: ObservableObject {
     /// Free space is a stat call, not a sample: once a minute is far more often
     /// than a human watches a disk fill up.
     private static let diskRefreshEvery = 20
-    private static let rowLimit = 25
+    static let rowLimit = 25
     /// How many runaway-CPU candidates Flagged Issues considers per sample.
     private static let runawayHogLimit = 3
 
@@ -706,17 +728,13 @@ final class HogStore: ObservableObject {
             bundleId: { [resolver] pid in resolver.bundleId(pid) }
         )
 
-        var groupKeyByProcess: [ProcessKey: String] = [:]
-        for group in groups {
-            for member in group.members { groupKeyByProcess[member.key] = group.key }
-        }
-
         lastProcesses = snapshot.processes
         lastGroups = groups
-        liveRows = buildLiveRows(snapshot.processes, groups: groups)
-        liveCPURows = buildLiveRows(snapshot.processes, groups: groups, order: .cpu, ascending: false, authoritative: true)
-        liveMemoryRows = buildLiveRows(snapshot.processes, groups: groups, order: .memory, ascending: false, authoritative: true)
-        if window == .now { rows = liveRows }
+        if window == .now {
+            rebuildLiveActivity()
+        } else if liveActivity != nil {
+            liveActivity = nil
+        }
 
         if alertsEnabled {
             alerts.evaluate(
@@ -728,6 +746,10 @@ final class HogStore: ObservableObject {
         }
 
         if tickIndex % Self.recordEvery == 0 {
+            var groupKeyByProcess: [ProcessKey: String] = [:]
+            for group in groups {
+                for member in group.members { groupKeyByProcess[member.key] = group.key }
+            }
             record(snapshot.processes, groupKeys: groupKeyByProcess, coreCount: snapshot.pulse.coreCount)
         }
         if ApplicationRunMode.current.allowsLiveProbes && (tickIndex % Self.diskRefreshEvery == 0 || diskSpace == nil) {
@@ -899,8 +921,13 @@ final class HogStore: ObservableObject {
 
     // MARK: - Live rows
 
-    private func buildLiveRows(_ processes: [ProcessSample], groups: [Grouping.Group]) -> [HogRow] {
-        buildLiveRows(processes, groups: groups, order: sort, ascending: sortAscending)
+    private func rebuildLiveActivity() {
+        liveActivity = RankedActivity(
+            selection: ActivitySelection(window: .now, grouping: grouping, sort: sort, ascending: sortAscending),
+            rows: buildLiveRows(lastProcesses, groups: lastGroups, order: sort, ascending: sortAscending),
+            cpuRows: buildLiveRows(lastProcesses, groups: lastGroups, order: .cpu, ascending: false, authoritative: true),
+            memoryRows: buildLiveRows(lastProcesses, groups: lastGroups, order: .memory, ascending: false, authoritative: true)
+        )
     }
 
     /// The top rows under one explicit order, descending unless asked.
@@ -1085,67 +1112,48 @@ final class HogStore: ObservableObject {
 
     private func choiceChanged() {
         if window == .now {
-            // A history error from Past Hour must not linger once the user is
-            // back looking at live rows.
-            historyError = nil
-            if !lastProcesses.isEmpty {
-                liveRows = buildLiveRows(lastProcesses, groups: lastGroups)
-                liveCPURows = buildLiveRows(lastProcesses, groups: lastGroups, order: .cpu, ascending: false, authoritative: true)
-                liveMemoryRows = buildLiveRows(lastProcesses, groups: lastGroups, order: .memory, ascending: false, authoritative: true)
-            }
-            rows = liveRows
-            publishCompanion()
+            rebuildLiveActivity()
         } else {
-            rows = historyRows
-            publishCompanion()
             refreshHistory()
         }
+        publishCompanion()
     }
 
     private func refreshHistory() {
-        guard let lookback = window.lookback, panelVisible else { return }
+        let selection = activitySelection
+        guard let lookback = selection.window.lookback, panelVisible || shareWithIPhone else { return }
         let history = self.history
-        let groupByApp = grouping == .apps
-        let sort = self.sort
-        let ascending = self.sortAscending
+        let groupByApp = selection.grouping == .apps
         let limit = Self.rowLimit
         let secondsPerTick = refreshInterval * Double(Self.recordEvery)
         queue.async {
             let aggregates = history.aggregates(
-                lookback: lookback, groupByApp: groupByApp, sort: sort, ascending: ascending, limit: limit
+                lookback: lookback, groupByApp: groupByApp, sort: selection.sort, ascending: selection.ascending, limit: limit
             )
-            // The phone's authoritative shortlists for this same window and
-            // grouping (HH-255): the top rows by CPU and by Memory, each
-            // descending, whatever the Mac's own sort happens to be.  The
-            // store memoizes every variant of the current recording, so
-            // these asks cost one window scan per recording, not one per
-            // refresh.
-            let cpuAggregates = history.aggregates(lookback: lookback, groupByApp: groupByApp, sort: .cpu)
-            let memoryAggregates = history.aggregates(lookback: lookback, groupByApp: groupByApp, sort: .memory)
+            let activityError = history.lastError
+            // The phone ranks independently from the Mac's displayed sort.
+            let cpuAggregates = history.aggregates(lookback: lookback, groupByApp: groupByApp, sort: .cpu, limit: limit)
+            let cpuError = history.lastError
+            let memoryAggregates = history.aggregates(lookback: lookback, groupByApp: groupByApp, sort: .memory, limit: limit)
+            let memoryError = history.lastError
             let coverage = history.coverage(lookback: lookback, secondsPerTick: secondsPerTick)
-            let error = history.lastError
+            let error = activityError ?? cpuError ?? memoryError ?? history.lastError
             DispatchQueue.main.async { [weak self] in
-                self?.applyHistory(aggregates, cpuAggregates: cpuAggregates, memoryAggregates: memoryAggregates, coverage: coverage, error: error)
+                guard let self, selection == self.activitySelection else { return }
+                // History rows have no live process keys and remain read-only.
+                self.historyActivity = HistoryActivity(
+                    rankings: RankedActivity(
+                        selection: selection,
+                        rows: aggregates.map { self.historyRow($0) },
+                        cpuRows: cpuAggregates.map { self.historyRow($0) },
+                        memoryRows: memoryAggregates.map { self.historyRow($0) }
+                    ),
+                    coverage: coverage,
+                    error: error
+                )
+                self.publishCompanion()
             }
         }
-    }
-
-    private func applyHistory(
-        _ aggregates: [HistoryStore.Aggregate],
-        cpuAggregates: [HistoryStore.Aggregate] = [],
-        memoryAggregates: [HistoryStore.Aggregate] = [],
-        coverage: HistoryStore.Coverage,
-        error: String?
-    ) {
-        self.coverage = coverage
-        historyError = error
-        // History rows carry no process keys, so the shortlists built from
-        // them stay read-only on the phone exactly like the displayed rows.
-        historyCPURows = cpuAggregates.prefix(Self.rowLimit).map { historyRow($0) }
-        historyMemoryRows = memoryAggregates.prefix(Self.rowLimit).map { historyRow($0) }
-        historyRows = aggregates.prefix(Self.rowLimit).map { historyRow($0) }
-        if window != .now { rows = historyRows }
-        publishCompanion()
     }
 
     /// One history row.  Shared by the displayed rows and both authoritative
@@ -1198,12 +1206,13 @@ final class HogStore: ObservableObject {
 
     /// Current prioritized health and resource issues across Mac and configured remote server.
     var flaggedIssues: [FlaggedIssue] {
-        FlaggedIssueEvaluator.evaluate(
+        let vps = maintain.vpsStore
+        return FlaggedIssueEvaluator.evaluate(
             macStore: self,
-            vpsSnapshot: maintain.vpsStore.snapshot,
-            vpsError: maintain.vpsStore.errorMessage,
-            vpsConfigured: !maintain.vpsStore.configuredHost.isEmpty,
-            vpsStale: maintain.vpsStore.isStale,
+            vpsSnapshot: vps.snapshot,
+            vpsError: vps.lastReadError,
+            vpsConfigured: !vps.configuredHost.isEmpty,
+            vpsStale: vps.isStale,
             externalDrives: MountedDriveStore.shared.rows
         )
     }
@@ -1274,6 +1283,7 @@ final class HogStore: ObservableObject {
         // machine; repeating the per-core rule there reads as a correction to
         // a number nobody is looking at.
         if window == .now { return "Live snapshot." }
+        guard let coverage = selectedHistory?.coverage else { return "" }
         guard coverage.tickCount > 0 else {
             return "History starts when Hog Hunter is open.\u{00A0} Turn on Launch at Login in Settings for a full day."
         }
@@ -2739,6 +2749,7 @@ final class HogStore: ObservableObject {
                 self?.companionStatus = status
             }
         }
+        refreshHistory()
         publishCompanion()
         // First scan: capture the running bundle ids on main (the snapshot
         // builder's scanner runs them off-thread, so we have to grab the
@@ -2935,9 +2946,10 @@ final class HogStore: ObservableObject {
         // Actions resolve only against rows the phone was actually sent:
         // the active rows plus both authoritative shortlists (HH-255).
         // History rows carry no keys, so they stay unresolvable and read-only.
-        var advertised = rows
-        var seen = Set(rows.map(\.id))
-        for row in companionCPURows + companionMemoryRows where seen.insert(row.id).inserted {
+        let activity = selectedActivity
+        var advertised = activity?.rows ?? []
+        var seen = Set(advertised.map(\.id))
+        for row in (activity?.cpuRows ?? []) + (activity?.memoryRows ?? []) where seen.insert(row.id).inserted {
             advertised.append(row)
         }
         companionServer.update(snapshot: snapshots.plain, detailed: snapshots.detailed, targets: CompanionTargets.index(advertised))
@@ -2950,6 +2962,7 @@ final class HogStore: ObservableObject {
     func companionSnapshots(now: Date = Date()) -> (plain: CompanionSnapshot, detailed: CompanionSnapshot?) {
         let sampledAt = pulse.sampledAt == .distantPast ? Date() : pulse.sampledAt
         let networkScan = CompanionNetworkCache.shared.current
+        let activity = selectedActivity
         let snapshot = CompanionSnapshotBuilder.make(
             hostName: companionDisplayName,
             sampledAt: sampledAt,
@@ -2958,9 +2971,9 @@ final class HogStore: ObservableObject {
             grouping: grouping,
             scale: cpuScale,
             pulse: pulse,
-            rows: rows,
-            cpuRows: companionCPURows,
-            memoryRows: companionMemoryRows,
+            rows: activity?.rows ?? [],
+            cpuRows: activity?.cpuRows ?? [],
+            memoryRows: activity?.memoryRows ?? [],
             storage: CompanionSnapshotBuilder.currentStorageSummary(
                 drives: MountedDriveStore.shared.rows,
                 directories: directoryUsage.rows,
@@ -2997,15 +3010,7 @@ final class HogStore: ObservableObject {
         // plain snapshot keeps only the Mac's.  `lastReadError` rather than
         // `errorMessage`, so a failing server does not read as calm while a
         // retry is running.
-        let vps = maintain.vpsStore
-        let evaluated = FlaggedIssueEvaluator.evaluate(
-            macStore: self,
-            vpsSnapshot: vps.snapshot,
-            vpsError: vps.lastReadError,
-            vpsConfigured: !vps.configuredHost.isEmpty,
-            vpsStale: vps.isStale,
-            externalDrives: MountedDriveStore.shared.rows
-        )
+        let evaluated = flaggedIssues
         // The plain snapshot is what the shared code reads, and the shared code
         // cannot act, so its issues carry no actions.  Only the detailed one,
         // which goes to a phone's own token on a trusted link, offers them.

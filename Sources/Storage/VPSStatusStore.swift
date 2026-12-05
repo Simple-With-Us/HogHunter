@@ -24,6 +24,10 @@ private final class ResumeOnceBox: @unchecked Sendable {
 
 @MainActor
 final class VPSStatusStore: ObservableObject {
+    private enum FetchTrigger {
+        case onDemand, scheduled, forced
+    }
+
     typealias Fetcher = @Sendable (_ host: String) async throws -> VPSStatusSnapshot
     /// A live CPU read between full snapshots: cheap enough to run on the
     /// Mac sampler's own beat, where the full snapshot is a file the server
@@ -174,7 +178,7 @@ final class VPSStatusStore: ObservableObject {
         }
         let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.fetch(force: false)
+                self?.pollSnapshot()
             }
         }
         t.tolerance = 10
@@ -263,6 +267,16 @@ final class VPSStatusStore: ObservableObject {
     }
 
     func fetch(force: Bool = false) {
+        fetchSnapshot(force ? .forced : .onDemand)
+    }
+
+    /// The minute timer owns its cadence.  The previous read completed
+    /// after its tick, so its completion time cannot gate the next tick.
+    func pollSnapshot() {
+        fetchSnapshot(.scheduled)
+    }
+
+    private func fetchSnapshot(_ trigger: FetchTrigger) {
         let host = configuredHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty else {
             errorMessage = "No remote server configured."
@@ -271,11 +285,11 @@ final class VPSStatusStore: ObservableObject {
         }
 
         if isLoading {
-            if force { hasQueuedForcedFetch = true }
+            if trigger == .forced { hasQueuedForcedFetch = true }
             return
         }
 
-        if !force, let last = lastFetchDate, Date().timeIntervalSince(last) < 60 {
+        if trigger == .onDemand, let last = lastFetchDate, Date().timeIntervalSince(last) < 60 {
             return
         }
 

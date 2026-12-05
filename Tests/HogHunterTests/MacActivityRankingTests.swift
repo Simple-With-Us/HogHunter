@@ -40,6 +40,78 @@ final class MacActivityRankingTests: XCTestCase {
     }
 
     @MainActor
+    func testClosedPanelSharesHistoryForTheCurrentSelection() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mac-activity-history-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let historyURL = directory.appendingPathComponent("history.sqlite")
+        let seed = HistoryStore(url: historyURL)
+        let now = Date()
+        let recent = [
+            process(1, name: "Recent CPU", cpu: 90, memory: 2_000_000),
+            process(2, name: "Recent Memory", cpu: 20, memory: 3_000_000),
+        ]
+        let older = process(3, name: "Older", cpu: 40, memory: 4_000_000)
+        seed.record(samples: recent, groupKey: { $0.name }, bundleId: { _ in nil }, coreCount: 8, at: now)
+        seed.record(samples: [older], groupKey: { $0.name }, bundleId: { _ in nil }, coreCount: 8,
+                    at: now.addingTimeInterval(-2 * 3_600))
+        XCTAssertNil(seed.lastError)
+
+        let suite = "mac-activity-history-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: "shareWithIPhone")
+        let infisical = IsolatedInfisical.make()
+        let store = HogStore(
+            historyURL: historyURL,
+            defaults: defaults,
+            infisical: infisical,
+            cleanupHistory: CleanupHistoryStore(inMemory: true),
+            maintain: MaintainStore(supportDirectory: directory, repoRoot: directory, launcher: { _ in true }, infisical: infisical),
+            startImmediately: false
+        )
+        XCTAssertTrue(store.shareWithIPhone)
+        XCTAssertFalse(store.panelVisible)
+
+        store.window = .hour
+        store.grouping = .processes
+        try await waitForHistory(store)
+        let hour = store.companionSnapshots().plain
+        XCTAssertEqual(hour.window, TimeWindow.hour.rawValue)
+        XCTAssertEqual(hour.grouping, HogGrouping.processes.rawValue)
+        XCTAssertEqual(hour.rows.map(\.id), ["h-90001-1", "h-90002-1"])
+        XCTAssertEqual(hour.memoryRows?.map(\.name), ["Recent Memory", "Recent CPU"])
+
+        store.window = .day
+        store.grouping = .apps
+        store.sort = .memory
+        store.sortAscending = true
+        let pending = store.companionSnapshots().plain
+        XCTAssertEqual(pending.window, TimeWindow.day.rawValue)
+        XCTAssertEqual(pending.grouping, HogGrouping.apps.rawValue)
+        XCTAssertTrue(pending.advertisedRows.isEmpty, "the previous result cannot appear under the new selection")
+        XCTAssertTrue(store.rows.isEmpty)
+
+        try await waitForHistory(store)
+        let day = store.companionSnapshots().plain
+        XCTAssertEqual(day.rows.map(\.id), ["h-Recent CPU", "h-Recent Memory", "h-Older"])
+        XCTAssertEqual(day.cpuRows?.map(\.name), ["Recent CPU", "Older", "Recent Memory"])
+        XCTAssertEqual(day.memoryRows?.map(\.name), ["Older", "Recent Memory", "Recent CPU"])
+        XCTAssertTrue(day.advertisedRows.allSatisfy { !$0.canQuit })
+        XCTAssertFalse(store.panelVisible)
+    }
+
+    @MainActor
+    private func waitForHistory(_ store: HogStore) async throws {
+        for _ in 0..<200 {
+            if !store.isReadingHistory { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("History did not finish loading")
+    }
+
+    @MainActor
     func testCurrentTopHogUsesFullSnapshotAcrossGroupingAndActivityChoices() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("mac-activity-tests-\(UUID().uuidString)", isDirectory: true)

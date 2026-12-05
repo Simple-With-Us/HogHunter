@@ -79,6 +79,8 @@ CONTAINER_TOOLS = {
 INTERPRETED_TOOLS = {'claude', 'muse', 'minimax', 'fleet-cli', 'fleet-listener', 'recall'}
 
 DIRECTORIES = ('Code', 'apps/lanes', '.claude', '.codex', '.config/muse', '.minimax', '.minimax-code', '.npm', '.cache')
+DIRECTORY_PROBE_TIMEOUT = 8.0
+DIRECTORY_PASS_BUDGET = 16.0
 
 
 def apps_root_children(apps_root):
@@ -149,11 +151,13 @@ def installed_command(command, home=None):
         return False
 
 
-def container_inventory(run=subprocess.run):
+def docker_observation(run=subprocess.run):
+    return POLICY.coolify_containers(run) if POLICY else None
+
+
+def container_inventory(run=subprocess.run, *, observe=None):
     """Allowlisted Docker metadata only; never full Config/Env/Args inspection."""
-    if POLICY is None:
-        return None
-    rows = POLICY.coolify_containers(run)
+    rows = docker_observation(run) if observe is None else observe()
     if rows is None:
         return None
     return [{'container': row['container'], 'names': list(dict.fromkeys(
@@ -188,7 +192,7 @@ def container_tool_counts(containers):
     return counts
 
 
-def tool_statuses(inventory, complete, which=shutil.which, installed=installed_command, containers=None):
+def tool_statuses(inventory, complete, which=shutil.which, installed=installed_command, containers=()):
     rows = []
     # Interpreted CLIs cannot be identified safely from executable identity alone.
     interpreted = any(names & {'node', 'nodejs', 'python', 'python3', 'bash', 'sh'} for names in inventory)
@@ -203,6 +207,9 @@ def tool_statuses(inventory, complete, which=shutil.which, installed=installed_c
             state = 'running'
             count = counts[ident]
             reason = f'{count} container' + ('' if count == 1 else 's')
+        elif containers is None and ident in CONTAINER_TOOLS.values():
+            state = 'unknown'
+            reason = 'the container list could not be read'
         elif not is_installed:
             # A tool that is not on this host cannot be running here, whatever
             # else is.  This answer does not depend on the process list.
@@ -273,12 +280,12 @@ def shellular_state(home, run=subprocess.run, proc=Path('/proc')):
     return 'unknown'
 
 
-def directory_bytes(path, run=subprocess.run):
+def directory_bytes(path, run=subprocess.run, *, timeout=DIRECTORY_PROBE_TIMEOUT):
     try:
         if not path.is_dir():
             return None
         result = run(['du', '-sx', '--block-size=1', '--', str(path)],
-                     capture_output=True, text=True, timeout=8, check=False)
+                     capture_output=True, text=True, timeout=timeout, check=False)
         if result.returncode != 0:
             return None
         value = int(result.stdout.split()[0])
@@ -364,7 +371,7 @@ def _container_of(pid, identities, proc=Path('/proc')):
 
 
 def top_processes(proc=Path('/proc'), limit=PROCESS_LIMIT, sleep=time.sleep, elapsed=1.0,
-                  run=subprocess.run, monotonic=time.monotonic, owners=None):
+                  run=subprocess.run, monotonic=time.monotonic, owners=None, *, observe=None):
     """Balanced CPU/RSS/swap leaders, using measured time and stable identities."""
     first = _process_ticks(proc)
     boot = POLICY.boot_identity(proc) if POLICY else None
@@ -375,7 +382,8 @@ def top_processes(proc=Path('/proc'), limit=PROCESS_LIMIT, sleep=time.sleep, ela
     if duration <= 0 or duration > 10 or (POLICY and POLICY.boot_identity(proc) != boot):
         return []
     hz = os.sysconf('SC_CLK_TCK')
-    containers = POLICY.coolify_containers(run) if POLICY else None
+    containers = docker_observation(run) if observe is None else observe()
+    identities = {row['id']: row['container'] for row in (containers or [])}
     ancestors = POLICY.ancestor_pids(proc) if POLICY else set()
     rows = []
     for pid, (name, ticks, start_time) in second.items():
@@ -398,11 +406,13 @@ def top_processes(proc=Path('/proc'), limit=PROCESS_LIMIT, sleep=time.sleep, ela
             executable = Path(os.readlink(proc / str(pid) / 'exe')).name
         except OSError:
             executable = name
-        identities = {row['id']: row['container'] for row in (containers or [])}
+        resident = memory.get('resident_bytes')
+        if resident is None:
+            resident = _resident_bytes(pid, proc)
         rows.append(dict(pid=pid, name=executable, start_time=start_time, boot_id=boot,
                          owner=_owner_of(pid, proc), container=_container_of(pid, identities, proc),
                          cpu_percent=round(100.0 * (ticks - before[1]) / (hz * duration), 2),
-                         memory_bytes=memory.get('resident_bytes', _resident_bytes(pid, proc)),
+                         memory_bytes=resident,
                          swap_bytes=memory.get('swap_bytes'), nice=fields.get('nice') if fields else None,
                          allowed_actions=actions, protection_reason=reason))
     # CPU-only truncation concealed large idle resident/swap holders.  Retain
@@ -509,11 +519,11 @@ def cpu_limit_cores(entry):
     return cores if cores > 0 else None
 
 
-def coolify_resources(run=subprocess.run):
+def coolify_resources(run=subprocess.run, *, observe=None):
     """Safe container identity/state metadata, plus numeric Docker statistics."""
     if POLICY is None:
         return None
-    inspected = POLICY.coolify_containers(run)
+    inspected = docker_observation(run) if observe is None else observe()
     if inspected is None:
         return None
     stats = {}
@@ -729,7 +739,50 @@ def storage_baseline(diagnostics, state, host):
         blobs['baseline_status'] = 'unavailable'
 
 
-def supplement(snapshot, home, measure=directory_bytes, inventory=None, services=service_state, shellular=shellular_state, extra_volume=Path('/mnt/fleet-extra'), statvfs_func=os.statvfs, ismount_func=os.path.ismount, containers=None, processes=None, coolify=None, collect_live=False, pressure=None, storage=None):
+def collect_directories(snapshot, home, measure, monotonic):
+    deadline = monotonic() + DIRECTORY_PASS_BUDGET
+    directories = {row['path']: row for row in snapshot.get('largest_dirs', [])}
+    # Fixed roots come first.  A child already listed there is measured
+    # once, even when its measurement fails.
+    paths = dict.fromkeys([home / relative for relative in DIRECTORIES] + apps_root_children(home / 'apps'))
+    for path in paths:
+        key = str(path)
+        directories.pop(key, None)
+        remaining = deadline - monotonic()
+        if remaining > 0:
+            size = measure(path, timeout=min(DIRECTORY_PROBE_TIMEOUT, remaining))
+            if size is not None:
+                directories[key] = dict(path=key, bytes=size)
+    return list(directories.values())
+
+
+def collect_tool_statuses(home, inventory, containers, services, shellular):
+    names, complete = process_inventory() if inventory is None else inventory
+    rows = tool_statuses(names, complete, containers=containers)
+    for row in rows:
+        tool = row['id']
+        if tool in SERVICE_UNITS and row['state'] != 'running':
+            unit = SERVICE_UNITS[tool]
+            state = services(unit)
+            # A stopped host unit leaves a possible Docker deployment unaccounted for.
+            container_unknown = containers is None and tool in CONTAINER_TOOLS.values()
+            if state == 'running' or (state is not None and not container_unknown):
+                row['state'] = state
+                row['count'] = 1 if state == 'running' else 0
+                row['reason'] = f'{unit} is {state}'
+        if tool == 'shellular':
+            state = shellular(home)
+            if state in {'running', 'stopped'} or row['state'] not in {'running', 'stopped'}:
+                row['state'] = state
+                row['count'] = 1 if state == 'running' else 0
+                row['reason'] = f'shellular manager says {state}'
+    return rows
+
+
+def supplement(snapshot, home, measure=directory_bytes, inventory=None, services=service_state,
+               shellular=shellular_state, extra_volume=Path('/mnt/fleet-extra'), statvfs_func=os.statvfs,
+               ismount_func=os.path.ismount, containers=None, processes=None, coolify=None, collect_live=False,
+               pressure=None, storage=None, *, monotonic=time.monotonic):
     result = dict(snapshot)
     devices = dict(snapshot.get('devices', {}))
     if extra_volume and ismount_func(str(extra_volume)):
@@ -748,74 +801,43 @@ def supplement(snapshot, home, measure=directory_bytes, inventory=None, services
         except OSError:
             pass
     result['devices'] = devices
-    directories = {row['path']: row for row in snapshot.get('largest_dirs', [])}
-    attempted = set()
-    for relative in DIRECTORIES:
-        path = home / relative
-        directories.pop(str(path), None)
-        attempted.add(str(path))
-        size = measure(path)
-        if size is not None:
-            directories[str(path)] = dict(path=str(path), bytes=size)
-    # One row per top-level child of the apps root (lanes, runtime,
-    # cli-state, cli, scratch, and any tree added later), so the storage
-    # view shows where the apps root's space actually sits instead of only
-    # the lanes.  A child already attempted above is not measured twice,
-    # even when that measurement failed.
-    for path in apps_root_children(home / 'apps'):
-        if str(path) in attempted:
-            continue
-        directories.pop(str(path), None)
-        size = measure(path)
-        if size is not None:
-            directories[str(path)] = dict(path=str(path), bytes=size)
-    result['largest_dirs'] = list(directories.values())
-    names, complete = process_inventory() if inventory is None else inventory
-    if containers is None and collect_live:
-        containers = container_inventory()
-    rows = tool_statuses(names, complete, containers=containers)
-    for row in rows:
-        if row['id'] in SERVICE_UNITS and row['state'] != 'running':
-            state = services(SERVICE_UNITS[row['id']])
-            if state is not None:
-                row['state'] = state
-                row['count'] = 1 if state == 'running' else 0
-                row['reason'] = f'{SERVICE_UNITS[row["id"]]} is {state}'
-    for row in rows:
-        if row['id'] == 'shellular':
-            state = shellular(home)
-            if state in {'running', 'stopped'} or row['state'] not in {'running', 'stopped'}:
-                row['state'] = state
-                row['count'] = 1 if state == 'running' else 0
-                row['reason'] = f'shellular manager says {state}'
-    result['tool_statuses'] = rows
     if collect_live:
-        # The CPU tick window sleeps and the docker reads wait on the daemon;
-        # neither needs the other, so they overlap and a slow daemon no longer
-        # adds its time on top of the tick window.  Each keeps its own timeouts.
+        # The CPU tick window overlaps Docker metadata collection.  Tools,
+        # processes and workloads share that observation for this snapshot.
+        # Usage stats and storage diagnostics still measure separate values.
         # Each section is also guarded on its own:  a failed collector omits
         # only its key (and says so on stderr) instead of aborting the whole
         # enriched write, which used to leave the base watch's processes-less
         # staging content unpublished-or-partial for whole cycles.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            observe = None
+            if containers is None or processes is None or coolify is None:
+                observe = pool.submit(docker_observation).result
             futures = {
                 'storage_diagnostics': pool.submit(storage_diagnostics if storage is None else storage),
                 'memory_pressure': pool.submit(memory_pressure if pressure is None else pressure),
-                'processes': pool.submit(top_processes if processes is None else processes),
-                'coolify': pool.submit(coolify_resources if coolify is None else coolify),
+                'processes': pool.submit(processes) if processes is not None else pool.submit(top_processes, observe=observe),
+                'coolify': pool.submit(coolify) if coolify is not None else pool.submit(coolify_resources, observe=observe),
             }
+            result['largest_dirs'] = collect_directories(snapshot, home, measure, monotonic)
+            if containers is None:
+                containers = container_inventory(observe=observe)
+            result['tool_statuses'] = collect_tool_statuses(home, inventory, containers, services, shellular)
             for key, future in futures.items():
                 try:
                     result[key] = future.result()
                 except Exception as error:
                     print(f'vps-status-supplement: {key} collection failed: {error}', file=sys.stderr)
                     result.pop(key, None)
-    elif processes is not None:
-        result['processes'] = processes()
-    elif coolify is not None:
-        result['coolify'] = coolify()
-    if not collect_live and pressure is not None:
-        result['memory_pressure'] = pressure()
+    else:
+        result['largest_dirs'] = collect_directories(snapshot, home, measure, monotonic)
+        result['tool_statuses'] = collect_tool_statuses(home, inventory, containers or (), services, shellular)
+        if processes is not None:
+            result['processes'] = processes()
+        elif coolify is not None:
+            result['coolify'] = coolify()
+        if pressure is not None:
+            result['memory_pressure'] = pressure()
     return result
 
 

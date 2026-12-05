@@ -1,5 +1,6 @@
 import importlib.util
 import datetime
+from functools import partial
 import pwd
 import json
 import os
@@ -29,7 +30,7 @@ class SupplementTests(unittest.TestCase):
             self.assertTrue(complete)
 
     def test_shellular_helper_failure_preserves_verified_service_state(self):
-        output = module.supplement({}, Path('/fixture'), lambda _: None, ([], True),
+        output = module.supplement({}, Path('/fixture'), lambda _, *, timeout: None, ([], True),
                                    lambda _: 'running', lambda _: 'unknown')
         row = next(row for row in output['tool_statuses'] if row['id'] == 'shellular')
         self.assertEqual(row['state'], 'running')
@@ -38,7 +39,7 @@ class SupplementTests(unittest.TestCase):
     def test_preserves_existing_database_device_and_source_timestamp(self):
         source = dict(generated_at='2026-01-01T00:00:00Z', host='fixture',
                       devices={'root': {'free_bytes': 123}}, app_dbs={'app': 456})
-        output = module.supplement(source, Path('/fixture'), lambda _: 100, ([], True), lambda _: None, lambda _: 'unknown',
+        output = module.supplement(source, Path('/fixture'), lambda _, *, timeout: 100, ([], True), lambda _: None, lambda _: 'unknown',
                                    ismount_func=lambda _: False)
         for key in source:
             self.assertEqual(output[key], source[key])
@@ -57,7 +58,7 @@ class SupplementTests(unittest.TestCase):
                 (apps / name).mkdir(parents=True)
                 sizes[str(apps / name)] = size
             (apps / 'a-file').write_text('not a directory')
-            output = module.supplement({}, home, lambda path: sizes.get(str(path)), ([], True),
+            output = module.supplement({}, home, lambda path, **_: sizes.get(str(path)), ([], True),
                                        lambda _: None, lambda _: 'unknown', ismount_func=lambda _: False)
             rows = {row['path']: row['bytes'] for row in output['largest_dirs']}
             for path, size in sizes.items():
@@ -72,7 +73,7 @@ class SupplementTests(unittest.TestCase):
             (home / 'apps' / 'lanes').mkdir(parents=True)
             (home / 'apps' / 'runtime').mkdir(parents=True)
 
-            def measure(path):
+            def measure(path, **_):
                 return None if path.name == 'runtime' else 7
 
             output = module.supplement({}, home, measure, ([], True),
@@ -90,7 +91,7 @@ class SupplementTests(unittest.TestCase):
             (home / 'apps' / 'lanes').mkdir(parents=True)
             calls = []
 
-            def measure(path):
+            def measure(path, **_):
                 calls.append(str(path))
                 return None
 
@@ -101,12 +102,46 @@ class SupplementTests(unittest.TestCase):
     def test_a_missing_apps_root_adds_no_rows_and_no_error(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
-            output = module.supplement({}, home, lambda _: 100, ([], True),
+            output = module.supplement({}, home, lambda _, *, timeout: 100, ([], True),
                                        lambda _: None, lambda _: 'unknown', ismount_func=lambda _: False)
             paths = [row['path'] for row in output['largest_dirs']]
             self.assertIn(str(home / 'apps' / 'lanes'), paths)
             self.assertEqual([path for path in paths if path.startswith(str(home / 'apps'))],
                              [str(home / 'apps' / 'lanes')])
+
+    def test_directory_budget_limits_all_probes_and_keeps_other_sections(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            paths = [home / name for name in ('Code', 'apps/lanes', '.claude', '.codex', 'apps/runtime')]
+            for path in paths:
+                path.mkdir(parents=True)
+            source = dict(cpu={'pct': 12}, largest_dirs=[dict(path=str(path), bytes=999) for path in paths])
+            now = 0.0
+            calls = []
+
+            def run(args, *, timeout, **_):
+                nonlocal now
+                path = Path(args[-1])
+                calls.append((path, timeout))
+                if path == paths[1]:
+                    now += 5.0
+                    return subprocess.CompletedProcess(args, 0, f'123 {path}', '')
+                now += timeout
+                raise subprocess.TimeoutExpired(args, timeout)
+
+            output = module.supplement(
+                source, home, partial(module.directory_bytes, run=run), ([], True),
+                lambda _: None, lambda _: 'unknown', ismount_func=lambda _: False,
+                containers=[], processes=lambda: [{'name': 'fixture'}], coolify=lambda: [],
+                collect_live=True, pressure=lambda: {'some_avg10': 0.5}, storage=lambda: {},
+                monotonic=lambda: now,
+            )
+            self.assertEqual(calls, [(paths[0], 8.0), (paths[1], 8.0), (paths[2], 3.0)])
+            self.assertEqual(now, 16.0)
+            self.assertEqual(output['largest_dirs'], [dict(path=str(paths[1]), bytes=123)])
+            self.assertEqual(output['cpu'], source['cpu'])
+            self.assertEqual(output['processes'], [{'name': 'fixture'}])
+            self.assertEqual(output['memory_pressure'], {'some_avg10': 0.5})
 
     def test_a_tool_that_is_not_installed_reads_as_absent_even_with_interpreters(self):
         """Nothing on this host can be running a tool the host does not have."""
@@ -144,7 +179,7 @@ class SupplementTests(unittest.TestCase):
             return subprocess.CompletedProcess(args, 0, cid if 'ps' in args else json.dumps(inspected), '')
 
         containers = module.container_inventory(docker)
-        output = module.supplement({}, Path('/fixture'), lambda _: None, ([{'python3'}], True),
+        output = module.supplement({}, Path('/fixture'), lambda _, *, timeout: None, ([{'python3'}], True),
                                    lambda _: None, lambda _: 'unknown', containers=containers)
         listener = next(row for row in output['tool_statuses'] if row['id'] == 'fleet-listener')
         self.assertEqual((listener['state'], listener['count'], listener['reason']), ('running', 1, '1 container'))
@@ -175,12 +210,34 @@ class SupplementTests(unittest.TestCase):
 
     def test_a_named_service_answers_for_an_interpreted_tool(self):
         source = dict(generated_at='2026-01-01T00:00:00Z', host='fixture', devices={})
-        output = module.supplement(source, Path('/fixture'), lambda _: None, ([{'python3'}], True),
+        output = module.supplement(source, Path('/fixture'), lambda _, *, timeout: None, ([{'python3'}], True),
                                    lambda unit: 'stopped' if unit.endswith('claude-remote-control.service') else None,
                                    lambda _: 'unknown')
         states = {row['id']: row for row in output['tool_statuses']}
         self.assertEqual(states['claude']['state'], 'stopped')
         self.assertIn('claude-remote-control.service', states['claude']['reason'])
+
+    def test_missing_docker_inventory_keeps_idle_service_results_inconclusive(self):
+        for containers, service_state, expected in (
+            (None, 'stopped', 'unknown'),
+            (None, None, 'unknown'),
+            (None, 'running', 'running'),
+            ([], 'stopped', 'stopped'),
+        ):
+            with self.subTest(containers=containers, service_state=service_state):
+                def services(unit):
+                    return 'stopped' if unit == 'claude-remote-control.service' else service_state
+
+                rows = module.collect_tool_statuses(
+                    Path('/fixture'), ([], True), containers, services, lambda _: 'unknown',
+                )
+                rows = {row['id']: row for row in rows}
+                for tool, unit in (('recall', 'fleet-recall.service'), ('fleet-listener', 'operator.service')):
+                    self.assertEqual(rows[tool]['state'], expected)
+                    self.assertEqual(rows[tool]['count'], int(expected == 'running'))
+                    reason = 'the container list could not be read' if expected == 'unknown' else f'{unit} is {expected}'
+                    self.assertEqual(rows[tool]['reason'], reason)
+                self.assertEqual(rows['claude']['state'], 'stopped')
 
     def test_top_processes_reports_a_cpu_share_without_reading_arguments(self):
         """The reading comes from tick counters and executable identity only."""
@@ -243,22 +300,26 @@ class SupplementTests(unittest.TestCase):
                 (path / 'stat').write_text(str(pid) + ' (worker) ' + ' '.join(tail))
                 (path / 'comm').write_text('worker')
                 (path / 'cgroup').write_text('0::/user.slice/session.scope')
-                (path / 'status').write_text(f'VmRSS: {rss} kB\nVmSwap: {swap} kB\n')
+                resident = f'VmRSS: {rss} kB\n' if rss is not None else ''
+                (path / 'status').write_text(f'{resident}VmSwap: {swap} kB\n')
                 if not (path / 'exe').is_symlink():
                     (path / 'exe').symlink_to('/usr/bin/worker')
             for pid in (21, 22, 23, 24):
                 write(pid)
             def advance(_):
                 write(21, ticks=100, rss=10, swap=10)
-                write(22, ticks=1, rss=1000, swap=10)
+                write(22, ticks=1, rss=None, swap=10)
                 write(23, ticks=1, rss=10, swap=1000)
                 write(24, ticks=10000, start=1001, rss=10000, swap=10000)
             times = iter([0, 1])
-            rows = module.top_processes(proc, limit=3, sleep=advance, monotonic=lambda: next(times),
-                                        owners=(pwd.getpwuid(os.getuid()).pw_name,),
-                                        run=lambda a, **_: subprocess.CompletedProcess(a, 0, '', ''))
+            with mock.patch.object(module, '_resident_bytes', return_value=1000 * 1024) as resident:
+                rows = module.top_processes(proc, limit=3, sleep=advance, monotonic=lambda: next(times),
+                                            owners=(pwd.getpwuid(os.getuid()).pw_name,),
+                                            run=lambda a, **_: subprocess.CompletedProcess(a, 0, '', ''))
+            resident.assert_called_once_with(22, proc)
             self.assertEqual({r['pid'] for r in rows}, {21, 22, 23})
             self.assertTrue(all(r['boot_id'] == boot and 'quit' in r['allowed_actions'] for r in rows))
+            self.assertEqual(next(r for r in rows if r['pid'] == 22)['memory_bytes'], 1000 * 1024)
             self.assertEqual(next(r for r in rows if r['pid'] == 23)['swap_bytes'], 1000 * 1024)
 
     def test_coolify_resources_reads_only_allowlisted_metadata_and_numeric_stats(self):
@@ -375,7 +436,7 @@ class SupplementTests(unittest.TestCase):
                 f_frsize = 4096
             source = dict(generated_at='2026-01-01T00:00:00Z', host='fixture',
                           devices={'root': {'mount': '/', 'free_bytes': 123}})
-            output = module.supplement(source, Path('/fixture'), lambda _: None, ([], True),
+            output = module.supplement(source, Path('/fixture'), lambda _, *, timeout: None, ([], True),
                                        lambda _: None, lambda _: 'unknown',
                                        extra_volume=extra_path, statvfs_func=lambda _: MockStatVFS(),
                                        ismount_func=lambda _: True)
@@ -391,14 +452,14 @@ class SupplementTests(unittest.TestCase):
             extra_path.mkdir(parents=True)
             source = dict(generated_at='2026-01-01T00:00:00Z', host='fixture',
                           devices={'root': {'mount': '/', 'free_bytes': 123}})
-            output = module.supplement(source, Path('/fixture'), lambda _: None, ([], True),
+            output = module.supplement(source, Path('/fixture'), lambda _, *, timeout: None, ([], True),
                                        lambda _: None, lambda _: 'unknown',
                                        extra_volume=extra_path, ismount_func=lambda _: False)
             self.assertNotIn('fleet_extra', output['devices'])
 
     def test_failed_measurement_does_not_retimestamp_old_size(self):
         source = {'largest_dirs': [{'path': '/fixture/Code', 'bytes': 999}]}
-        output = module.supplement(source, Path('/fixture'), lambda _: None, ([], True), lambda _: None, lambda _: 'unknown')
+        output = module.supplement(source, Path('/fixture'), lambda _, *, timeout: None, ([], True), lambda _: None, lambda _: 'unknown')
         self.assertEqual(output['largest_dirs'], [])
 
     def test_native_running_and_safe_negative_states(self):
@@ -534,12 +595,47 @@ class SupplementTests(unittest.TestCase):
             barrier.wait()
             return {'state': 'fixture'}
 
-        output = module.supplement({}, Path('/fixture'), lambda _: None, ([], True),
+        output = module.supplement({}, Path('/fixture'), lambda _, *, timeout: None, ([], True),
                                    lambda _: None, lambda _: 'unknown', containers=[],
                                    processes=processes, coolify=coolify, collect_live=True, pressure=lambda: None, storage=lambda: {})
         # A sequential collector would time the barrier out; both results arrive.
         self.assertEqual(output['processes'], [{'name': 'fixture'}])
         self.assertEqual(output['coolify'], {'state': 'fixture'})
+
+    def test_live_sections_share_one_docker_observation(self):
+        row = dict(id='a' * 64, container='recall-api', name='recall-api', display_name='Recall',
+                   type='application', status='running', started_at='2026-01-01T00:00:00Z',
+                   allowed_actions=['stop', 'restart'], protection_reason=None)
+        for observed in (None, [], [row]):
+            with self.subTest(observed=observed):
+                def run(args, **_):
+                    self.assertIn('stats', args)
+                    return subprocess.CompletedProcess(args, 0, 'recall-api\t1%\t1MiB / 2MiB\n', '')
+
+                def processes(*, observe):
+                    self.assertIs(observe(), observed)
+                    return [{'name': 'fixture'}]
+
+                with mock.patch.object(module, 'docker_observation', return_value=observed) as read, \
+                        mock.patch.object(module, 'top_processes', side_effect=processes), \
+                        mock.patch.object(module, 'coolify_resources', wraps=partial(module.coolify_resources, run=run)):
+                    output = module.supplement(
+                        {}, Path('/fixture'), lambda _, *, timeout: None, ([], True), lambda _: None,
+                        lambda _: 'unknown', ismount_func=lambda _: False, collect_live=True,
+                        pressure=lambda: None, storage=lambda: {},
+                    )
+                read.assert_called_once_with()
+                self.assertEqual(output['processes'], [{'name': 'fixture'}])
+                recall = next(row for row in output['tool_statuses'] if row['id'] == 'recall')
+                if observed:
+                    self.assertEqual(recall['state'], 'running')
+                    self.assertEqual(output['coolify'][0]['container_id'], row['id'])
+                    self.assertEqual(output['coolify'][0]['memory_bytes'], 1024 * 1024)
+                else:
+                    self.assertEqual(output['coolify'], observed)
+                    if observed is None:
+                        self.assertEqual(recall['state'], 'unknown')
+                        self.assertEqual(recall['reason'], 'the container list could not be read')
 
     def test_live_collection_omits_only_the_failed_section(self):
         """One broken collector must not abort the whole enriched write:  the
@@ -548,7 +644,7 @@ class SupplementTests(unittest.TestCase):
         def broken():
             raise RuntimeError('fixture failure')
 
-        output = module.supplement({}, Path('/fixture'), lambda _: None, ([], True),
+        output = module.supplement({}, Path('/fixture'), lambda _, *, timeout: None, ([], True),
                                    lambda _: None, lambda _: 'unknown', containers=[],
                                    processes=lambda: [{'name': 'fixture'}], coolify=broken,
                                    collect_live=True, pressure=lambda: None, storage=lambda: {})
@@ -563,7 +659,7 @@ class SupplementTests(unittest.TestCase):
         def broken():
             raise RuntimeError('fixture failure')
 
-        output = module.supplement({'coolify': {'stale': True}}, Path('/fixture'), lambda _: None, ([], True),
+        output = module.supplement({'coolify': {'stale': True}}, Path('/fixture'), lambda _, *, timeout: None, ([], True),
                                    lambda _: None, lambda _: 'unknown', containers=[],
                                    processes=lambda: [], coolify=broken, collect_live=True,
                                    pressure=lambda: None, storage=lambda: {})
