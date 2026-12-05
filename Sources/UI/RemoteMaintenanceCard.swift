@@ -131,9 +131,9 @@ struct RemoteMaintenanceCard: View {
                 .accessibilityAddTraits(.isHeader)
             ForEach(result.strategies) { row in
                 let strategy = ServerMaintenanceStrategy(rawValue: row.id)
-                let isDocker = strategy?.isDocker ?? false
+                let unitKind = strategy?.candidateUnit ?? .records
                 LabeledContent(strategy?.title ?? "Selected Strategy") {
-                    Text(strategyDetail(row, in: result, isDocker: isDocker))
+                    Text(strategyDetail(row, in: result, unitKind: unitKind))
                         .multilineTextAlignment(.trailing)
                 }
             }
@@ -160,14 +160,14 @@ struct RemoteMaintenanceCard: View {
         }
     }
 
-    private func strategyDetail(_ row: ServerMaintenanceResult.Strategy, in result: ServerMaintenanceResult, isDocker: Bool) -> String {
+    private func strategyDetail(_ row: ServerMaintenanceResult.Strategy, in result: ServerMaintenanceResult, unitKind: ServerMaintenanceStrategy.CandidateUnit) -> String {
         guard row.eligibilityIsKnown(in: result.status) else { return "Eligibility unavailable" }
-        let item = isDocker ? "records" : "files"
+        let item = unitKind.label(count: row.candidateCount)
         let eligibility = "\(row.candidateCount) eligible \(item)"
         if result.mode == "scan" {
             return row.reclaimableBytes.map { "\(eligibility) · \(HogFormat.memory($0.magnitude)) estimated" } ?? eligibility
         }
-        let cleanup = isDocker ? "\(row.attemptedCount) cleanup attempts" : "\(row.removedCount) files removed"
+        let cleanup = unitKind == .records ? "\(row.attemptedCount) cleanup attempts" : "\(row.removedCount) files removed"
         return "\(eligibility) · \(cleanup)"
     }
 

@@ -89,20 +89,37 @@ LANE_DEPS_AGE = 3 * 86400
 LANE_DEPS_NAMES = frozenset(("node_modules", ".next", ".turbo", ".nuxt", "DerivedData",
                              "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv"))
 LANE_DEPS_WALK_LIMIT = 50000
+SCRATCH_PRESERVE_DIRS = frozenset((".git", "node_modules", "bin", "bin-shim", "node26bin"))
+SCRATCH_PRESERVE_SUFFIXES = (
+    ".tar", ".tar.gz", ".tgz", ".tar.zst", ".tzst", ".tar.bz2", ".tbz2",
+    ".tar.xz", ".txz", ".zip", ".7z", ".zst", ".sql", ".dump", ".bak",
+    ".backup", ".db", ".sqlite", ".sqlite3", ".bundle",
+)
+SCRATCH_PRESERVE_TOKENS = ("recovery", "backup", "salvage")
 HUMAN_DURATION_UNITS = {"second": 1, "minute": 60, "hour": 3600, "day": 86400,
                         "week": 7 * 86400, "month": 28 * 86400, "year": 365 * 86400}
-HUMAN_DURATION_RE = re.compile(r"^(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago$")
+HUMAN_DURATION_RE = re.compile(r"^(?:About\s+)?(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago$")
 HUMAN_DURATION_EXACT = {
     "Less than a second ago": 0,
     "About a minute ago": 0,
     "a minute ago": 60,
     "About an hour ago": 0,
     "an hour ago": 3600,
+    "About a day ago": 86400,
     "a day ago": 86400,
+    "About a week ago": 7 * 86400,
     "a week ago": 7 * 86400,
+    "About a month ago": 28 * 86400,
     "a month ago": 28 * 86400,
+    "About a year ago": 365 * 86400,
     "a year ago": 365 * 86400,
 }
+
+
+def is_preserved_scratch_file(name):
+    """True for archives, backups, databases, bundles, and recovery artifacts."""
+    lowered = name.casefold()
+    return lowered.endswith(SCRATCH_PRESERVE_SUFFIXES) or any(tok in lowered for tok in SCRATCH_PRESERVE_TOKENS)
 DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
 BUILD = DOCKER + ["buildx", "--builder", "default"]
 AGE = 7 * 86400
@@ -492,8 +509,9 @@ class Maintenance:
                     candidates.append((entry.name, s))
         return candidates
 
-    def git_tmp_pack_walk(self, root_path, pattern, age):
-        """Inspect only <root>/<repo>/.git/objects/pack and worktrees/*/objects/pack
+    def git_tmp_pack_walk(self, root_path, pattern, age, max_depth=6):
+        """Walk grouping directories up to max_depth and inspect only
+        <repo>/.git/objects/pack and worktrees/*/objects/pack inside repositories,
         so large repo working trees never burn WALK_LIMIT before reaching pack dirs."""
         root = self.path(root_path)
         if not root.exists() or root.is_symlink() or self.protected(root):
@@ -508,66 +526,89 @@ class Maintenance:
             intended = real
         candidates = []
         visited = 0
-        try:
-            with os.scandir(root) as repos:
-                repo_list = list(repos)
-        except OSError:
-            return []
-        for repo_entry in repo_list:
+        stack = [(root, 0)]
+        while stack:
             self.check()
-            if repo_entry.is_symlink() or not repo_entry.is_dir(follow_symlinks=False):
+            directory, depth = stack.pop()
+            try:
+                with os.scandir(directory) as entries:
+                    listing = list(entries)
+            except OSError:
                 continue
-            rs = repo_entry.stat(follow_symlinks=False)
-            if rs.st_dev != intended:
-                self.record_mismatch("git-tmp-pack", "/" + str(Path(repo_entry.path).relative_to(self.root)),
-                                     intended, rs.st_dev, Path(repo_entry.path))
+            git_entry = next((e for e in listing if e.name == ".git"), None)
+            if git_entry is not None:
+                if not git_entry.is_symlink() and git_entry.is_dir(follow_symlinks=False):
+                    git_dir = Path(git_entry.path)
+                    try:
+                        gs = git_dir.stat(follow_symlinks=False)
+                    except OSError:
+                        gs = None
+                    if gs is not None and gs.st_dev != intended:
+                        self.record_mismatch("git-tmp-pack", "/" + str(git_dir.relative_to(self.root)),
+                                             intended, gs.st_dev, git_dir)
+                        continue
+                    pack_dirs = [git_dir / "objects" / "pack"]
+                    worktrees_dir = git_dir / "worktrees"
+                    if not worktrees_dir.is_symlink() and worktrees_dir.is_dir():
+                        try:
+                            with os.scandir(worktrees_dir) as wt_entries:
+                                for wt in wt_entries:
+                                    if not wt.is_symlink() and wt.is_dir(follow_symlinks=False):
+                                        pack_dirs.append(Path(wt.path) / "objects" / "pack")
+                        except OSError:
+                            pass
+                    for pack_dir in pack_dirs:
+                        self.check()
+                        if pack_dir.is_symlink() or not pack_dir.is_dir() or self.protected(pack_dir):
+                            continue
+                        ps = pack_dir.stat(follow_symlinks=False)
+                        if ps.st_dev != intended:
+                            continue
+                        try:
+                            with os.scandir(pack_dir) as entries:
+                                for entry in entries:
+                                    self.check()
+                                    visited += 1
+                                    if visited > WALK_LIMIT:
+                                        raise ValueError("walk inventory limit")
+                                    if entry.is_symlink():
+                                        continue
+                                    try:
+                                        s = entry.stat(follow_symlinks=False)
+                                    except OSError:
+                                        continue
+                                    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
+                                        continue
+                                    if not re.fullmatch(pattern, entry.name):
+                                        continue
+                                    if s.st_dev != intended:
+                                        self.record_mismatch("git-tmp-pack", "/" + str(Path(entry.path).relative_to(self.root)),
+                                                             intended, s.st_dev, Path(entry.path))
+                                        continue
+                                    if self.clock() - max(s.st_mtime, s.st_ctime) < age:
+                                        continue
+                                    candidates.append((entry.path, s))
+                        except OSError:
+                            continue
+                # Never descend into a repository or worktree working tree.
                 continue
-            git_dir = Path(repo_entry.path) / ".git"
-            if git_dir.is_symlink() or not git_dir.is_dir():
-                continue
-            pack_dirs = [git_dir / "objects" / "pack"]
-            worktrees_dir = git_dir / "worktrees"
-            if not worktrees_dir.is_symlink() and worktrees_dir.is_dir():
-                try:
-                    with os.scandir(worktrees_dir) as wt_entries:
-                        for wt in wt_entries:
-                            if not wt.is_symlink() and wt.is_dir(follow_symlinks=False):
-                                pack_dirs.append(Path(wt.path) / "objects" / "pack")
-                except OSError:
-                    pass
-            for pack_dir in pack_dirs:
+            for entry in listing:
                 self.check()
-                if pack_dir.is_symlink() or not pack_dir.is_dir() or self.protected(pack_dir):
-                    continue
-                ps = pack_dir.stat(follow_symlinks=False)
-                if ps.st_dev != intended:
+                visited += 1
+                if visited > WALK_LIMIT:
+                    raise ValueError("walk inventory limit")
+                if entry.name == "node_modules" or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                     continue
                 try:
-                    with os.scandir(pack_dir) as entries:
-                        for entry in entries:
-                            self.check()
-                            visited += 1
-                            if visited > WALK_LIMIT:
-                                raise ValueError("walk inventory limit")
-                            if entry.is_symlink():
-                                continue
-                            try:
-                                s = entry.stat(follow_symlinks=False)
-                            except OSError:
-                                continue
-                            if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
-                                continue
-                            if not re.fullmatch(pattern, entry.name):
-                                continue
-                            if s.st_dev != intended:
-                                self.record_mismatch("git-tmp-pack", "/" + str(Path(entry.path).relative_to(self.root)),
-                                                     intended, s.st_dev, Path(entry.path))
-                                continue
-                            if self.clock() - max(s.st_mtime, s.st_ctime) < age:
-                                continue
-                            candidates.append((entry.path, s))
+                    rs = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
+                if rs.st_dev != intended:
+                    self.record_mismatch("git-tmp-pack", "/" + str(Path(entry.path).relative_to(self.root)),
+                                         intended, rs.st_dev, Path(entry.path))
+                    continue
+                if depth < max_depth:
+                    stack.append((Path(entry.path), depth + 1))
         return candidates
 
     def walk_files(self, strategy):
@@ -583,12 +624,12 @@ class Maintenance:
         if strategy == "git-tmp-pack":
             candidates = []
             for root_path in roots:
-                candidates.extend(self.git_tmp_pack_walk(root_path, pattern, age))
+                candidates.extend(self.git_tmp_pack_walk(root_path, pattern, age, max_depth=max_depth))
             candidates.sort(key=lambda item: item[0])
             return candidates
         candidates = []
-        visited = 0
         for root_path in roots:
+            visited = 0
             root = self.path(root_path)
             if not root.exists() or root.is_symlink() or self.protected(root):
                 continue
@@ -683,7 +724,7 @@ class Maintenance:
                     visited += 1
                     if visited > WALK_LIMIT:
                         raise ValueError("walk inventory limit")
-                    if entry.name in (".git", "node_modules"):
+                    if entry.name in SCRATCH_PRESERVE_DIRS:
                         continue
                     try:
                         s = entry.stat(follow_symlinks=False)
@@ -697,7 +738,7 @@ class Maintenance:
                         if depth < 8 and not entry.is_symlink():
                             stack.append((Path(entry.path), depth + 1))
                         continue
-                    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
+                    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1 or is_preserved_scratch_file(entry.name):
                         continue
                     if s.st_dev != intended:
                         self.record_mismatch("fleet-scratch", "/" + str(Path(entry.path).relative_to(self.root)),
@@ -711,12 +752,13 @@ class Maintenance:
         candidates.sort(key=lambda item: item[0])
         return candidates
 
-    def lane_dep_tree_idle_bytes(self, directory, age, active, intended):
+    def lane_dep_tree_idle_bytes(self, directory, age, active, intended, budget=None):
         """Inspect one candidate dependency/build dir inside a linked worktree.
         Symlinks inside node_modules (e.g. .bin) are allowed as leaf unlinks
         provided they are not followed and their own timestamps are >= age;
         nested .git, cross-device mounts, open files, or non-regular entries
-        reject the tree."""
+        reject the tree.  When an aggregate visit budget is passed, hitting
+        LANE_DEPS_WALK_LIMIT marks budget["truncated"] = True cleanly."""
         total = 0
         visited = 0
         stack = [directory]
@@ -731,6 +773,11 @@ class Maintenance:
             for entry in listing:
                 self.check()
                 visited += 1
+                if budget is not None:
+                    budget["visited"] += 1
+                    if budget["visited"] > LANE_DEPS_WALK_LIMIT:
+                        budget["truncated"] = True
+                        return None
                 if visited > LANE_DEPS_WALK_LIMIT:
                     return None
                 if entry.name == ".git" or entry.name.casefold() == ".janitor-keep":
@@ -762,12 +809,20 @@ class Maintenance:
             rel = str(Path(target_path).relative_to(lane_path))
         except ValueError:
             return True
-        code, out = self.runner(["/usr/bin/git", "-C", str(lane_path), "ls-files", "-z", "--", rel])
+        try:
+            code, out = self.runner(["/usr/bin/git", "-C", str(lane_path), "ls-files", "-z", "--", rel])
+        except StopWork as exc:
+            if str(exc) == "subprocess output limit":
+                return True
+            raise
         return code != 0 or bool(out)
 
     def lane_deps_candidates(self):
-        """Find idle regenerable dependency/build dirs inside linked worktrees."""
+        """Find idle regenerable dependency/build dirs inside linked worktrees
+        under a single aggregate visit budget (LANE_DEPS_WALK_LIMIT)."""
         self.lane_dep_tree_sizes = {}
+        self.lane_deps_truncated = False
+        budget = {"visited": 0, "truncated": False}
         root = self.path(LANE_DEPS_ROOT)
         if not root.exists() or root.is_symlink() or self.protected(root):
             return []
@@ -782,19 +837,23 @@ class Maintenance:
         active = self.active_files()
         candidates = []
         try:
-            repos = list(os.scandir(root))
+            repos = sorted(os.scandir(root), key=lambda e: e.name)
         except OSError:
             return []
         for repo_entry in repos:
             self.check()
+            if budget["truncated"]:
+                break
             if repo_entry.name.startswith((".", "_")) or repo_entry.is_symlink() or not repo_entry.is_dir(follow_symlinks=False):
                 continue
             try:
-                lanes = list(os.scandir(repo_entry.path))
+                lanes = sorted(os.scandir(repo_entry.path), key=lambda e: e.name)
             except OSError:
                 continue
             for lane_entry in lanes:
                 self.check()
+                if budget["truncated"]:
+                    break
                 if lane_entry.is_symlink() or not lane_entry.is_dir(follow_symlinks=False):
                     continue
                 lane_path = Path(lane_entry.path)
@@ -814,15 +873,19 @@ class Maintenance:
                 if self.protected(lane_path) or (ls.st_dev, ls.st_ino) in active:
                     continue
                 stack = [(lane_path, 0)]
-                while stack:
+                while stack and not budget["truncated"]:
                     self.check()
                     cur, depth = stack.pop()
                     try:
-                        entries = list(os.scandir(cur))
+                        entries = sorted(os.scandir(cur), key=lambda e: e.name)
                     except OSError:
                         continue
                     for entry in entries:
                         self.check()
+                        budget["visited"] += 1
+                        if budget["visited"] > LANE_DEPS_WALK_LIMIT:
+                            budget["truncated"] = True
+                            break
                         if entry.name == ".git" or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                             continue
                         is_cargo = (entry.name == "target" and (cur / "Cargo.toml").is_file() and not (cur / "Cargo.toml").is_symlink())
@@ -841,13 +904,17 @@ class Maintenance:
                                 continue
                             if self.has_tracked_files(lane_path, entry.path):
                                 continue
-                            size = self.lane_dep_tree_idle_bytes(entry.path, LANE_DEPS_AGE, active, intended)
+                            size = self.lane_dep_tree_idle_bytes(
+                                entry.path, LANE_DEPS_AGE, active, intended, budget=budget)
                             if size is None:
+                                if budget["truncated"]:
+                                    break
                                 continue
                             candidates.append((entry.path, ds))
                             self.lane_dep_tree_sizes[entry.path] = size
                         elif depth < 4:
                             stack.append((Path(entry.path), depth + 1))
+        self.lane_deps_truncated = budget["truncated"]
         candidates.sort(key=lambda item: item[0])
         return candidates
 
@@ -867,8 +934,12 @@ class Maintenance:
         """Remove verified idle lane dependency/build trees bottom-up via O_NOFOLLOW fds."""
         active = self.active_files()
         removed = 0
+        total_visited = 0
+        budget_exceeded = False
         for full_path, before in candidates:
             self.check()
+            if budget_exceeded:
+                break
             tree = Path(full_path)
             if self.protected(tree.parent):
                 raise ValueError("directory became protected")
@@ -886,7 +957,6 @@ class Maintenance:
                 continue
             entries = []
             failed = False
-            visited = 0
             stack = [str(tree)]
             while stack and not failed:
                 self.check()
@@ -899,8 +969,12 @@ class Maintenance:
                     break
                 for entry in found:
                     self.check()
-                    visited += 1
-                    if visited > LANE_DEPS_WALK_LIMIT or entry.name == ".git" or entry.name.casefold() == ".janitor-keep":
+                    total_visited += 1
+                    if total_visited > LANE_DEPS_WALK_LIMIT:
+                        budget_exceeded = True
+                        failed = True
+                        break
+                    if entry.name == ".git" or entry.name.casefold() == ".janitor-keep":
                         failed = True
                         break
                     try:
@@ -1066,11 +1140,15 @@ class Maintenance:
             if not isinstance(identity, str) or not re.fullmatch(r"[a-z0-9]{10,80}", identity):
                 raise ValueError("malformed cache identity")
             if (record.get("Reclaimable") is True and record.get("Mutable") is False
-                    and record.get("Shared") is False and record.get("Type") == "regular"
-                    and self.buildx_age_seconds(record.get("LastUsedAt")) >= AGE):
-                result.append(identity)
-                parsed = size_text_bytes(record.get("Size"))
-                self.build_cache_sizes[identity] = parsed
+                    and record.get("Shared") is False and record.get("Type") == "regular"):
+                try:
+                    age_seconds = self.buildx_age_seconds(record.get("LastUsedAt"))
+                except ValueError:
+                    continue
+                if age_seconds >= AGE:
+                    result.append(identity)
+                    parsed = size_text_bytes(record.get("Size"))
+                    self.build_cache_sizes[identity] = parsed
         return result[:20]
 
     def candidate_bytes(self, strategy, candidates):
@@ -1086,6 +1164,8 @@ class Maintenance:
                 return None
             return sum(values)
         if strategy == "fleet-lane-deps":
+            if getattr(self, "lane_deps_truncated", False):
+                return None
             known = getattr(self, "lane_dep_tree_sizes", {})
             values = [known.get(identity) for identity, _ in candidates]
             if any(value is None for value in values):
@@ -1682,7 +1762,8 @@ class Maintenance:
                     else:
                         candidates = self.docker_candidates(strategy)
                     item["candidate_count"] = len(candidates)
-                    item["inventory_complete"] = True
+                    truncated = (strategy == "fleet-lane-deps" and getattr(self, "lane_deps_truncated", False))
+                    item["inventory_complete"] = not truncated
                     result["candidate_count"] += len(candidates)
                     mismatches = self.filesystem_mismatches[mismatch_start:]
                     if mismatches:
@@ -1716,6 +1797,8 @@ class Maintenance:
                     if not candidates:
                         if mismatches:
                             item["reason"] = "real filesystem differs from the intended filesystem; no action taken"
+                        elif truncated:
+                            item["reason"] = "walk inventory limit reached before completing lane scan"
                         continue
                     if not mutating:
                         item.update(status="planned", reason="age-qualified candidates; no changes")

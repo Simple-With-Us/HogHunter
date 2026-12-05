@@ -25,6 +25,24 @@ enum ServerMaintenanceStrategy: String, CaseIterable, Identifiable, Sendable {
         }
     }
     var isDocker: Bool { self == .buildCache || self == .images }
+
+    enum CandidateUnit: Sendable {
+        case files, records, folders
+
+        func label(count: Int64) -> String {
+            switch self {
+            case .files: return count == 1 ? "file" : "files"
+            case .records: return count == 1 ? "record" : "records"
+            case .folders: return count == 1 ? "folder" : "folders"
+            }
+        }
+    }
+
+    var candidateUnit: CandidateUnit {
+        if isDocker { return .records }
+        if self == .fleetLaneDeps { return .folders }
+        return .files
+    }
 }
 
 /// Immutable authorization target: changing settings while a sheet is open

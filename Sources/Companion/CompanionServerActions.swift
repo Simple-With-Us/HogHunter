@@ -262,9 +262,8 @@ final class CompanionServerActions {
             strategies: result.strategies.map { row in
                 let strategy = ServerMaintenanceStrategy(rawValue: row.id)
                 let title = strategy?.title ?? "Selected Strategy"
-                let files = strategy.map { !$0.isDocker } ?? false
-                let unit = files ? (row.candidateCount == 1 ? "file" : "files") :
-                    (row.candidateCount == 1 ? "record" : "records")
+                let unitKind = strategy?.candidateUnit ?? .records
+                let unit = unitKind.label(count: row.candidateCount)
                 let eligibility = row.eligibilityIsKnown(in: result.status)
                     ? "\(row.candidateCount) eligible \(unit)" : "Eligibility not determined"
                 let detail: String
@@ -272,10 +271,10 @@ final class CompanionServerActions {
                     detail = row.reclaimableBytes.map {
                         "\(eligibility) · \(HogFormat.memory(UInt64($0))) candidate size"
                     } ?? eligibility
-                } else if files {
-                    detail = "\(eligibility); \(row.removedCount) files removed"
-                } else {
+                } else if unitKind == .records {
                     detail = "\(eligibility); \(row.attemptedCount) cleanup attempts"
+                } else {
+                    detail = "\(eligibility); \(row.removedCount) files removed"
                 }
                 return CompanionServerMaintenanceRow(id: row.id, title: title, detail: detail)
             },
