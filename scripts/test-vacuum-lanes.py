@@ -737,7 +737,7 @@ class TestSettings(unittest.TestCase):
                 cfg = load_config(path=path, home=Path(temp), env={})
                 self.assertEqual(lanes.lane_settings(cfg, Path(temp), env={}).retire_min_days, float(value), value)
 
-    def test_nondefault_retention_is_passed_to_doctor_without_changing_default_argv(self) -> None:
+    def test_configured_retention_is_passed_to_doctor_every_time(self) -> None:
         sb = Sandbox(self)
         settings = sb.settings(retire_min_days=5)
         seen = []
@@ -750,6 +750,12 @@ class TestSettings(unittest.TestCase):
         report = lanes.load_report(settings, sb.home, doctor_runner=run)
         self.assertTrue(report.ok, report.reason)
         self.assertEqual(seen[0], [*settings.command, "--cleaner-retention-days", "5"])
+
+        # HH-268: the shipped default travels too, because the doctor's own default is not Hog Hunter's.
+        for days in (lanes.DEFAULT_RETIRE_MIN_DAYS, lanes.DOCTOR_OWN_RETIRE_DAYS):
+            argv, error = lanes._doctor_argv(sb.settings(retire_min_days=days))
+            self.assertEqual(error, "")
+            self.assertEqual(argv, [*settings.command, "--cleaner-retention-days", str(days)], days)
 
         matching_cfg = sb.cfg(retire_min_days=5)
         matching_cfg["lanes"]["doctor_command"] = [*settings.command, "--cleaner-retention-days", "5"]
@@ -766,20 +772,42 @@ class TestSettings(unittest.TestCase):
         self.assertIn("conflicts", refused.reason)
         self.assertEqual(len(seen), 2, "a conflicting configured command must not run")
 
-    def test_report_retention_metadata_must_match_and_old_default_report_still_loads(self) -> None:
+    def test_report_retention_metadata_must_match_and_a_silent_report_means_the_doctors_own_floor(self) -> None:
         sb = Sandbox(self)
         settings = sb.settings(retire_min_days=5)
         mismatched = lanes.validate_report(sb.report([], cleaner_min_days=7), settings, sb.home)
         self.assertFalse(mismatched.ok)
         self.assertIn("expected 5", mismatched.reason)
 
+        # A report without cleaner_min_days applied the doctor's own floor, which is not Hog Hunter's default.
         missing = sb.report([])
         del missing["cleaner_min_days"]
-        missing_default = lanes.validate_report(missing, sb.settings(), sb.home)
-        self.assertTrue(missing_default.ok, missing_default.reason)
-        missing_nondefault = lanes.validate_report(missing, settings, sb.home)
-        self.assertFalse(missing_nondefault.ok)
-        self.assertIn("no cleaner_min_days", missing_nondefault.reason)
+        missing_doctor_floor = lanes.validate_report(
+            missing, sb.settings(retire_min_days=lanes.DOCTOR_OWN_RETIRE_DAYS), sb.home)
+        self.assertTrue(missing_doctor_floor.ok, missing_doctor_floor.reason)
+        for other in (settings, sb.settings()):
+            missing_other = lanes.validate_report(missing, other, sb.home)
+            self.assertFalse(missing_other.ok, other.retire_min_days)
+            self.assertIn("no cleaner_min_days", missing_other.reason)
+
+    def test_shipped_default_loads_from_a_doctor_whose_own_floor_differs(self) -> None:
+        # HH-268: a doctor applies its own 7 days unless told otherwise.  With the shipped 3 days the
+        # engine used to send no flag, the doctor answered 7, and every report was refused.
+        sb = Sandbox(self)
+        settings = sb.settings()
+        self.assertNotEqual(settings.retire_min_days, lanes.DOCTOR_OWN_RETIRE_DAYS)
+        seen = []
+
+        def doctor(argv, timeout):
+            seen.append(list(argv))
+            floor = lanes.DOCTOR_OWN_RETIRE_DAYS
+            if lanes.DOCTOR_RETIRE_DAYS_FLAG in argv:
+                floor = int(argv[argv.index(lanes.DOCTOR_RETIRE_DAYS_FLAG) + 1])
+            return subprocess.CompletedProcess(argv, 0, json.dumps(sb.report([], cleaner_min_days=floor)), "")
+
+        report = lanes.load_report(settings, sb.home, doctor_runner=doctor)
+        self.assertTrue(report.ok, report.reason)
+        self.assertEqual(seen, [[*settings.command, "--cleaner-retention-days", str(lanes.DEFAULT_RETIRE_MIN_DAYS)]])
 
     def test_cached_report_with_a_different_retention_floor_is_rejected(self) -> None:
         sb = Sandbox(self)

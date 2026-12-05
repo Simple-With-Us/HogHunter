@@ -120,11 +120,16 @@ DOCTOR_TIMEOUT_MAX_SECONDS = 900.0
 DOCTOR_TIMEOUT_MARGIN = 1.25
 DOCTOR_TIMEOUT_PAD_SECONDS = 45.0
 DOCTOR_LAST_RUN_NAME = "doctor-last-run.json"
-# The floor a doctor report has to agree with when it carries no retention of
-# its own.  It comes from the built-in lane settings so the two can never
-# drift apart: the shipped policy, the code constant and this one are the
-# same number.
+# Hog Hunter's shipped retention.  It comes from the built-in lane settings so
+# the two can never drift apart: the shipped policy and the code constant are
+# the same number.
 DEFAULT_RETIRE_MIN_DAYS = int(DEFAULT_LANES["retire_min_days"])
+# The floor the lane doctor applies when it is not told one: AFC's
+# scripts/fleet_lanes/doctor.py FRESH_DAYS.  It is not Hog Hunter's default,
+# and the two differ (7 and 3) since HH-236 shipped the owner's 3 days, so
+# the configured retention always travels on the command line (HH-268) and
+# this number only judges a report that carries no cleaner_min_days.
+DOCTOR_OWN_RETIRE_DAYS = 7
 DOCTOR_RETIRE_DAYS_FLAG = "--cleaner-retention-days"
 DEPS_MIN_HOURS = 24.0
 LSOF_CACHE_SECONDS = 30.0
@@ -345,10 +350,13 @@ def _save_doctor_cache(cache_file: Path, payload: str) -> None:
 
 
 def _doctor_argv(settings: LaneSettings) -> tuple[list[str], str]:
-    """Add the configured cleaner floor only when it differs from the doctor default.
+    """Add the configured cleaner floor to the doctor command, every time.
 
-    A custom command may already carry the flag.  Keep one exact match, but reject malformed,
-    duplicate, or conflicting values rather than allowing two sources to disagree.
+    The doctor's own default (DOCTOR_OWN_RETIRE_DAYS) is not Hog Hunter's, so leaving the flag
+    off for the default made the doctor apply its 7 days to an engine expecting 3, and
+    validate_report refused every report (HH-268).  A custom command may already carry the
+    flag.  Keep one exact match, but reject malformed, duplicate, or conflicting values rather
+    than allowing two sources to disagree.
     """
     argv = list(settings.command)
     found: list[int] = []
@@ -374,7 +382,7 @@ def _doctor_argv(settings: LaneSettings) -> tuple[list[str], str]:
         return argv, f"doctor command repeats {DOCTOR_RETIRE_DAYS_FLAG}"
     if found and found[0] != expected:
         return argv, f"doctor command {DOCTOR_RETIRE_DAYS_FLAG}={found[0]} conflicts with configured {expected} days"
-    if not found and expected != DEFAULT_RETIRE_MIN_DAYS:
+    if not found:
         argv.extend((DOCTOR_RETIRE_DAYS_FLAG, str(expected)))
     return argv, ""
 
@@ -505,7 +513,8 @@ def validate_report(data: Any, settings: LaneSettings, home: Path, clock: Callab
         return _fail(f"doctor schema {schema} is below the required {settings.min_schema}")
     reported_retire_days = _num(data.get("cleaner_min_days"))
     if reported_retire_days is None:
-        if settings.retire_min_days != DEFAULT_RETIRE_MIN_DAYS:
+        # A doctor that does not say which floor it applied applied its own.
+        if settings.retire_min_days != DOCTOR_OWN_RETIRE_DAYS:
             return _fail("doctor report has no cleaner_min_days for the configured retention")
     elif reported_retire_days != settings.retire_min_days:
         return _fail(

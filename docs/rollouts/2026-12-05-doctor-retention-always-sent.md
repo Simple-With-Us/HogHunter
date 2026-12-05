@@ -1,0 +1,37 @@
+# The Engine Always Sends Its Lane Retention to the Doctor (HH-268, 2026-12-05)
+
+Found on Sat, Dec 5, 2026, while checking the HH-258 deploy on the owner's Mac, under the owner's December 3 direction to help Hog Hunter do a better job of maintaining the disk and the December 5 direction to address the open issues fully.  This restores the owner's chosen setting.  It changes no policy.
+
+## What Was Wrong
+
+The engine asks the AFC lane doctor (`~/apps/lane ls --json`) which merged worktrees may be retired and which lanes' dependencies may be cleaned.  `vacuum.lanes.validate_report` refuses a report whose `cleaner_min_days` is not the configured retention, so a report built for another floor never removes anything.
+
+`_doctor_argv` sent `--cleaner-retention-days` only when the configured retention differed from `DEFAULT_RETIRE_MIN_DAYS`.  That assumed Hog Hunter's default was also the doctor's.  It was until November 24: both were 7 days, and the owner's live override of 3 days differed, so the flag was sent.  HH-236 (PR 393) then made 3 days the shipped default.  From then on the configured 3 matched the default, the flag was left off, the doctor applied its own `FRESH_DAYS` of 7, and every report was refused with "doctor cleaner_min_days is 7, expected 3".
+
+On the owner's Mac the live Maintain config asks for 3 days.  The last report the engine accepted (`lane-doctor-report.json`) was written on November 24 at 5:25 AM, just before PR 393 landed.  Every maintenance run since has skipped `pressure_apps_deps` with that reason, and lane retirement, which reads the same report, retired nothing.
+
+The test fixture hid it.  Its fake doctor reported `cleaner_min_days` 3 whatever it was asked, so no test saw a doctor whose own floor differs.
+
+## What Changed
+
+- **The retention always travels.**  `_doctor_argv` adds `--cleaner-retention-days <configured days>` every time, the default included, so the engine never depends on the doctor's own default.  A configured doctor command that already carries the flag is handled as before: one exact match is kept, and a malformed, repeated or conflicting value refuses to run.
+- **The doctor's own floor has its own name.**  `DOCTOR_OWN_RETIRE_DAYS` (7) is the AFC doctor's `FRESH_DAYS`.  It is used only to judge a report that carries no `cleaner_min_days`: such a doctor applied its own floor, so the report is accepted only when the configured retention is 7.  Before, it was judged against Hog Hunter's default, which is no longer the doctor's.
+- **`DEFAULT_RETIRE_MIN_DAYS` is unchanged.**  It is still Hog Hunter's shipped 3 days and still the fallback for an invalid setting.
+
+The Mac's lane doctor accepts the flag (`~/apps/lane ls --help` lists it, AFC checkout of December 4).  The flag shipped in AFC PR 1176 on October 30.  A doctor older than that rejects the flag, and the engine then falls back to its cached report under the usual checks, as it already did for any retention other than the default.
+
+## What It Restores
+
+With the next maintenance run that reads the doctor, merged worktrees idle and older than 3 days are retired again, and `pressure_apps_deps` cleans the dependencies of lanes the doctor lists.  Both act only on what the doctor's cleaner contract and the engine's own gates already allow.  Nothing new is deleted that the owner's setting did not already ask for before November 24.
+
+## Tests
+
+`scripts/test-vacuum-lanes.py`:
+
+- `test_shipped_default_loads_from_a_doctor_whose_own_floor_differs` runs a fake doctor that applies 7 days unless told otherwise.  With the old flag condition it fails with the Mac's own error, "doctor cleaner_min_days is 7, expected 3"; with the fix the report loads and the doctor was sent `--cleaner-retention-days 3`.
+- `test_configured_retention_is_passed_to_doctor_every_time` checks that the shipped default and the doctor's own 7 are both sent, along with the earlier nondefault, exact-match and conflict cases.
+- `test_report_retention_metadata_must_match_and_a_silent_report_means_the_doctors_own_floor` checks that a report without `cleaner_min_days` loads only for a configured 7.
+
+## Known Limits
+
+`DOCTOR_OWN_RETIRE_DAYS` restates AFC's `FRESH_DAYS`, and no test can read AFC from this repository.  Since the retention now always travels, the constant only matters for a report that carries no `cleaner_min_days`, which schema 2 doctors always include.
