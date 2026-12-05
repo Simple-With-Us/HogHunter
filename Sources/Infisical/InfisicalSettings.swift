@@ -84,7 +84,8 @@ enum InfisicalKey {
     static let maintainWatchDiskFreeWarnGb = "hoghunter.maintain.watch.diskFreeWarnGb"
     static let maintainWatchSwapUsedPct = "hoghunter.maintain.watch.swapUsedPct"
 
-    /// Every non-secret key, for the Advanced tab's "push current values" seed.
+    /// Every non-secret key, in the order the Advanced tab's Push goes through
+    /// them (`InfisicalSeed`, HH-271).
     static let allNonSecret: [String] = [
         refreshInterval, alertThresholdPercent, alertSustainedMinutes, alertCooldownMinutes,
         reclaimCriticalFreeGb, reclaimAcuteFreeGb, reclaimHealthyFreeGb,
