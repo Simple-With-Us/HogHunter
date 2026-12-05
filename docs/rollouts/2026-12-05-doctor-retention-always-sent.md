@@ -31,6 +31,11 @@ With the next maintenance run that reads the doctor, merged worktrees idle and o
 - `test_shipped_default_loads_from_a_doctor_whose_own_floor_differs` runs a fake doctor that applies 7 days unless told otherwise.  With the old flag condition it fails with the Mac's own error, "doctor cleaner_min_days is 7, expected 3"; with the fix the report loads and the doctor was sent `--cleaner-retention-days 3`.
 - `test_configured_retention_is_passed_to_doctor_every_time` checks that the shipped default and the doctor's own 7 are both sent, along with the earlier nondefault, exact-match and conflict cases.
 - `test_report_retention_metadata_must_match_and_a_silent_report_means_the_doctors_own_floor` checks that a report without `cleaner_min_days` loads only for a configured 7.
+- `test_no_command_is_refused_before_the_cache_even_with_the_retention_flag` (Review Round, below).
+
+## Review Round
+
+An independent review on Dec 5 found one defect in the first version, reproduced with a scratch script.  `lane_settings` turns an unusable doctor command (an empty list, or an override with an unterminated quote) into no command, and `load_report` refuses no command with "no doctor command configured".  Once the flag was always added, no command became a command named `--cleaner-retention-days`; its run failed, and `load_report` fell back to a cached report up to 24 hours old and called it good.  `_doctor_argv` now leaves no command as no command, and `test_no_command_is_refused_before_the_cache_even_with_the_retention_flag` holds both forms against a young cache.  The same review corrected the `lane_settings` docstring, which still said an invalid retention falls back to 7 days; it falls back to 3.
 
 ## Known Limits
 

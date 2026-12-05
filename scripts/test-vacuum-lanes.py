@@ -852,6 +852,34 @@ class TestSettings(unittest.TestCase):
         rep = lanes.load_report(lanes.lane_settings({"lanes": {"doctor_command": []}}, Path("/h"), env={}), Path("/h"))
         self.assertFalse(rep.ok)
 
+    def test_no_command_is_refused_before_the_cache_even_with_the_retention_flag(self) -> None:
+        # HH-268 review: the retention flag is always added, but it must not turn no command into a
+        # command named after the flag, whose failed run would fall back to a young cached report.
+        sb = Sandbox(self)
+        cache = sb.root / "cache" / "lane-doctor-report.json"
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(sb.report([])), encoding="utf-8")
+        ran = []
+
+        def doctor(argv, timeout):
+            ran.append(list(argv))
+            raise FileNotFoundError(argv[0])
+
+        for env in ({}, {lanes.DOCTOR_ENV_VAR: "'unterminated"}):
+            cfg = sb.cfg()
+            cfg["lanes"]["doctor_command"] = []
+            settings = lanes.lane_settings(cfg, sb.home, env=env)
+            self.assertEqual(settings.command, ())
+            self.assertEqual(lanes._doctor_argv(settings), ([], ""))
+            rep = lanes.load_report(settings, sb.home, doctor_runner=doctor, cache_file=cache)
+            self.assertFalse(rep.ok, env)
+            self.assertFalse(rep.cached, env)
+            self.assertEqual(rep.reason, "no doctor command configured")
+        self.assertEqual(ran, [], "no command must never run")
+        # The same cache is good: a real command whose run fails does fall back to it.
+        fallback = lanes.load_report(sb.settings(), sb.home, doctor_runner=doctor, cache_file=cache)
+        self.assertTrue(fallback.ok and fallback.cached, fallback.reason)
+
     def test_load_config_applies_infisical_env_knobs(self) -> None:
         # Test 1: hoghunter.maintain.* namespace overrides.
         env_dotted = {

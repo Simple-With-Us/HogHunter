@@ -165,7 +165,7 @@ def _expand_arg(arg: str, home: Path) -> str:
 def lane_settings(cfg: Mapping[str, Any], home: Path, env: Optional[Mapping[str, str]] = None) -> LaneSettings:
     """Read the doctor command from the `lanes` block of the Vacuum config (or HOGHUNTER_LANE_DOCTOR_COMMAND).
     Report age, schema, doctor timeout, and dependency idle time are code constants.  The merged-worktree
-    retention is configurable from 1 to 90 whole days, defaulting safely to 7 when invalid."""
+    retention is configurable from 1 to 90 whole days, falling back to DEFAULT_RETIRE_MIN_DAYS (3) when invalid."""
     env = os.environ if env is None else env
     raw: dict = dict(DEFAULT_LANES)
     block = cfg.get("lanes")
@@ -356,9 +356,12 @@ def _doctor_argv(settings: LaneSettings) -> tuple[list[str], str]:
     off for the default made the doctor apply its 7 days to an engine expecting 3, and
     validate_report refused every report (HH-268).  A custom command may already carry the
     flag.  Keep one exact match, but reject malformed, duplicate, or conflicting values rather
-    than allowing two sources to disagree.
+    than allowing two sources to disagree.  No command stays no command, so load_report still
+    refuses it without trying to run the flag as a program and falling back to the cache.
     """
     argv = list(settings.command)
+    if not argv:
+        return argv, ""
     found: list[int] = []
     index = 0
     while index < len(argv):
