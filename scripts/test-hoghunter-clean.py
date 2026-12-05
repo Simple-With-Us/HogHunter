@@ -5184,6 +5184,9 @@ def test_hh261_repository_hits_names_every_repository_in_order(hh):
 
         with mock.patch.object(hh.os, "listdir", side_effect=sealed):
             hits = list(hh.repository_hits(tree))
+            # Kody on PR 449: the finding names the folder it could not read over the
+            # first repository, so a caller's incomplete_walk flag survives.
+            assert hh.repository_finding(tree) == hits[-1], hits
         assert [(h.where, h.incomplete_walk) for h in hits] == [
             ("A/clone/.git", False), ("B/gitdir", False),
             ("SourcePackages/repositories/dep-1a2b3c4d", True),
@@ -5244,13 +5247,15 @@ def test_hh261_intermediates_stay_beside_swiftpm_stores_deeper_in_the_root(hh):
             deeper = tree / "Build" / "Products" / "Debug" / "SourcePackages"
             if store == "repositories":
                 (deeper / "repositories" / "other-1a2b3c4d").mkdir(parents=True)
-                reason = "holds a git repository at SourcePackages/checkouts/dep/.git"
+                first = "holds a git repository at SourcePackages/checkouts/dep/.git"
+                reason = "holds a mirror in Build/Products/Debug/SourcePackages/repositories/"
             else:
                 upstream_clone(home, deeper / "checkouts" / "other")
-                reason = "holds a git repository at Build/Products/Debug/SourcePackages/checkouts/other/.git"
+                first = reason = "holds a git repository at Build/Products/Debug/SourcePackages/checkouts/other/.git"
             settle(base, 30)
             hits = list(hh.repository_hits(tree))
-            assert hits[0].reason == reason and len(hits) == 2, hits
+            assert hits[0].reason == first and len(hits) == 2, hits
+            # Kody on PR 449: the row names what keeps the intermediates, not the clone every root has.
             assert hh._test_cache_scratch_finding(tree) == (reason, False), store
             assert _hh261_offered(hh) == [], store
             assert output.is_dir()
@@ -5276,8 +5281,9 @@ def test_hh261_intermediates_stay_when_a_later_folder_cannot_be_read(hh):
             return real_listdir(path, *args)
 
         with mock.patch.object(hh.os, "listdir", side_effect=sealed):
+            # The reason is the folder that kept them, not the clone every built root has.
             assert hh._test_cache_scratch_finding(tree) == \
-                ("holds a git repository at SourcePackages/checkouts/dep/.git", False)
+                ("could not read SourcePackages/repositories/dep-1a2b3c4d (PermissionError)", False)
             assert _hh261_offered(hh) == []
         assert output.is_dir()
 
@@ -5299,6 +5305,64 @@ def test_hh261_the_git_free_gate_reads_where_each_hit_is(hh):
         assert hh._hits_allow_intermediates([hit("SourcePackages/checkouts/a/.git"), hit(where)]) is False, where
     assert hh._hits_allow_intermediates([hit("SourcePackages/repositories/dep-1a2b3c4d", True)]) is False
     assert hh._hits_allow_intermediates([]) is False, "a root kept for no repository is not this gate's"
+
+
+def test_hh261_the_test_cache_finding_walks_the_root_once(hh):
+    """Kody on PR 449: the clone proof takes the `.git` paths the repository
+    walk found, so a multi-gigabyte root is walked for them once, and the
+    answer matches the proof's own walk.  A dirty clone found that way still
+    keeps the intermediates."""
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        blob(tree / "Build" / "Intermediates.noindex" / "XCBuildData" / "build.db")
+        upstream_clone(home, tree / "SourcePackages" / "checkouts" / "dep")
+        other = upstream_clone(home, tree / "SourcePackages" / "checkouts" / "other")
+        settle(base, 30)
+        walks = []
+        real_find = hh.find_paths
+
+        def counted(args, *rest, **kw):
+            if ".git" in args:
+                walks.append(list(args))
+            return real_find(args, *rest, **kw)
+
+        with mock.patch.object(hh, "find_paths", side_effect=counted):
+            answer = hh._test_cache_scratch_finding(tree)
+        assert answer == ("holds a git repository at SourcePackages/checkouts/dep/.git", True), answer
+        assert len(walks) == 1, walks
+        assert hh._clones_allow_intermediates(tree) is True, "the proof's own walk agrees"
+        (other / "edited.txt").write_text("local work", encoding="utf-8")
+        settle(base, 30)
+        assert hh._clones_allow_intermediates(tree) is False, "the control: the dirty clone is seen"
+        assert hh._test_cache_scratch_finding(tree)[1] is False
+
+
+def test_hh261_xcode_artifacts_reports_a_checkout_whose_walk_ends_unread_after_a_clone(hh):
+    """Kody on PR 449: a checkout base holding SwiftPM's clone and a folder
+    the walk could not read is a report row, as the rollout says, not
+    skipped as if the walk had finished."""
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        upstream_clone(home, tree / "SourcePackages" / "checkouts" / "dep")
+        mirror = swiftpm_mirror(home, tree / "SourcePackages" / "repositories")
+        settle(base, 30)
+        refusal, incomplete = hh._hoghunter_lane_refusal(str(base))
+        assert incomplete is False and refusal.endswith("SourcePackages/checkouts/dep/.git"), refusal
+        assert not any(c.path == str(base) for c in hh.rule_xcode_artifacts()), "the control: kept, no row"
+        real_listdir = os.listdir
+
+        def sealed(path, *args):
+            if os.fspath(path) == str(mirror):
+                raise PermissionError(13, "sealed")
+            return real_listdir(path, *args)
+
+        with mock.patch.object(hh.os, "listdir", side_effect=sealed):
+            refusal, incomplete = hh._hoghunter_lane_refusal(str(base))
+            rows = [c for c in hh.rule_xcode_artifacts() if c.path == str(base)]
+        assert incomplete is True and refusal.startswith("could not read "), refusal
+        assert "SourcePackages/repositories/dep-1a2b3c4d" in refusal, refusal
+        assert [(c.op, c.tier) for c in rows] == [("report", "ask-first")], rows
+        assert base.is_dir() and mirror.is_dir()
 
 
 def test_hh261_the_intermediates_recheck_finds_a_repository_written_after_the_scan(hh):

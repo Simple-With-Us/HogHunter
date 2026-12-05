@@ -3661,8 +3661,19 @@ def repository_finding(tree: Path) -> RepositoryFinding | None:
     own DerivedData folder and dev-caches' SwiftPM cache in
     ~/Library/Caches/org.swift.swiftpm.  Those are caches Xcode and SwiftPM
     own and rebuild themselves, and the rules delete them as deleting
-    Derived Data in Xcode and `swift package purge-cache` do."""
-    return next(repository_hits(tree), None)
+    Derived Data in Xcode and `swift package purge-cache` do.
+
+    A walk that ended at a folder it could not read is named over an
+    earlier repository: the tree is kept either way, but the caller's
+    incomplete_walk flag must survive (xcode-artifacts reports such a
+    checkout as a row).  repository_hits yields that finding last."""
+    first = None
+    for hit in repository_hits(tree):
+        if hit.incomplete_walk:
+            return hit
+        if first is None:
+            first = hit
+    return first
 
 
 def repository_refusal(tree: Path) -> str | None:
@@ -3689,6 +3700,14 @@ _MAX_NESTED_CLONES = 32
 _ROOT_SWIFTPM_STORES = frozenset({("SourcePackages", "checkouts"), ("SourcePackages", "repositories")})
 
 
+def _hit_keeps_intermediates(hit: RepositoryFinding) -> bool:
+    """Whether this one hit keeps a DerivedData root's intermediates: the
+    walk did not finish, or the repository is outside the root's own
+    `SourcePackages/checkouts` and `SourcePackages/repositories`, names
+    matched exactly."""
+    return hit.incomplete_walk or Path(hit.where).parts[:2] not in _ROOT_SWIFTPM_STORES
+
+
 def _hits_allow_intermediates(hits: Sequence[RepositoryFinding]) -> bool:
     """Whether every repository found in this DerivedData root sits in
     SwiftPM's own stores at its top, decided without git.
@@ -3699,11 +3718,10 @@ def _hits_allow_intermediates(hits: Sequence[RepositoryFinding]) -> bool:
     inside Build/Intermediates.noindex, which the delete would take with
     it; under Build/Products; or in a `SourcePackages` deeper in the root.
     No hits at all is False, as that root is not kept for a repository."""
-    return bool(hits) and all(
-        not hit.incomplete_walk and Path(hit.where).parts[:2] in _ROOT_SWIFTPM_STORES for hit in hits)
+    return bool(hits) and not any(_hit_keeps_intermediates(hit) for hit in hits)
 
 
-def _clones_allow_intermediates(tree: Path) -> bool:
+def _clones_allow_intermediates(tree: Path, gits: Sequence[str] | None = None) -> bool:
     """Whether the clones in this DerivedData root leave its intermediates
     free to go, by the proof the older rules used before HH-261.  It is
     one of two gates, beside _hits_allow_intermediates.
@@ -3723,12 +3741,19 @@ def _clones_allow_intermediates(tree: Path) -> bool:
     root's own `SourcePackages/checkouts` already keeps the intermediates
     through that gate.  The content walk refuses a `.git` file at
     SwiftPM's path first, too.  So the tests for those checks ask this
-    function directly."""
-    try:
-        gits = find_paths([str(tree), "-iname", ".git", "-prune"],
-                          timeout=probe_timeout(60.0), fail_closed=True)
-    except (subprocess.TimeoutExpired, OSError, ValueError):
-        return False
+    function directly.
+
+    `gits` is every `.git` in the root, as the `.git` hits of a finished
+    repository_hits walk list them: that walk runs the same `find -iname
+    .git -prune`, so _test_cache_scratch_finding passes them in rather than
+    walking a multi-gigabyte root a second time.  Without it the root is
+    walked here."""
+    if gits is None:
+        try:
+            gits = find_paths([str(tree), "-iname", ".git", "-prune"],
+                              timeout=probe_timeout(60.0), fail_closed=True)
+        except (subprocess.TimeoutExpired, OSError, ValueError):
+            return False
     if len(gits) > _MAX_NESTED_CLONES:
         return False
     for found in gits:
@@ -4471,18 +4496,24 @@ def _xcode_scratch_refusal(tree: Path) -> str | None:
 
 def _test_cache_scratch_finding(tree: Path) -> tuple[str | None, bool]:
     """Check content and repositories before asking about processes or open
-    files.  The reason is repository_finding's.  The flag says the root is
-    kept only for SwiftPM's repositories in its own stores and its
-    intermediates may still go: every hit is in those stores
-    (_hits_allow_intermediates, no git), asked first, and the clone proof
-    passes (_clones_allow_intermediates)."""
+    files.  The flag says the root is kept only for SwiftPM's repositories
+    in its own stores and its intermediates may still go: every hit is in
+    those stores (_hits_allow_intermediates, no git), asked first, and the
+    clone proof passes (_clones_allow_intermediates), fed the `.git` paths
+    this one walk found.  The reason names the first hit that keeps the
+    intermediates, so a row names what kept them rather than the SwiftPM
+    clone every built root has; with none, the first hit."""
     refusal = _xcode_scratch_content_refusal(tree)
     if refusal:
         return refusal, False
     hits = list(repository_hits(tree))
     if not hits:
         return None, False
-    return hits[0].reason, _hits_allow_intermediates(hits) and _clones_allow_intermediates(tree)
+    reason = next((hit for hit in hits if _hit_keeps_intermediates(hit)), hits[0]).reason
+    if not _hits_allow_intermediates(hits):
+        return reason, False
+    gits = [os.path.join(str(tree), hit.where) for hit in hits if os.path.basename(hit.where).lower() == ".git"]
+    return reason, _clones_allow_intermediates(tree, gits)
 
 
 def _test_cache_intermediates_refusal(output: Path) -> str | None:
