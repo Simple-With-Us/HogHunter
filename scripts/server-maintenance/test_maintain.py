@@ -562,15 +562,14 @@ class MaintenanceTests(unittest.TestCase):
         self.tool.runner = lambda argv: (0, "Driver: docker\nEndpoint: default\n" if argv[-1] == "inspect" else "\n".join(map(json.dumps, records)))
         self.assertEqual(self.tool.docker_candidates("docker-build-cache"), ["old1234567890"])
 
-    def test_git_tmp_pack_ignores_source_trees_and_uses_one_hour_floor(self):
+    def test_git_tmp_pack_ignores_source_trees_and_uses_seven_day_floor(self):
         # Dense source tree must not consume WALK_LIMIT or hide pack tmp files,
-        # and files aged >= 1h (e.g. 2h) are eligible even when < 7d old.
+        # and the 7-day safety floor is preserved so active SMB pack writes are safe.
         target = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_1234", b"packdata")
         recent = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_fresh", b"fresh")
         for i in range(15):
             self.make_file(f"mnt/fleet-extra/Code/repo/src/dir{i}/file.ts", b"code")
-        os.utime(target, (self.now - 7200, self.now - 7200))
-        os.utime(recent, (self.now - 300, self.now - 300))
+        os.utime(recent, (self.now - 3 * 86400, self.now - 3 * 86400))
         with patch.object(m, "WALK_LIMIT", 10):
             candidates = self.tool.walk_files("git-tmp-pack")
         self.assertEqual([p for p, _ in candidates], [str(target)])
@@ -592,6 +591,8 @@ class MaintenanceTests(unittest.TestCase):
         agent_tmp = self.make_file("mnt/fleet-extra/agent-cache/tmp/junk.log", b"tmp")
         uv_cache = self.make_file("mnt/fleet-extra/agent-cache/cache/uv/wheel.whl", b"wheeldata")
         git_keep = self.make_file("mnt/fleet-extra/apps/scratch/repo/.git/config", b"git")
+        wt_marker = self.make_file("mnt/fleet-extra/apps/scratch/worktree/.git", b"gitdir: /somewhere\n")
+        wt_file = self.make_file("mnt/fleet-extra/apps/scratch/worktree/notes.txt", b"keepwt")
         kept = self.make_file("mnt/fleet-extra/apps/scratch/protected/file.txt", b"keep")
         (kept.parent / ".janitor-keep").touch()
         result = self.tool.execute("run", ["fleet-scratch", "fleet-agent-cache"], True)
@@ -600,6 +601,8 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse(agent_tmp.exists())
         self.assertFalse(uv_cache.exists())
         self.assertTrue(git_keep.exists())
+        self.assertTrue(wt_marker.exists())
+        self.assertTrue(wt_file.exists())
         self.assertTrue(kept.exists())
         dev_key = str(self.root.stat().st_dev)
         expected_bytes = len(b"scratch") + len(b"tmp") + len(b"wheeldata")
@@ -650,6 +653,20 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(clone_nm.exists())
         expected_bytes = len(b"singlelink") + len(b"bin")
         self.assertEqual(result["removed_file_bytes"], expected_bytes)
+
+    def test_fleet_lane_deps_skips_tracked_trees_and_git_probe_failures(self):
+        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-tracked"
+        lane.mkdir(parents=True)
+        (lane / ".git").write_text("gitdir: x\n")
+        tracked = lane / "node_modules/vendor/index.js"
+        tracked.parent.mkdir(parents=True)
+        tracked.write_bytes(b"tracked")
+        self.tool.runner = lambda argv: (0, "node_modules/vendor/index.js\0")
+        self.assertEqual(self.tool.lane_deps_candidates(), [])
+        self.tool.runner = lambda argv: (128, "")
+        self.assertEqual(self.tool.lane_deps_candidates(), [])
+        self.tool.runner = lambda argv: (0, "")
+        self.assertEqual(len(self.tool.lane_deps_candidates()), 1)
 
     def test_fleet_lane_deps_handles_over_limit_pnpm_subdirs_without_partial_abort(self):
         # A node_modules or .pnpm subdirectory with >= LIMIT (1000) entries

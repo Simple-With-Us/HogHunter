@@ -55,7 +55,7 @@ FILE_SPECS = {
 # active ``*.journal``; node caches are only the fixed cache roots below,
 # which is what makes the sweep cross-filesystem onto the fleet volume.
 WALK_SPECS = {
-    "git-tmp-pack": (("/mnt/fleet-extra/Code", "/root/Code"), r"tmp_pack_[A-Za-z0-9_.-]+", 3600, 6),
+    "git-tmp-pack": (("/mnt/fleet-extra/Code", "/root/Code"), r"tmp_pack_[A-Za-z0-9_.-]+", 7 * 86400, 6),
     "node-package-cache": (("/root/.npm/_cacache", "/root/.cache/pnpm",
                             "/root/.local/share/pnpm/store", "/root/.pnpm-store",
                             "/home/jay/.npm/_cacache", "/home/jay/.cache/pnpm",
@@ -674,11 +674,17 @@ class Maintenance:
                         listing = list(entries)
                 except OSError:
                     continue
+                if any(entry.name == ".git" for entry in listing):
+                    # Any directory holding a .git file or directory is a checkout/worktree:
+                    # never strip files or descend inside it.
+                    continue
                 for entry in listing:
                     self.check()
                     visited += 1
                     if visited > WALK_LIMIT:
                         raise ValueError("walk inventory limit")
+                    if entry.name in (".git", "node_modules"):
+                        continue
                     try:
                         s = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -688,8 +694,7 @@ class Maintenance:
                             self.record_mismatch("fleet-scratch", "/" + str(Path(entry.path).relative_to(self.root)),
                                                  intended, s.st_dev, Path(entry.path))
                             continue
-                        if (depth < 8 and not entry.is_symlink()
-                                and entry.name not in (".git", "node_modules")):
+                        if depth < 8 and not entry.is_symlink():
                             stack.append((Path(entry.path), depth + 1))
                         continue
                     if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
@@ -750,6 +755,15 @@ class Maintenance:
                 else:
                     return None
         return total
+
+    def has_tracked_files(self, lane_path, target_path):
+        """Return True (fail closed) if git tracks any file under target_path or if git fails."""
+        try:
+            rel = str(Path(target_path).relative_to(lane_path))
+        except ValueError:
+            return True
+        code, out = self.runner(["/usr/bin/git", "-C", str(lane_path), "ls-files", "-z", "--", rel])
+        return code != 0 or bool(out)
 
     def lane_deps_candidates(self):
         """Find idle regenerable dependency/build dirs inside linked worktrees."""
@@ -825,6 +839,8 @@ class Maintenance:
                                 continue
                             if self.clock() - max(ds.st_mtime, ds.st_ctime) < LANE_DEPS_AGE:
                                 continue
+                            if self.has_tracked_files(lane_path, entry.path):
+                                continue
                             size = self.lane_dep_tree_idle_bytes(entry.path, LANE_DEPS_AGE, active, intended)
                             if size is None:
                                 continue
@@ -835,6 +851,18 @@ class Maintenance:
         candidates.sort(key=lambda item: item[0])
         return candidates
 
+    @staticmethod
+    def lane_root_for(target_path):
+        """Nearest ancestor holding a regular .git file (linked worktree root), or None."""
+        for ancestor in target_path.parents:
+            git_marker = ancestor / ".git"
+            try:
+                if stat.S_ISREG(git_marker.stat(follow_symlinks=False).st_mode):
+                    return ancestor
+            except OSError:
+                continue
+        return None
+
     def remove_lane_deps(self, candidates, progress=None):
         """Remove verified idle lane dependency/build trees bottom-up via O_NOFOLLOW fds."""
         active = self.active_files()
@@ -844,6 +872,9 @@ class Maintenance:
             tree = Path(full_path)
             if self.protected(tree.parent):
                 raise ValueError("directory became protected")
+            lane_root = self.lane_root_for(tree)
+            if lane_root is None or self.has_tracked_files(lane_root, tree):
+                continue
             try:
                 after = tree.stat(follow_symlinks=False)
             except FileNotFoundError:
@@ -897,6 +928,9 @@ class Maintenance:
                 continue
             if self.protected(tree.parent):
                 raise ValueError("directory became protected")
+            lane_root = self.lane_root_for(tree)
+            if lane_root is None or self.has_tracked_files(lane_root, tree):
+                continue
             for path, s, _is_dir, is_link in sorted((e for e in entries if not e[2]), key=lambda e: e[0], reverse=True):
                 self.check()
                 parent = Path(path).parent
@@ -1276,7 +1310,7 @@ class Maintenance:
         for full_path, before in candidates:
             self.check()
             tree = Path(full_path)
-            if self.protected(tree.parent):
+            if self.protected(tree):
                 raise ValueError("directory became protected")
             try:
                 after = tree.stat(follow_symlinks=False)
