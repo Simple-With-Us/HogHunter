@@ -719,7 +719,7 @@ private struct MaintenanceSettingsContent: View {
                         .labelsHidden()
                         .help("Choose 1 to 90 whole days")
                     }
-                    Text("Choose 1 to 90 whole days; default 7 days.\u{00A0} Only clean, merged, inactive worktrees are eligible.")
+                    Text("Choose 1 to 90 whole days; default \(MaintainDefaults.worktreeRetireMinDays) days.\u{00A0} Only clean, merged, inactive worktrees are eligible.")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
@@ -1489,6 +1489,10 @@ private struct AdvancedSettingsTab: View {
                 values[InfisicalKey.refreshInterval] = String(store.refreshInterval)
                 values[InfisicalKey.alertThresholdPercent] = String(store.alertThresholdPercent)
                 values[InfisicalKey.alertSustainedMinutes] = String(store.alertSustainedMinutes)
+                // The one Maintain knob the app writes to Infisical itself:
+                // its live value, never the shipped default over the owner's
+                // choice (HH-270).
+                values[InfisicalKey.maintainJanitorRetireMinDays] = String(store.maintain.worktreeRetireMinDays)
                 for (key, value) in values {
                     try await infisical.set(value, forKey: key, expectedGeneration: expectedGeneration)
                 }

@@ -3,6 +3,17 @@ import Combine
 import CoreFoundation
 import Foundation
 
+/// Maintain's shipped values, readable from any isolation context.
+enum MaintainDefaults {
+    /// The shipped merged-worktree retention, and the value an unusable one
+    /// falls back to: the same 3 days as `DEFAULT_LANES["retire_min_days"]`
+    /// in scripts/vacuum/config.py and `lanes.retire_min_days` in
+    /// config/robotic-vacuum.json (HH-236, HH-270).  Kept here rather than
+    /// in CompanionMaintainLimits because the iPhone target compiles that
+    /// file and does not need this number.
+    static let worktreeRetireMinDays = 3
+}
+
 /// Reads Maintain status from the on-disk store the Python engine maintains.
 ///
 /// One instance lives in `HogStore` and is shared by the Mac's Storage tab and
@@ -41,7 +52,7 @@ final class MaintainStore: ObservableObject {
 
     // Maintenance tuning knobs
     @Published var lowFreeGiB: Double = 80.0
-    @Published var worktreeRetireMinDays: Int = 7
+    @Published var worktreeRetireMinDays: Int = MaintainDefaults.worktreeRetireMinDays
     @Published private(set) var worktreeRetireDaysPersisted = true
     @Published var pm2LogsCapMB: Int = 50
     @Published var coolifySSHHost: String = ""
@@ -181,11 +192,13 @@ final class MaintainStore: ObservableObject {
         let json = (try? Data(contentsOf: configURL))
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         let lanes = json?["lanes"] as? [String: Any]
-        let fileRetireDays = Self.validRetireDays(lanes?["retire_min_days"]) ?? 3
+        let fileRetireDays = Self.validRetireDays(lanes?["retire_min_days"]) ?? MaintainDefaults.worktreeRetireMinDays
         let infisicalRetireText = infisical.isConfigured
             ? infisicalStore.string(for: InfisicalKey.maintainJanitorRetireMinDays)
             : nil
-        let retireDays = infisicalRetireText.map { Self.validRetireDays($0) ?? 3 } ?? fileRetireDays
+        let retireDays = infisicalRetireText.map {
+            Self.validRetireDays($0) ?? MaintainDefaults.worktreeRetireMinDays
+        } ?? fileRetireDays
         if worktreeRetireDaysPersisted, worktreeRetireMinDays != retireDays {
             worktreeRetireMinDays = retireDays
         }
@@ -253,7 +266,7 @@ final class MaintainStore: ObservableObject {
     /// mirrors it to config.json for launchd's standalone Python scheduler.
     func saveWorktreeRetireMinDays() {
         guard CompanionMaintainLimits.worktreeRetireDaysRange.contains(worktreeRetireMinDays) else {
-            worktreeRetireMinDays = 7
+            worktreeRetireMinDays = MaintainDefaults.worktreeRetireMinDays
             return
         }
         worktreeRetireDaysPersisted = false

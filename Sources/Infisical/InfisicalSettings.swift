@@ -143,7 +143,7 @@ enum InfisicalDefaults {
         InfisicalKey.maintainCoolifySshHost: "",
         InfisicalKey.maintainJanitorMaxLoadHard: "250",
         InfisicalKey.maintainJanitorLowFreeGib: "80",
-        InfisicalKey.maintainJanitorRetireMinDays: "7",
+        InfisicalKey.maintainJanitorRetireMinDays: String(MaintainDefaults.worktreeRetireMinDays),
         InfisicalKey.maintainWatchDiskFreeWarnGb: "25",
         InfisicalKey.maintainWatchSwapUsedPct: "90",
     ]
