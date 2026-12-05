@@ -51,7 +51,7 @@ import xml.parsers.expat
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterable, NamedTuple, Sequence
+from typing import Callable, Iterable, Iterator, NamedTuple, Sequence
 
 # --------------------------------------------------------------------------
 # Constants and machine facts
@@ -2312,16 +2312,20 @@ def rule_dev_caches() -> list[Candidate]:
 
 
 # Where scripts/xcodegen-post.sh puts each Hog Hunter checkout's default
-# DerivedData.  It is on the internal disk because an ad hoc test host run from a
+# DerivedData.  It is on the internal disk because an ad hoc test host run from a
 # removable volume raises a permission prompt on every build, and it costs about
-# 3.8 GB per lane, so it has to be swept per checkout: as one tree, one busy lane
-# would keep every stale lane on disk.
+# 3.8 GB per lane, so it is read per checkout: as one tree, one busy lane would
+# keep every stale lane on disk.  Since HH-261 a base with a repository inside
+# stays, and every base a build has used holds SwiftPM clones of Sparkle and
+# sentry-cocoa, so this rule keeps those; xcode-scratch's intermediates delete
+# is what reclaims there.
 _HOGHUNTER_DERIVED_DATA = "Library/Caches/HogHunterDerivedData"
 
 
 def _hoghunter_lane_refusal(s: str) -> tuple[str | None, bool]:
     """Why this checkout's Debug builds must stay, or None.  Asked at the scan
-    and again right before the delete.  An incomplete Git walk is reportable."""
+    and again right before the delete.  A repository walk that did not finish
+    is reportable."""
     d = Path(s)
     if d.is_symlink() or not d.is_dir() or is_forbidden(s) or has_keep_sentinel(s):
         return "not a plain folder, or it is marked to keep", False
@@ -2333,11 +2337,11 @@ def _hoghunter_lane_refusal(s: str) -> tuple[str | None, bool]:
     verdict = holds_keep_sentinel(s, probe_timeout(60.0))
     if verdict.found or not verdict.known:
         return "holds a keep marker, or the look failed", False
-    # xcode-scratch can report an unpublished dependency within this base.
-    # The older checkout-wide rule must honor the same Git proof.
-    clone = _clone_refusal(d, require_complete=True)
-    if clone is not None:
-        return clone.reason, clone.incomplete_walk
+    # Any repository inside keeps the checkout's builds, as it keeps the same
+    # base in xcode-scratch's test-cache sweep (HH-261).
+    finding = repository_finding(d)
+    if finding is not None:
+        return finding.reason, finding.incomplete_walk
     if tree_in_use(s):
         return "held open", False
     return None, False
@@ -2360,7 +2364,7 @@ def _integration_cache_refusal(s: str) -> str | None:
     the scan and again right before the delete on a fresh open-file listing,
     the same shape as the lane refusal above.  The rest is the full
     xcode-scratch chain -- identity, the three idleness clocks, precious
-    contents, deep marker, nested clones, open handles, cwd and full-path
+    contents, deep marker, any repository inside, open handles, cwd and full-path
     probes -- so the pool keeps every promise the policy JSON makes.  The one
     gate left out is the bare-folder-name probe:  `build` is a word half this
     Mac's command lines carry, it would starve the pool, and the full-path
@@ -2372,7 +2376,7 @@ def _integration_cache_refusal(s: str) -> str | None:
     if refusal is not None:
         return refusal
     # Cheap gates first, so an active or held-open cache never pays the three
-    # full-tree walks (precious, deep marker, clones) this helper ends with
+    # full-tree walks (precious, deep marker, repositories) this helper ends with
     # (review of PR 390).  The gates are conjunctive, so the order only
     # changes what a refusal costs, never which trees refuse.
     idle_min, idle_label = _xcode_scratch_idle_min(read_disk_free())
@@ -2392,7 +2396,7 @@ def _integration_cache_refusal(s: str) -> str | None:
     marker = holds_keep_sentinel(s, probe_timeout(60.0))
     if marker.found or not marker.known:
         return "holds a keep marker, or the look failed"
-    nested = regenerable_clones_only(d)
+    nested = repository_refusal(d)
     if nested is not None:
         return nested
     return None
@@ -3537,17 +3541,8 @@ def rule_agent_state() -> list[Candidate]:
 
 
 # --------------------------------------------------------------------------
-# Nested git repositories inside a tree we might delete
+# Repositories inside a tree we might delete
 # --------------------------------------------------------------------------
-
-# SwiftPM keeps a real clone of each dependency beside the build, rebuilt from
-# Package.resolved.  These are the only clones a build-output rule accepts, and
-# only with the proof in regenerable_clones_only.  Every other `.git`, a `.git`
-# file above all (a linked worktree), keeps the tree.
-_SOURCEPACKAGES_CLONE_RE = re.compile(r"(?:.*/)?SourcePackages/checkouts/[^/]+/\.git")
-_DOT_BUILD_CLONE_RE = re.compile(r"checkouts/[^/]+/\.git")
-_MAX_NESTED_CLONES = 32
-
 
 # These outrank -C, so a caller that exported one (a git hook, a wrapper) would
 # have every answer come from the wrong repository.
@@ -3578,78 +3573,191 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess | None:
         return None
 
 
-class _CloneRefusal(NamedTuple):
+class RepositoryFinding(NamedTuple):
     reason: str
-    unproven_history: bool = False
+    # The walk did not finish, or a folder in it could not be read: nobody can
+    # tell what it holds, which is not the same as having found a repository.
     incomplete_walk: bool = False
+    # Relative to the tree: the repository or store found, the folder that
+    # could not be read, or "." when the walk itself failed.
+    where: str = "."
 
 
-def _clone_refusal(target: Path, *, require_complete: bool = False,
-                   check_all: bool = False) -> _CloneRefusal | None:
-    """Why a nested git entry keeps this tree, or None when none does.
-
-    Playbook rule 3: git never looks inside an ignored folder, so a clone there
-    is invisible, and it may hold the only copy of something.  A SwiftPM clone
-    is the one narrow exception, and only when it can prove it holds nothing:
-    a real `.git` directory at SwiftPM's own path, a clean status that counts
-    untracked and ignored files whatever git's config says, no file flagged to
-    hide its edits, and every ref (stashes and local tags and branches among
-    them) reachable from a remote-tracking ref.  A tag is no proof, because a
-    local one is never pushed.  So a clone with upstream tags that no fetched
-    branch reaches stays too.
-
-    With check_all, a complete walk is required and a direct SwiftPM checkout
-    with unreachable commits is remembered while the other clones are checked.
-    """
+def repository_hits(tree: Path) -> Iterator[RepositoryFinding]:
+    """Every repository repository_finding would name in this tree, in the
+    order it would name them.  A walk that does not finish, or a folder in it
+    that cannot be read, ends the list as an incomplete_walk finding, since
+    nothing after it can be told.  No git command runs."""
     try:
-        args = [str(target), "-iname", ".git", "-prune"]
-        gits = find_paths(args, timeout=probe_timeout(60.0), fail_closed=require_complete or check_all)
+        found = find_paths([str(tree), "(", "-iname", ".git", "-prune", "-o", "-iname", "HEAD",
+                            "-o", "-type", "d", "-iname", "repositories", ")"],
+                           probe_timeout(60.0), fail_closed=True)
     except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
-        return _CloneRefusal(f"could not complete the nested repository walk ({type(exc).__name__})",
-                             incomplete_walk=True)
+        yield RepositoryFinding(f"could not walk it for repositories ({type(exc).__name__})", True)
+        return
+    stores = []
+    for path in sorted(found):
+        name = os.path.basename(path).lower()
+        if name == ".git":
+            rel = os.path.relpath(path, tree)
+            yield RepositoryFinding(f"holds a git repository at {rel}", where=rel)
+            continue
+        if name == "repositories":
+            stores.append(path)
+            continue
+        here = os.path.dirname(path)
+        rel = os.path.relpath(here, tree)
+        try:
+            beside = {entry.lower() for entry in os.listdir(here)}
+        except OSError as exc:
+            yield RepositoryFinding(f"could not read {rel} ({type(exc).__name__})", True, rel)
+            return
+        if beside & {"objects", "refs", "commondir"}:
+            yield RepositoryFinding(f"holds a git repository at {rel}", where=rel)
+    for store in stores:
+        rel = os.path.relpath(store, tree)
+        if rel.lower() != "repositories" and os.path.basename(os.path.dirname(store)).lower() != "sourcepackages":
+            continue
+        try:
+            with os.scandir(store) as entries:
+                holds = any(entries)
+        except OSError as exc:
+            yield RepositoryFinding(f"could not read {rel}/ ({type(exc).__name__})", True, rel)
+            return
+        if holds:
+            yield RepositoryFinding(f"holds a mirror in {rel}/", where=rel)
+
+
+def repository_finding(tree: Path) -> RepositoryFinding | None:
+    """Why a git repository inside this tree keeps it, or None: the first of
+    repository_hits.
+
+    Playbook rule 3: git never looks inside an ignored folder, so a clone
+    there is invisible, and it may hold the only copy of a commit.  Nothing
+    on this disk proves it does not.  SwiftPM makes each checkout with
+    `git clone --shared --no-checkout` from its mirror in `repositories/`
+    inside the same cache, so origin goes with the delete, and three
+    adversarial reviews during HH-258 broke every narrower proof: a commit
+    pushed to the in-cache mirror, `git gc` emptying the clone's own store,
+    push URLs, insteadOf rules and legacy remote files, stale
+    remote-tracking refs, loopback spellings and transport helpers,
+    reflog-only commits, submodule stores in .git/modules.
+
+    So each rule that asks it keeps a tree when any repository is inside,
+    and no git command is run to decide it (HH-258 for the nested caches,
+    HH-261 for the older rules, owner decision of Dec 5): xcode-scratch for
+    a direct child, the integration build caches, the app's test cache in
+    both rules that read it, the nested caches, and stale-build-output.  It
+    keeps a tree for a `.git` anywhere inside; a git directory anywhere
+    inside, bare or not (a `HEAD` of any type, with `objects`, `refs` or a
+    `commondir` file beside it); or anything in a SwiftPM `repositories/`
+    store, at the top or under any `SourcePackages`, where SwiftPM keeps its
+    bare mirrors.  Names are matched in any case, because APFS is
+    case-insensitive.  A walk that does not finish keeps the tree too,
+    since an unreadable folder can hide a repository.
+
+    Rules not named here do not ask it, among them two that delete trees
+    SwiftPM's clones and mirrors sit in: xcode-artifacts' loop over Xcode's
+    own DerivedData folder and dev-caches' SwiftPM cache in
+    ~/Library/Caches/org.swift.swiftpm.  Those are caches Xcode and SwiftPM
+    own and rebuild themselves, and the rules delete them as deleting
+    Derived Data in Xcode and `swift package purge-cache` do."""
+    return next(repository_hits(tree), None)
+
+
+def repository_refusal(tree: Path) -> str | None:
+    """The reason repository_finding gives, for a rule that needs no more."""
+    finding = repository_finding(tree)
+    return finding.reason if finding is not None else None
+
+
+# The test cache's intermediates-only delete (HH-257).  repository_finding
+# keeps a DerivedData root that holds SwiftPM's clones or mirrors, but the
+# root's Build/Intermediates.noindex is build output a rebuild writes again.
+# It may go only when two gates pass.  _hits_allow_intermediates,
+# without git, finds every repository in the root in SwiftPM's own stores at
+# its top, so none is inside the intermediates or anywhere else a rebuild
+# does not make.  _clones_allow_intermediates, the clone proof the older
+# rules used, keeps a dirty clone from releasing them, so they go only where
+# the rules before HH-261 deleted at least that much.  Neither gate lets a
+# tree with a repository go; they only narrow this one smaller delete.
+_SOURCEPACKAGES_CLONE_RE = re.compile(r"(?:.*/)?SourcePackages/checkouts/[^/]+/\.git")
+_MAX_NESTED_CLONES = 32
+
+
+# Where SwiftPM keeps its clones and mirrors in a DerivedData root, by exact name.
+_ROOT_SWIFTPM_STORES = frozenset({("SourcePackages", "checkouts"), ("SourcePackages", "repositories")})
+
+
+def _hits_allow_intermediates(hits: Sequence[RepositoryFinding]) -> bool:
+    """Whether every repository found in this DerivedData root sits in
+    SwiftPM's own stores at its top, decided without git.
+
+    True when the walk finished and each hit lies inside the root's
+    `SourcePackages/checkouts` or `SourcePackages/repositories`, names
+    matched exactly.  A hit anywhere else keeps the intermediates:
+    inside Build/Intermediates.noindex, which the delete would take with
+    it; under Build/Products; or in a `SourcePackages` deeper in the root.
+    No hits at all is False, as that root is not kept for a repository."""
+    return bool(hits) and all(
+        not hit.incomplete_walk and Path(hit.where).parts[:2] in _ROOT_SWIFTPM_STORES for hit in hits)
+
+
+def _clones_allow_intermediates(tree: Path) -> bool:
+    """Whether the clones in this DerivedData root leave its intermediates
+    free to go, by the proof the older rules used before HH-261.  It is
+    one of two gates, beside _hits_allow_intermediates.
+
+    True when every `.git` in the root is a real directory at SwiftPM's path
+    (`SourcePackages/checkouts/<name>/.git`) with a clean status that counts
+    untracked and ignored files whatever git's config says and no file
+    flagged to hide its edits, and when its every ref (stashes and local
+    tags and branches among them) is reachable from a remote-tracking ref,
+    or the clone sits directly in the root's `SourcePackages/checkouts`.
+    The first is where the old proof deleted the whole root; the second is
+    the one failure after which it still took the intermediates.  No `.git`
+    at all is True too, as the old proof deleted that root whole.  A walk
+    that does not finish, more than _MAX_NESTED_CLONES clones, a git command
+    that cannot answer and no time left are all False.  Beside the other
+    gate the history check never decides alone: a clone anywhere but the
+    root's own `SourcePackages/checkouts` already keeps the intermediates
+    through that gate.  The content walk refuses a `.git` file at
+    SwiftPM's path first, too.  So the tests for those checks ask this
+    function directly."""
+    try:
+        gits = find_paths([str(tree), "-iname", ".git", "-prune"],
+                          timeout=probe_timeout(60.0), fail_closed=True)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return False
     if len(gits) > _MAX_NESTED_CLONES:
-        return _CloneRefusal(f"holds {len(gits)} nested repositories")
-    history_refusal = None
+        return False
     for found in gits:
         if probe_clock_spent():
-            return _CloneRefusal("ran out of time proving its clones")
-        rel = os.path.relpath(found, target)
-        swiftpm = _SOURCEPACKAGES_CLONE_RE.fullmatch(rel) or (
-            target.name == ".build" and _DOT_BUILD_CLONE_RE.fullmatch(rel))
-        if not swiftpm:
-            return _CloneRefusal(f"holds a nested repository at {rel}")
+            return False
+        rel = os.path.relpath(found, tree)
+        if not _SOURCEPACKAGES_CLONE_RE.fullmatch(rel):
+            return False
         try:
             if not stat.S_ISDIR(os.lstat(found).st_mode):
-                return _CloneRefusal(f"holds a linked worktree at {rel}")
+                return False
         except OSError:
-            return _CloneRefusal(f"could not read {rel}")
+            return False
         clone = Path(found).parent
         status = _git(clone, "status", "--porcelain", "--ignored", "--untracked-files=all")
-        if status is None or status.returncode != 0:
-            return _CloneRefusal(f"could not read the status of the clone at {rel}")
-        if status.stdout.strip():
-            return _CloneRefusal(f"the clone at {rel} has local changes")
+        if status is None or status.returncode != 0 or status.stdout.strip():
+            return False
         flags = _git(clone, "ls-files", "-v")
         if flags is None or flags.returncode != 0:
-            return _CloneRefusal(f"could not read the index of the clone at {rel}")
+            return False
         if any(ln[:1] == "S" or ln[:1].islower() for ln in flags.stdout.splitlines()):
-            return _CloneRefusal(f"the clone at {rel} hides edits with skip-worktree or assume-unchanged")
+            return False
         # --all takes in refs/stash, local branches, tags and HEAD.
         local = _git(clone, "rev-list", "--max-count=1", "HEAD", "--all", "--not", "--remotes")
         if local is None or local.returncode != 0:
-            return _CloneRefusal(f"could not read the history of the clone at {rel}")
-        if local.stdout.strip():
-            direct_checkout = Path(rel).parts[:2] == ("SourcePackages", "checkouts")
-            refusal = _CloneRefusal(f"the clone at {rel} has commits no remote holds", direct_checkout)
-            if not check_all or not direct_checkout:
-                return refusal
-            history_refusal = history_refusal or refusal
-    return history_refusal
-
-
-def regenerable_clones_only(target: Path) -> str | None:
-    refusal = _clone_refusal(target)
-    return refusal.reason if refusal is not None else None
+            return False
+        if local.stdout.strip() and Path(rel).parts[:2] != ("SourcePackages", "checkouts"):
+            return False
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -3730,13 +3838,12 @@ def tree_content_refusal(tree: Path, entry_refusal: Callable[[str, str, str, boo
     SwiftPM's own stores are judged as stores: a `checkouts` or
     `repositories` folder at the top of a `.build`, or under `SourcePackages`,
     may hold only clones and `<name>-<8 hex>` mirrors, and what is inside
-    those is not judged here.  A separate gate the caller also asks rules on
-    them: regenerable_clones_only proves each clone in `checkouts` clean and
-    held by a remote for the older rules, and for the HH-258 nested caches
-    _nested_repository_refusal keeps the cache when any repository is inside
-    or anything is in `repositories`.  `top_stores` says the tree is itself a positively
-    identified SwiftPM store root, whatever its name, so `checkouts` and
-    `repositories` at its top are SwiftPM's stores too.    """
+    those is not judged here.  A separate gate every caller also asks rules
+    on them: repository_refusal keeps the tree when any repository is inside
+    or anything is in `repositories` (HH-258, HH-261).  `top_stores` says the
+    tree is itself a positively identified SwiftPM store root, whatever its
+    name, so `checkouts` and `repositories` at its top are SwiftPM's stores
+    too."""
     limit = probe_timeout(60.0)
     if limit <= 0:
         return "no time left to inspect it"
@@ -3783,7 +3890,7 @@ def tree_content_refusal(tree: Path, entry_refusal: Callable[[str, str, str, boo
                     if is_dir and store == "repositories" and not _SWIFTPM_REPOSITORY_RE.fullmatch(entry.name):
                         return f"holds {entry.name} in SwiftPM's repositories, which is not a mirror"
                 elif entry.name == ".git":
-                    child_judge = False  # regenerable_clones_only rules on these
+                    child_judge = False  # repository_refusal keeps the tree for these
                 else:
                     reason = entry_refusal(entry.path, rel, entry.name, is_dir)
                     if reason:
@@ -4170,9 +4277,9 @@ def _test_cache_base_delete_refusal(base: Path) -> str | None:
     marker = holds_keep_sentinel(s, probe_timeout(60.0))
     if marker.found or not marker.known:
         return "holds a keep marker, or the look failed"
-    nested = _clone_refusal(base, require_complete=True)
+    nested = repository_refusal(base)
     if nested:
-        return nested.reason
+        return nested
     if tree_in_use(s):
         return "held open"
     if repo_has_process_cwd(s):
@@ -4358,19 +4465,24 @@ def _xcode_scratch_use_refusal(tree: Path) -> str | None:
 
 def _xcode_scratch_refusal(tree: Path) -> str | None:
     """Every whole-tree gate, rechecked on a fresh open-file listing at apply."""
-    return (_xcode_scratch_content_refusal(tree) or regenerable_clones_only(tree)
+    return (_xcode_scratch_content_refusal(tree) or repository_refusal(tree)
             or _xcode_scratch_use_refusal(tree))
 
 
 def _test_cache_scratch_finding(tree: Path) -> tuple[str | None, bool]:
-    """Check content and Git before asking about processes or open files."""
+    """Check content and repositories before asking about processes or open
+    files.  The reason is repository_finding's.  The flag says the root is
+    kept only for SwiftPM's repositories in its own stores and its
+    intermediates may still go: every hit is in those stores
+    (_hits_allow_intermediates, no git), asked first, and the clone proof
+    passes (_clones_allow_intermediates)."""
     refusal = _xcode_scratch_content_refusal(tree)
     if refusal:
         return refusal, False
-    clone = _clone_refusal(tree, check_all=True)
-    if clone is None:
+    hits = list(repository_hits(tree))
+    if not hits:
         return None, False
-    return clone.reason, clone.unproven_history
+    return hits[0].reason, _hits_allow_intermediates(hits) and _clones_allow_intermediates(tree)
 
 
 def _test_cache_intermediates_refusal(output: Path) -> str | None:
@@ -4411,9 +4523,9 @@ def _test_cache_intermediates_candidate(child: Path, tree: Path) -> Candidate | 
             return "the intermediates scope changed"
         if scope[2] is not None:
             return scope[2]
-        refusal, unproven_history = _test_cache_scratch_finding(tree)
-        if not unproven_history:
-            return refusal or "the SwiftPM history finding changed"
+        refusal, intermediates_only = _test_cache_scratch_finding(tree)
+        if not intermediates_only:
+            return refusal or "the repository finding changed"
         refusal = _test_cache_intermediates_refusal(output) or _xcode_scratch_use_refusal(tree)
         if refusal:
             return refusal
@@ -4425,7 +4537,8 @@ def _test_cache_intermediates_candidate(child: Path, tree: Path) -> Candidate | 
 
     return Candidate(
         category="xcode-scratch", path=str(output), bytes=size,
-        reason="Idle Xcode build intermediates from a checkout whose SwiftPM history needs review",
+        reason="Idle Xcode build intermediates from a DerivedData root kept for the SwiftPM repositories "
+               "in its SourcePackages",
         keep_verdict=MarkerVerdict(False, True), recheck=recheck,
     )
 
@@ -4849,7 +4962,7 @@ def _nested_cache_refusal(tree: Path, kind: str, rechecking: bool = False) -> st
     marker = holds_keep_sentinel(s, probe_timeout(60.0))
     if marker.found or not marker.known:
         return "holds a keep marker, or the look failed"
-    nested = _nested_repository_refusal(tree)
+    nested = repository_refusal(tree)
     if nested:
         return nested
     if tree_in_use(s):
@@ -4863,57 +4976,6 @@ def _nested_cache_refusal(tree: Path, kind: str, rechecking: bool = False) -> st
         return "a running process names it"
     if process_names_path(str(holder)) or process_names_path(holder.name):
         return "a running process names the folder that holds it"
-    return None
-
-
-def _nested_repository_refusal(tree: Path) -> str | None:
-    """Why a git repository inside a nested cache keeps it, or None.
-
-    HH-258.  A clone inside a cache may hold the only copy of a commit, and
-    nothing on this disk proves it does not: SwiftPM clones each checkout
-    from its mirror inside the same cache, so origin goes with the delete,
-    and three adversarial reviews broke every narrower proof (a push to the
-    mirror and `git gc`, push URLs, insteadOf rules, stale remote-tracking
-    refs, loopback spellings, transport helpers).  So for the nested caches
-    any repository keeps the cache, and no git command is run: a `.git`
-    anywhere inside; a git directory anywhere inside, bare or not (a `HEAD`
-    of any type, with `objects`, `refs` or a `commondir` file beside it); or
-    anything in a SwiftPM `repositories/` store, at the top or under any
-    `SourcePackages`, where SwiftPM keeps its bare mirrors.  Names are matched
-    in any case, because APFS is case-insensitive."""
-    try:
-        found = find_paths([str(tree), "(", "-iname", ".git", "-prune", "-o", "-iname", "HEAD",
-                            "-o", "-type", "d", "-iname", "repositories", ")"],
-                           probe_timeout(60.0), fail_closed=True)
-    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
-        # An unreadable folder can hide a repository: a walk that did not
-        # finish keeps the cache.
-        return f"could not walk it for repositories ({type(exc).__name__})"
-    stores = []
-    for path in sorted(found):
-        name = os.path.basename(path).lower()
-        if name == ".git":
-            return f"holds a git repository at {os.path.relpath(path, tree)}"
-        if name == "repositories":
-            stores.append(path)
-            continue
-        here = os.path.dirname(path)
-        try:
-            beside = {entry.lower() for entry in os.listdir(here)}
-        except OSError as exc:
-            return f"could not read {os.path.relpath(here, tree)} ({type(exc).__name__})"
-        if beside & {"objects", "refs", "commondir"}:
-            return f"holds a git repository at {os.path.relpath(here, tree)}"
-    for store in stores:
-        rel = os.path.relpath(store, tree)
-        if rel.lower() != "repositories" and os.path.basename(os.path.dirname(store)).lower() != "sourcepackages":
-            continue
-        try:
-            with os.scandir(store) as entries:
-                if any(entries):
-                    return f"holds a mirror in {rel}/"
-        except OSError as exc:
-            return f"could not read {rel}/ ({type(exc).__name__})"
     return None
 
 
@@ -5029,9 +5091,9 @@ def rule_xcode_scratch() -> list[Candidate]:
                 size = dir_bytes(str(delete))
                 if size < MIN_CANDIDATE_BYTES:
                     continue
-                refusal, unproven_history = base_refusal, False
+                refusal, intermediates_only = base_refusal, False
                 if refusal is None:
-                    refusal, unproven_history = _test_cache_scratch_finding(identify)
+                    refusal, intermediates_only = _test_cache_scratch_finding(identify)
                     if refusal is None:
                         refusal = _xcode_scratch_use_refusal(identify)
                 if refusal is None and delete != identify:
@@ -5050,7 +5112,7 @@ def rule_xcode_scratch() -> list[Candidate]:
                         reason=f"Xcode derived data in {root} (report only; {refusal})",
                         tier="ask-first", op="report",
                     ))
-                    if unproven_history:
+                    if intermediates_only:
                         intermediates = _test_cache_intermediates_candidate(child, identify)
                         if intermediates is not None:
                             cands.append(intermediates)
@@ -5673,7 +5735,7 @@ def stale_build_refusal(repo: Path, rel: str) -> str | None:
     marker = holds_keep_sentinel(s, probe_timeout(60.0))
     if marker.found or not marker.known:
         return "holds a keep marker, or the look failed"
-    nested = regenerable_clones_only(target)
+    nested = repository_refusal(target)
     if nested:
         return nested
     contents = tree_content_refusal(target, _build_output_entry_refusal)

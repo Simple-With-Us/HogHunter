@@ -3370,19 +3370,28 @@ def test_xcode_scratch_nested_repositories(hh):
         tree = xcode_tree(home)
         (tree / "Build" / "Products" / "clone").mkdir()
         (tree / "Build" / "Products" / "clone" / ".git").mkdir()
-        assert hh._xcode_scratch_refusal(tree) is not None, "a repository outside SwiftPM's folder"
+        settle(tree)
+        assert hh._xcode_scratch_refusal(tree) == "holds a git repository at Build/Products/clone/.git", \
+            "a repository outside SwiftPM's folder"
         shutil.rmtree(tree / "Build" / "Products" / "clone")
+        settle(tree)
+        assert hh._xcode_scratch_refusal(tree) is None, "the control"
+        # HH-261: a clean SwiftPM clone of its upstream keeps the tree too.
         clone = upstream_clone(home, tree / "SourcePackages" / "checkouts" / "dep")
         settle(tree)
-        assert hh._xcode_scratch_refusal(tree) is None, "a clean SwiftPM clone of its upstream rebuilds"
+        held = "holds a git repository at SourcePackages/checkouts/dep/.git"
+        assert hh._xcode_scratch_refusal(tree) == held, "a clean SwiftPM clone"
         (clone / "edit.swift").write_text("x", encoding="utf-8")
-        age(clone / "edit.swift", 3)
-        assert hh._xcode_scratch_refusal(tree) is not None, "an edit in the clone keeps the tree"
+        settle(tree)
+        assert hh._xcode_scratch_refusal(tree) == held, "an edit in the clone"
         (clone / "edit.swift").unlink()
         shutil.rmtree(clone / ".git")
         (clone / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
         settle(tree)
-        assert hh._xcode_scratch_refusal(tree) is not None, "a linked worktree at SwiftPM's path"
+        # The content walk names it first: a `.git` file is no SwiftPM clone.
+        assert hh._xcode_scratch_refusal(tree) == "holds dep in SwiftPM's checkouts, which is not a clone", \
+            "a linked worktree at SwiftPM's path"
+        assert hh.repository_refusal(tree) == held, "and the repository walk finds it too"
 
 
 # --- stale-build-output ---------------------------------------------------
@@ -3494,7 +3503,7 @@ def test_stale_build_refuses_worktrees_and_never_names_them(hh):
         assert "linked worktree" in hh.stale_build_refusal(linked, ".build")
 
 
-def test_stale_build_refuses_nested_repositories_except_a_provable_swiftpm_clone(hh):
+def test_stale_build_keeps_any_nested_repository(hh):
     with fake_home(hh) as home, gates_open(hh):
         repo = git_repo(home / "Code" / "App")
         target = old_tree(repo / ".build")
@@ -3502,30 +3511,33 @@ def test_stale_build_refuses_nested_repositories_except_a_provable_swiftpm_clone
         hidden = target / "deep" / "clone"
         hidden.mkdir(parents=True)
         (hidden / ".git").mkdir()
-        assert "nested repository" in hh.stale_build_refusal(repo, ".build")
+        assert hh.stale_build_refusal(repo, ".build") == "holds a git repository at deep/clone/.git"
         shutil.rmtree(target / "deep")
 
+        # HH-261: SwiftPM's own clones keep it too, clean or not.
         clone = upstream_clone(home, target / "checkouts" / "dep")
         age_all(target, 30)
-        assert hh.stale_build_refusal(repo, ".build") is None, "a clean clone of its upstream rebuilds"
-
+        held = "holds a git repository at checkouts/dep/.git"
+        assert hh.stale_build_refusal(repo, ".build") == held, "a clean clone of its upstream"
         (clone / "edit.swift").write_text("x", encoding="utf-8")
         age_all(target, 30)
-        assert "local changes" in hh.stale_build_refusal(repo, ".build")
+        assert hh.stale_build_refusal(repo, ".build") == held, "a clone with local changes"
         run_git(clone, "add", ".")
         run_git(clone, "commit", "-q", "-m", "local")
         age_all(target, 30)
-        assert "no remote holds" in hh.stale_build_refusal(repo, ".build"), "a commit only this clone has"
+        assert hh.stale_build_refusal(repo, ".build") == held, "a commit only this clone has"
         shutil.rmtree(target / "checkouts")
 
-        # `checkouts/` directly under `build/` is not where SwiftPM puts clones.
         other = old_tree(repo / "build")
         (other / "checkouts" / "dep" / ".git").mkdir(parents=True)
-        assert "nested repository" in hh.stale_build_refusal(repo, "build")
+        age_all(other, 30)
+        assert hh.stale_build_refusal(repo, "build") == "holds a git repository at checkouts/dep/.git"
         shutil.rmtree(other / "checkouts")
         upstream_clone(home, other / "derivedData" / "SourcePackages" / "checkouts" / "dep2")
         age_all(other, 30)
-        assert hh.stale_build_refusal(repo, "build") is None, "SwiftPM's folder inside derived data"
+        assert hh.stale_build_refusal(repo, "build") == \
+            "holds a git repository at derivedData/SourcePackages/checkouts/dep2/.git", \
+            "SwiftPM's folder inside derived data"
 
 
 def test_stale_build_fails_closed_when_git_cannot_answer(hh):
@@ -3930,17 +3942,30 @@ def test_f2_the_listing_records_working_directories_and_fails_closed(hh):
         assert hh.repo_has_process_cwd("/other"), "no listing means nobody can tell"
 
 
-def test_f3_a_clone_proof_counts_stashes_local_branches_and_local_tags(hh):
+def test_f3_f4_a_clone_keeps_the_tree_whatever_git_would_say_about_it(hh):
+    """F3 and F4 found stashes, local branches and tags, config that hides
+    files and skip-worktree flags slipping past the clone proof.  HH-261
+    retired the proof: any clone keeps the tree, the clean one included, and
+    no git command is run on it to decide that."""
     def scene(name, act):
         with fake_home(hh) as home, gates_open(hh):
             repo = git_repo(home / "Code" / "App")
             target = old_tree(repo / ".build")
             clone = upstream_clone(home, target / "checkouts" / "dep")
-            age_all(target, 30)
-            assert hh.stale_build_refusal(repo, ".build") is None, f"{name}: the clean clone is the control"
             act(clone)
             age_all(target, 30)
-            assert "no remote holds" in str(hh.stale_build_refusal(repo, ".build")), name
+            real_git = hh._git
+
+            def no_git_on_the_clone(cwd, *args):
+                assert not str(cwd).startswith(str(target)), f"{name}: git ran on the clone"
+                return real_git(cwd, *args)
+
+            with mock.patch.object(hh, "_git", side_effect=no_git_on_the_clone):
+                assert hh.stale_build_refusal(repo, ".build") == \
+                    "holds a git repository at checkouts/dep/.git", name
+
+    def clean(_c):
+        pass
 
     def stash(c):
         (c / "main.swift").write_text("edit\n", encoding="utf-8")
@@ -3960,29 +3985,23 @@ def test_f3_a_clone_proof_counts_stashes_local_branches_and_local_tags(hh):
         run_git(c, "tag", "wip")
         run_git(c, "reset", "-q", "--hard", "HEAD~1")
 
+    def hidden_untracked(c):
+        run_git(c, "config", "status.showUntrackedFiles", "no")
+        (c / "handwritten.swift").write_text("x\n", encoding="utf-8")
+
+    def flagged(flag):
+        def act(c):
+            run_git(c, "update-index", flag, "main.swift")
+            (c / "main.swift").write_text("hidden edit\n", encoding="utf-8")
+        return act
+
+    scene("clean", clean)
     scene("stash", stash)
     scene("local branch", local_branch)
     scene("local tag", local_tag)
-
-
-def test_f4_a_clone_proof_ignores_git_config_that_hides_files_and_skip_worktree(hh):
-    with fake_home(hh) as home, gates_open(hh):
-        repo = git_repo(home / "Code" / "App")
-        target = old_tree(repo / ".build")
-        clone = upstream_clone(home, target / "checkouts" / "dep")
-        run_git(clone, "config", "status.showUntrackedFiles", "no")
-        (clone / "handwritten.swift").write_text("x\n", encoding="utf-8")
-        age_all(target, 30)
-        assert "local changes" in str(hh.stale_build_refusal(repo, ".build"))
-        (clone / "handwritten.swift").unlink()
-
-        for flag in ("--skip-worktree", "--assume-unchanged"):
-            run_git(clone, "update-index", flag, "main.swift")
-            (clone / "main.swift").write_text("hidden edit\n", encoding="utf-8")
-            age_all(target, 30)
-            assert "hides edits" in str(hh.stale_build_refusal(repo, ".build")), flag
-            run_git(clone, "update-index", "--no-" + flag[2:], "main.swift")
-            run_git(clone, "checkout", "--", "main.swift")
+    scene("untracked file hidden by config", hidden_untracked)
+    scene("skip-worktree", flagged("--skip-worktree"))
+    scene("assume-unchanged", flagged("--assume-unchanged"))
 
 
 def test_f5_ignored_build_output_with_precious_contents_stays(hh):
@@ -4200,17 +4219,35 @@ def test_f11_the_recheck_cannot_spend_the_deletes_reserve(hh):
         hh.set_budget(0)
 
 
-def test_f11_the_clone_loop_stops_when_the_clock_runs_out(hh):
+def test_f11_a_repository_walk_that_runs_out_of_time_keeps_the_tree(hh):
     with fake_home(hh) as home, gates_open(hh):
         repo = git_repo(home / "Code" / "App")
         target = old_tree(repo / ".build")
-        upstream_clone(home, target / "checkouts" / "dep")
+        assert hh.stale_build_refusal(repo, ".build") is None, "the control"
+        real_find = hh.find_paths
+
+        def slow_walk(args, *rest, **kwargs):
+            if "repositories" in args:
+                raise subprocess.TimeoutExpired("find", 1)
+            return real_find(args, *rest, **kwargs)
+
+        with mock.patch.object(hh, "find_paths", side_effect=slow_walk):
+            assert hh.repository_refusal(target) == "could not walk it for repositories (TimeoutExpired)"
+            assert hh.stale_build_refusal(repo, ".build") == \
+                "could not walk it for repositories (TimeoutExpired)"
+
+
+def test_f11_the_intermediates_clone_check_stops_when_the_clock_runs_out(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _, _, tree = _test_cache_fixture(home)
+        upstream_clone(home, tree / "SourcePackages" / "checkouts" / "dep")
+        assert hh._clones_allow_intermediates(tree), "the control: a clean clone a remote holds"
         clock = FakeClock()
         with fake_time(hh, clock):
             hh.set_budget(100)
             clock.now += 200
             with mock.patch.object(hh, "_git", side_effect=AssertionError("kept going")):
-                assert "time" in str(hh.regenerable_clones_only(target))
+                assert not hh._clones_allow_intermediates(tree)
             hh.set_budget(0)
 
 
@@ -4794,7 +4831,7 @@ def test_test_cache_keeps_unproven_history_and_cleans_only_intermediates(hh):
         assert above_floor["applied_count"] == 0 and output.is_dir(), above_floor
         report = clean_main(hh, args, 30.0)
         assert report["applied_count"] == 1, report
-        assert any(c["op"] == "report" and "no remote holds" in c["reason"]
+        assert any(c["op"] == "report" and "holds a git repository at SourcePackages/checkouts/dependency/.git" in c["reason"]
                    for c in report["candidates"]), report
         assert not output.exists()
         assert all(p.exists() for p in (
@@ -4803,14 +4840,15 @@ def test_test_cache_keeps_unproven_history_and_cleans_only_intermediates(hh):
         ))
 
 
-def test_xcode_artifacts_rechecks_nested_history_before_removing_a_checkout(hh):
+def test_xcode_artifacts_rechecks_for_a_repository_before_removing_a_checkout(hh):
     with fake_home(hh) as home, gates_open(hh):
         _, base, tree = _test_cache_fixture(home)
         candidate, = (c for c in hh.rule_xcode_artifacts() if c.path == str(base))
         clone = git_repo(tree / "SourcePackages" / "checkouts" / "dependency")
         settle(tree, 30)
         hh.apply_candidate(candidate)
-        assert not candidate.applied and "no remote holds" in candidate.refused, candidate
+        held = f"holds a git repository at {tree.name}/SourcePackages/checkouts/dependency/.git"
+        assert not candidate.applied and candidate.refused == held, candidate
         assert clone.is_dir()
 
 
@@ -4822,7 +4860,7 @@ def test_test_cache_incomplete_git_walk_reports_and_refuses_both_rules(hh):
         actual_run = subprocess.run
 
         def partial_walk(argv, *args, **kwargs):
-            if argv[0] == "/usr/bin/find" and argv[2:5] == ["-iname", ".git", "-prune"]:
+            if argv[0] == "/usr/bin/find" and argv[2:6] == ["(", "-iname", ".git", "-prune"]:
                 return subprocess.CompletedProcess(argv, 1, b"", b"find: unreadable directory")
             return actual_run(argv, *args, **kwargs)
 
@@ -4831,17 +4869,18 @@ def test_test_cache_incomplete_git_walk_reports_and_refuses_both_rules(hh):
             for rule, candidate in zip(rules, candidates):
                 report, = (c for c in rule() if c.path == str(base))
                 assert report.op == "report" and report.tier == "ask-first", report
-                assert "could not complete the nested repository walk" in report.reason, report
+                assert "could not walk it for repositories (OSError)" in report.reason, report
                 hh.apply_candidate(candidate)
-                assert not candidate.applied and "nested repository walk" in candidate.refused, candidate
+                assert not candidate.applied and "could not walk it for repositories" in candidate.refused, \
+                    candidate
         assert base.is_dir() and tree.is_dir()
 
 
-def test_test_cache_existing_base_refusal_skips_clone_proof(hh):
+def test_test_cache_existing_base_refusal_skips_the_repository_walk(hh):
     with fake_home(hh) as home, gates_open(hh):
         _, base, tree = _test_cache_fixture(home)
         with mock.patch.object(hh, "_test_cache_scope", return_value=(tree, base, "base refused")), \
-                mock.patch.object(hh, "_test_cache_scratch_finding", side_effect=AssertionError("proved clones")):
+                mock.patch.object(hh, "_test_cache_scratch_finding", side_effect=AssertionError("walked for repositories")):
             report, = hh.rule_xcode_scratch()
         assert report.op == "report" and "base refused" in report.reason, report
 
@@ -4852,7 +4891,7 @@ def test_test_cache_active_build_skips_open_file_probe_for_intermediates(hh):
         with mock.patch.object(hh, "_build_running", return_value=True), \
                 mock.patch.object(hh, "tree_in_use", side_effect=AssertionError("probed open files")):
             report, = hh.rule_xcode_scratch()
-        assert report.op == "report" and "no remote holds" in report.reason, report
+        assert report.op == "report" and "holds a git repository at SourcePackages/checkouts/dependency/.git" in report.reason, report
         assert output.is_dir()
 
 
@@ -4921,6 +4960,490 @@ def test_test_cache_intermediates_refuse_mount_and_ownership_changes(hh):
                 assert not any(c.op == "delete" for c in hh.rule_xcode_scratch()), field
                 hh.apply_candidate(candidate)
             assert candidate.refused and not candidate.applied and output.is_dir(), (field, candidate)
+
+
+# --------------------------------------------------------------------------
+# HH-261: the older rules keep any repository.  Owner decision of Dec 5: a
+# clean SwiftPM clone, or a SwiftPM mirror, inside a tree an older rule would
+# delete keeps the tree, decided without git, as HH-258 decided it for the
+# nested caches.  Each rule has a clone test and a mirror test apart, and each
+# fails on the engine before HH-261, which took the tree in both cases.  The
+# tests after the stale-build pair pin the two gates on the test cache's
+# intermediates, from the review of the first version.
+# --------------------------------------------------------------------------
+
+def swiftpm_mirror(home, store, name="dep"):
+    """A bare mirror the way SwiftPM keeps one in `repositories/`, alone."""
+    up = home / "upstream" / name
+    if not up.exists():
+        git_repo(up, ignore="")
+    mirror = store / f"{name}-1a2b3c4d"
+    mirror.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["/usr/bin/git", "clone", "-q", "--mirror", str(up), str(mirror)],
+                   check=True, capture_output=True)
+    return mirror
+
+
+def _hh261_put(home, stores, kind):
+    """A clean clone of its upstream in `stores`/checkouts, or a mirror alone
+    in `stores`/repositories, and the reason each keeps a tree with."""
+    if kind == "clone":
+        rel = "checkouts/dep/.git"
+        kept = upstream_clone(home, stores / "checkouts" / "dep")
+    else:
+        rel = "repositories/dep-1a2b3c4d"
+        kept = swiftpm_mirror(home, stores / "repositories")
+    return kept, rel
+
+
+def _hh261_integration_cache(hh, kind):
+    with fake_home(hh) as home, gates_open(hh):
+        _, build = integration_cache(home)
+        assert hh._integration_cache_refusal(str(build)) is None, "the control"
+        kept, rel = _hh261_put(home, build / "SourcePackages", kind)
+        settle(build, 30)
+        assert hh._integration_cache_refusal(str(build)) == f"holds a git repository at SourcePackages/{rel}", kind
+        assert str(build) not in rule_paths(hh.rule_xcode_artifacts()), kind
+        report = clean_main(hh, ["--clean", "--json", "--categories=xcode-artifacts"], 30.0)
+        assert report["applied_count"] == 0 and build.is_dir() and kept.is_dir(), report
+
+
+def test_hh261_integration_cache_keeps_a_clean_swiftpm_clone(hh):
+    _hh261_integration_cache(hh, "clone")
+
+
+def test_hh261_integration_cache_keeps_a_swiftpm_mirror(hh):
+    _hh261_integration_cache(hh, "mirror")
+
+
+def _hh261_direct_child(hh, kind):
+    with fake_home(hh) as home, gates_open(hh):
+        tree = xcode_tree(home)
+        assert hh._xcode_scratch_refusal(tree) is None, "the control"
+        kept, rel = _hh261_put(home, tree / "SourcePackages", kind)
+        settle(tree)
+        held = f"holds a git repository at SourcePackages/{rel}"
+        assert hh._xcode_scratch_refusal(tree) == held, kind
+        row, = (c for c in hh.rule_xcode_scratch() if c.path == str(tree))
+        assert row.op == "report" and held in row.reason, row
+        report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+        assert report["applied_count"] == 0 and tree.is_dir() and kept.is_dir(), report
+
+
+def test_hh261_direct_child_xcode_scratch_keeps_a_clean_swiftpm_clone(hh):
+    _hh261_direct_child(hh, "clone")
+
+
+def test_hh261_direct_child_xcode_scratch_keeps_a_swiftpm_mirror(hh):
+    _hh261_direct_child(hh, "mirror")
+
+
+def _hh261_test_cache(hh, kind):
+    """The app's test cache is read by two rules: xcode-artifacts per checkout
+    and xcode-scratch's test-cache sweep.  Neither takes the base now.  The
+    root's intermediates still go, because the rules before HH-261 took them
+    with the whole root here, and the git-free gate finds no repository in
+    them."""
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        output = tree / "Build" / "Intermediates.noindex"
+        blob(output / "XCBuildData" / "build.db")
+        kept, rel = _hh261_put(home, tree / "SourcePackages", kind)
+        settle(base, 30)
+        assert not any(c.op == "delete" and c.path in (str(base), str(tree))
+                       for c in hh.rule_xcode_artifacts()), kind
+        found = hh.rule_xcode_scratch()
+        assert [c.path for c in found if c.op == "delete"] == [str(output)], (kind, found)
+        assert [c.reason for c in found if c.op == "delete"] == [_HH261_INTERMEDIATES_REASON], (kind, found)
+        row, = (c for c in found if c.op == "report")
+        assert row.path == str(base) and f"holds a git repository at SourcePackages/{rel}" in row.reason, row
+        report = clean_main(hh, ["--clean", "--json", "--categories=xcode-artifacts,xcode-scratch"], 30.0)
+        assert report["applied_count"] == 1 and not output.exists(), (kind, report)
+        assert kept.is_dir() and (tree / "Build" / "Products").is_dir() and base.is_dir(), kind
+
+
+def test_hh261_test_cache_keeps_a_clean_swiftpm_clone_and_takes_only_intermediates(hh):
+    _hh261_test_cache(hh, "clone")
+
+
+def test_hh261_test_cache_keeps_a_swiftpm_mirror_and_takes_only_intermediates(hh):
+    _hh261_test_cache(hh, "mirror")
+
+
+def test_hh261_test_cache_base_keeps_a_clean_swiftpm_clone_beside_the_root(hh):
+    """The whole-base delete asks the same question of the base: a clean
+    clone at a SwiftPM path in a whitelisted sibling of the root shrinks the
+    delete to the root alone."""
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        clone = upstream_clone(home, base / "SDKStatCaches.noindex" / "SourcePackages" / "checkouts" / "dep")
+        settle(base, 30)
+        assert hh._test_cache_base_delete_refusal(base) == \
+            "holds a git repository at SDKStatCaches.noindex/SourcePackages/checkouts/dep/.git"
+        found = [c for c in hh.rule_xcode_scratch() if c.op == "delete"]
+        assert [c.path for c in found] == [str(tree)], found
+        report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+        assert report["applied_count"] == 1 and not tree.exists(), report
+        assert clone.is_dir() and base.is_dir()
+
+
+def test_hh261_a_test_cache_walk_that_cannot_finish_takes_no_intermediates(hh):
+    """A repository walk that did not finish keeps the root and its
+    intermediates.  The mock fails only the repository walk, and the clone
+    proof's own walk still finishes and passes, so this guards the git-free
+    gate's refusal of an incomplete walk rather than a difference from the
+    engine before HH-261."""
+    with fake_home(hh) as home, gates_open(hh):
+        _, _, output, _, _ = _test_cache_with_unproven_history(home)
+        assert [c.path for c in hh.rule_xcode_scratch() if c.op == "delete"] == [str(output)], "the control"
+        real_find = hh.find_paths
+
+        def unreadable(args, *rest, **kwargs):
+            if "repositories" in args:
+                raise OSError("find exited 1")
+            return real_find(args, *rest, **kwargs)
+
+        with mock.patch.object(hh, "find_paths", side_effect=unreadable):
+            found = hh.rule_xcode_scratch()
+        assert not any(c.op == "delete" for c in found), found
+        row, = found
+        assert "could not walk it for repositories (OSError)" in row.reason, row
+        assert output.is_dir()
+
+
+def _hh261_stale_build(hh, kind):
+    with fake_home(hh) as home, gates_open(hh):
+        repo = git_repo(home / "Code" / "App")
+        target = old_tree(repo / ".build")
+        assert hh.stale_build_refusal(repo, ".build") is None, "the control"
+        _, rel = _hh261_put(home, target, kind)
+        age_all(target, 30)
+        assert hh.stale_build_refusal(repo, ".build") == f"holds a git repository at {rel}", kind
+        hh._STALE_BUILD_MEMO.clear()
+        assert str(target) not in rule_paths(hh.rule_stale_build_output()), kind
+
+
+def test_hh261_stale_build_output_keeps_a_clean_swiftpm_clone(hh):
+    _hh261_stale_build(hh, "clone")
+
+
+def test_hh261_stale_build_output_keeps_a_swiftpm_mirror(hh):
+    _hh261_stale_build(hh, "mirror")
+
+
+def _hh261_git_dir(parent, shape):
+    """A git directory with no `.git` name, of a shape the content walk does
+    not name but repository_finding does."""
+    parent.mkdir(parents=True, exist_ok=True)
+    head = "head" if shape == "lower-case head" else "HEAD"
+    (parent / head).write_text("ref: refs/heads/main\n", encoding="utf-8")
+    if shape == "HEAD and commondir":
+        (parent / "commondir").write_text("../..\n", encoding="utf-8")
+    if shape in ("HEAD and objects", "lower-case head"):
+        (parent / "objects").mkdir()
+    if shape in ("HEAD and refs", "lower-case head"):
+        (parent / "refs").mkdir()
+    return parent
+
+
+_HH261_GIT_DIR_SHAPES = ("HEAD and commondir", "HEAD and objects", "HEAD and refs", "lower-case head")
+_HH261_INTERMEDIATES_REASON = ("Idle Xcode build intermediates from a DerivedData root kept for the SwiftPM "
+                               "repositories in its SourcePackages")
+
+
+def _hh261_offered(hh):
+    return [c.path for c in hh.rule_xcode_scratch() if c.op == "delete"]
+
+
+def test_hh261_repository_hits_names_every_repository_in_order(hh):
+    """The walk reports every hit, in the order repository_finding names the
+    first, each with where it is.  An unreadable folder ends the list."""
+    with fake_home(hh) as home:
+        tree = home / "tree"
+        # Upper case, so both sort before SourcePackages.
+        (tree / "A" / "clone" / ".git").mkdir(parents=True)
+        _hh261_git_dir(tree / "B" / "gitdir", "HEAD and refs")
+        mirror = swiftpm_mirror(home, tree / "SourcePackages" / "repositories")
+        hits = list(hh.repository_hits(tree))
+        assert [(h.where, h.incomplete_walk) for h in hits] == [
+            ("A/clone/.git", False), ("B/gitdir", False),
+            ("SourcePackages/repositories/dep-1a2b3c4d", False), ("SourcePackages/repositories", False),
+        ], hits
+        assert [h.reason for h in hits] == [
+            "holds a git repository at A/clone/.git", "holds a git repository at B/gitdir",
+            "holds a git repository at SourcePackages/repositories/dep-1a2b3c4d",
+            "holds a mirror in SourcePackages/repositories/",
+        ], hits
+        assert hh.repository_finding(tree) == hits[0]
+        real_listdir = os.listdir
+
+        def sealed(path, *args):
+            if os.fspath(path) == str(mirror):
+                raise PermissionError(13, "sealed")
+            return real_listdir(path, *args)
+
+        with mock.patch.object(hh.os, "listdir", side_effect=sealed):
+            hits = list(hh.repository_hits(tree))
+        assert [(h.where, h.incomplete_walk) for h in hits] == [
+            ("A/clone/.git", False), ("B/gitdir", False),
+            ("SourcePackages/repositories/dep-1a2b3c4d", True),
+        ], hits
+        assert hits[-1].reason == "could not read SourcePackages/repositories/dep-1a2b3c4d (PermissionError)"
+
+
+def test_hh261_intermediates_stay_beside_a_repository_outside_swiftpm_stores(hh):
+    """Reviewers' probe of the first HH-261 draft: a git directory that
+    repository_finding names, with no `.git` anywhere for the clone proof to
+    see, let the intermediates go, and with them the one inside them.  A
+    repository anywhere in the root but its own SourcePackages/checkouts and
+    SourcePackages/repositories now keeps them, found without git.  Each
+    scene is checked against a control that offers the intermediates."""
+    def scene(shape, place, clone):
+        with fake_home(hh) as home, gates_open(hh):
+            _, base, tree = _test_cache_fixture(home)
+            output = tree / "Build" / "Intermediates.noindex"
+            blob(output / "XCBuildData" / "build.db")
+            if clone:
+                upstream_clone(home, tree / "SourcePackages" / "checkouts" / "dep")
+                settle(base, 30)
+                assert _hh261_offered(hh) == [str(output)], (shape, place, "the control")
+            parent = output / "XCBuildData" if place == "intermediates" else tree / "Build" / "Products" / "Debug"
+            kept = _hh261_git_dir(parent / "kept", shape)
+            settle(base, 30)
+            reason = f"holds a git repository at {kept.relative_to(tree)}"
+            assert hh.repository_finding(tree).reason == reason, (shape, place)
+            assert hh._test_cache_scratch_finding(tree) == (reason, False), (shape, place, clone)
+            found = hh.rule_xcode_scratch()
+            assert not any(c.op == "delete" for c in found), (shape, place, clone, found)
+            row, = found
+            assert reason in row.reason, row
+            if shape == "HEAD and commondir":
+                report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+                assert report["applied_count"] == 0, report
+            assert kept.is_dir() and output.is_dir() and tree.is_dir(), (shape, place)
+
+    for shape in _HH261_GIT_DIR_SHAPES:
+        for place in ("intermediates", "products"):
+            scene(shape, place, clone=True)
+        scene(shape, "intermediates", clone=False)
+
+
+def test_hh261_intermediates_stay_beside_swiftpm_stores_deeper_in_the_root(hh):
+    """SwiftPM's stores count only at the root's own SourcePackages.  The
+    mirror store here sorts after the clone, so a gate that read only the
+    first hit, or matched SourcePackages at any depth, would offer the
+    intermediates."""
+    for store in ("repositories", "checkouts"):
+        with fake_home(hh) as home, gates_open(hh):
+            _, base, tree = _test_cache_fixture(home)
+            output = tree / "Build" / "Intermediates.noindex"
+            blob(output / "XCBuildData" / "build.db")
+            upstream_clone(home, tree / "SourcePackages" / "checkouts" / "dep")
+            settle(base, 30)
+            assert _hh261_offered(hh) == [str(output)], "the control"
+            deeper = tree / "Build" / "Products" / "Debug" / "SourcePackages"
+            if store == "repositories":
+                (deeper / "repositories" / "other-1a2b3c4d").mkdir(parents=True)
+                reason = "holds a git repository at SourcePackages/checkouts/dep/.git"
+            else:
+                upstream_clone(home, deeper / "checkouts" / "other")
+                reason = "holds a git repository at Build/Products/Debug/SourcePackages/checkouts/other/.git"
+            settle(base, 30)
+            hits = list(hh.repository_hits(tree))
+            assert hits[0].reason == reason and len(hits) == 2, hits
+            assert hh._test_cache_scratch_finding(tree) == (reason, False), store
+            assert _hh261_offered(hh) == [], store
+            assert output.is_dir()
+
+
+def test_hh261_intermediates_stay_when_a_later_folder_cannot_be_read(hh):
+    """The walk must finish for the intermediates to go, even when the first
+    hit it reports is in SwiftPM's checkouts and the folder it could not read
+    is in SwiftPM's repositories."""
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        output = tree / "Build" / "Intermediates.noindex"
+        blob(output / "XCBuildData" / "build.db")
+        upstream_clone(home, tree / "SourcePackages" / "checkouts" / "dep")
+        mirror = swiftpm_mirror(home, tree / "SourcePackages" / "repositories")
+        settle(base, 30)
+        assert _hh261_offered(hh) == [str(output)], "the control"
+        real_listdir = os.listdir
+
+        def sealed(path, *args):
+            if os.fspath(path) == str(mirror):
+                raise PermissionError(13, "sealed")
+            return real_listdir(path, *args)
+
+        with mock.patch.object(hh.os, "listdir", side_effect=sealed):
+            assert hh._test_cache_scratch_finding(tree) == \
+                ("holds a git repository at SourcePackages/checkouts/dep/.git", False)
+            assert _hh261_offered(hh) == []
+        assert output.is_dir()
+
+
+def test_hh261_the_git_free_gate_reads_where_each_hit_is(hh):
+    """Only the root's own SwiftPM stores, spelled as Xcode spells them, and a walk that finished."""
+    def hit(where, incomplete=False):
+        return hh.RepositoryFinding("a reason", incomplete, where)
+
+    allowed = ("SourcePackages/checkouts/dep/.git", "SourcePackages/repositories/dep-1a2b3c4d",
+               "SourcePackages/repositories", "SourcePackages/checkouts/dep/Tests/fixture/.git")
+    for where in allowed:
+        assert hh._hits_allow_intermediates([hit(where)]) is True, where
+    kept = ("Build/Intermediates.noindex/XCBuildData/kept", "Build/Products/Debug/kept",
+            "Build/Products/Debug/SourcePackages/checkouts/dep/.git", "Build/Products/Debug/SourcePackages/repositories",
+            "sourcepackages/checkouts/dep/.git", "SourcePackages/Checkouts/dep/.git", "SourcePackages/artifacts/x",
+            "SourcePackages/checkouts-old/dep/.git", "SourcePackages", "repositories/dep-1a2b3c4d", ".")
+    for where in kept:
+        assert hh._hits_allow_intermediates([hit("SourcePackages/checkouts/a/.git"), hit(where)]) is False, where
+    assert hh._hits_allow_intermediates([hit("SourcePackages/repositories/dep-1a2b3c4d", True)]) is False
+    assert hh._hits_allow_intermediates([]) is False, "a root kept for no repository is not this gate's"
+
+
+def test_hh261_the_intermediates_recheck_finds_a_repository_written_after_the_scan(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        output = tree / "Build" / "Intermediates.noindex"
+        blob(output / "XCBuildData" / "build.db")
+        upstream_clone(home, tree / "SourcePackages" / "checkouts" / "dep")
+        settle(base, 30)
+        candidate, = (c for c in hh.rule_xcode_scratch() if c.op == "delete")
+        assert candidate.path == str(output) and candidate.reason == _HH261_INTERMEDIATES_REASON, candidate
+        kept = _hh261_git_dir(output / "XCBuildData" / "kept", "HEAD and commondir")
+        # Not the intermediates folder itself: its mtime is part of the
+        # identity the recheck holds it to.
+        settle(output / "XCBuildData", 30)
+        hh.apply_candidate(candidate)
+        assert not candidate.applied, candidate
+        assert candidate.refused == "holds a git repository at Build/Intermediates.noindex/XCBuildData/kept", candidate
+        assert kept.is_dir() and output.is_dir()
+
+
+def _hh261_skip_worktree(c):
+    run_git(c, "update-index", "--skip-worktree", "main.swift")
+    (c / "main.swift").write_text("hidden edit\n", encoding="utf-8")
+
+
+def _hh261_assume_unchanged(c):
+    run_git(c, "update-index", "--assume-unchanged", "main.swift")
+    (c / "main.swift").write_text("hidden edit\n", encoding="utf-8")
+
+
+def _hh261_hidden_untracked(c):
+    run_git(c, "config", "status.showUntrackedFiles", "no")
+    (c / "handwritten.swift").write_text("x\n", encoding="utf-8")
+
+
+def _hh261_ignored(c):
+    (c / ".git" / "info").mkdir(exist_ok=True)
+    (c / ".git" / "info" / "exclude").write_text("scratch.swift\n", encoding="utf-8")
+    (c / "scratch.swift").write_text("x\n", encoding="utf-8")
+
+
+def _hh261_edit(c):
+    (c / "main.swift").write_text("edit\n", encoding="utf-8")
+
+
+def _hh261_stash(c):
+    (c / "main.swift").write_text("edit\n", encoding="utf-8")
+    run_git(c, "stash", "-q")
+
+
+def _hh261_local_branch(c):
+    run_git(c, "checkout", "-q", "-b", "wip")
+    (c / "wip.swift").write_text("x\n", encoding="utf-8")
+    run_git(c, "add", ".")
+    run_git(c, "commit", "-q", "-m", "wip")
+    run_git(c, "checkout", "-q", "-")
+
+
+def _hh261_local_tag(c):
+    (c / "wip.swift").write_text("x\n", encoding="utf-8")
+    run_git(c, "add", ".")
+    run_git(c, "commit", "-q", "-m", "wip")
+    run_git(c, "tag", "wip")
+    run_git(c, "reset", "-q", "--hard", "HEAD~1")
+
+
+def _hh261_unpushed(c):
+    (c / "new.swift").write_text("x\n", encoding="utf-8")
+    run_git(c, "add", ".")
+    run_git(c, "commit", "-q", "-m", "local")
+
+
+def test_hh261_intermediates_stay_beside_a_clone_the_old_proof_refuses(hh):
+    """The clone proof still gates the intermediates (F3 and F4 found these
+    slipping past it before).  A direct SwiftPM checkout with local
+    changes, an untracked file hidden by status.showUntrackedFiles=no, an
+    ignored file, or an edit hidden by skip-worktree or assume-unchanged
+    keeps them.  So does a root with more clones than the proof reads."""
+    def scene(name, act=None, clones=1, limit=None):
+        with fake_home(hh) as home, gates_open(hh):
+            _, base, tree = _test_cache_fixture(home)
+            output = tree / "Build" / "Intermediates.noindex"
+            blob(output / "XCBuildData" / "build.db")
+            made = [upstream_clone(home, tree / "SourcePackages" / "checkouts" / f"dep{i}") for i in range(clones)]
+            settle(base, 30)
+            with mock.patch.object(hh, "_MAX_NESTED_CLONES", limit or hh._MAX_NESTED_CLONES):
+                if act is None:
+                    assert _hh261_offered(hh) == [str(output)], name
+                    return
+                act(made[0])
+                settle(base, 30)
+                assert hh._clones_allow_intermediates(tree) is False, name
+                assert _hh261_offered(hh) == [], name
+                report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+            assert report["applied_count"] == 0 and output.is_dir() and made[0].is_dir(), (name, report)
+
+    scene("the control: a clean clone a remote holds")
+    scene("a local edit", _hh261_edit)
+    scene("skip-worktree", _hh261_skip_worktree)
+    scene("assume-unchanged", _hh261_assume_unchanged)
+    scene("an untracked file hidden by config", _hh261_hidden_untracked)
+    scene("an ignored file", _hh261_ignored)
+    scene("the control: two clean clones at a limit of two", clones=2, limit=2)
+    scene("two clean clones at a limit of one", lambda _c: None, clones=2, limit=1)
+
+
+def test_hh261_the_old_clone_proof_reads_history_and_the_git_entry_itself(hh):
+    """The checks the other gate or the content walk hides end to end, asked
+    of the proof directly.  A clone deeper than the root's own
+    SourcePackages/checkouts goes only with every ref a remote holds: a
+    stash, a local branch, a local tag or an unpushed commit keeps the
+    intermediates (the git-free gate keeps them there too).  A clone
+    directly in it may have history no remote holds, as on main since
+    HH-257.  A `.git` file at SwiftPM's path is not a clone, even one
+    whose git directory elsewhere is clean."""
+    def proof(where, act):
+        with fake_home(hh) as home, gates_open(hh):
+            _, _, tree = _test_cache_fixture(home)
+            stores = tree / "SourcePackages" if where == "direct" else \
+                tree / "Build" / "Products" / "Debug" / "SourcePackages"
+            clone = upstream_clone(home, stores / "checkouts" / "dep")
+            act(clone)
+            return hh._clones_allow_intermediates(tree)
+
+    assert proof("deeper", lambda _c: None) is True, "the control: a clean deeper clone a remote holds"
+    for name, act in (("stash", _hh261_stash), ("local branch", _hh261_local_branch),
+                      ("local tag", _hh261_local_tag), ("unpushed commit", _hh261_unpushed)):
+        assert proof("deeper", act) is False, name
+    assert proof("direct", _hh261_unpushed) is True, "a direct checkout's history, as on main"
+    assert proof("direct", _hh261_stash) is True, "a direct checkout's stash, as on main"
+
+    with fake_home(hh) as home, gates_open(hh):
+        _, _, tree = _test_cache_fixture(home)
+        up = git_repo(home / "upstream" / "dep", ignore="")
+        clone = tree / "SourcePackages" / "checkouts" / "dep"
+        clone.parent.mkdir(parents=True)
+        (home / "elsewhere").mkdir()
+        subprocess.run(["/usr/bin/git", "clone", "-q", "--separate-git-dir", str(home / "elsewhere" / "dep.git"),
+                        str(up), str(clone)], check=True, capture_output=True)
+        assert (clone / ".git").is_file()
+        status = subprocess.run(["/usr/bin/git", "-C", str(clone), "status", "--porcelain", "--ignored",
+                                 "--untracked-files=all"], capture_output=True, text=True, check=True)
+        assert status.stdout == "", "the git directory it names is clean"
+        assert hh._clones_allow_intermediates(tree) is False, "a .git file at SwiftPM's path"
 
 
 def test_test_cache_sweep_covers_the_app_deriveddata_cache(hh):
@@ -5046,7 +5569,7 @@ def test_hh219_a_git_checkout_in_tmp_is_never_deleted(hh):
         found = {c.path: c for c in hh.rule_xcode_scratch()}
         assert str(checkout) not in found, "a checkout is not Xcode's shape at all"
         assert (found[str(shaped)].tier, found[str(shaped)].op) == ("ask-first", "report"), found
-        assert "nested repository" in found[str(shaped)].reason
+        assert "holds a git repository at Build/Products/clone/.git" in found[str(shaped)].reason
         report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 10.0)
         assert report["applied_count"] == 0, report
         assert inner.is_dir() and (checkout / ".git").is_dir() and shaped.is_dir()
@@ -6695,22 +7218,22 @@ def test_hh258_any_repository_or_mirror_keeps_a_nested_cache(hh):
         # A DerivedData root's SourcePackages, in a verify folder of its own.
         dd = xcode_tree(home, "XcodeSP", root=home / "private-tmp" / "bf2799-sp.Xq3Lp9")
         swiftpm_shared_checkout(home, dd / "SourcePackages")
-        assert hh._nested_repository_refusal(dd) == "holds a git repository at SourcePackages/checkouts/Foo/.git"
+        assert hh.repository_refusal(dd) == "holds a git repository at SourcePackages/checkouts/Foo/.git"
         shutil.rmtree(dd / "SourcePackages" / "checkouts")
-        assert hh._nested_repository_refusal(dd) == \
+        assert hh.repository_refusal(dd) == \
             "holds a git repository at SourcePackages/repositories/Foo-1a2b3c4d", "the mirror is a bare repository"
         shutil.rmtree(dd / "SourcePackages" / "repositories" / "Foo-1a2b3c4d")
         (dd / "SourcePackages" / "repositories" / "Foo-1a2b3c4d" / "objects").mkdir(parents=True)
-        assert hh._nested_repository_refusal(dd) == "holds a mirror in SourcePackages/repositories/"
+        assert hh.repository_refusal(dd) == "holds a mirror in SourcePackages/repositories/"
         # A bare repository has no .git to find: HEAD with objects/ and refs/.
         bare_cache = swiftpm_scratch(home, home / "private-tmp" / "bf2799-bare.Xq3Lp9" / ".build")
         subprocess.run(["/usr/bin/git", "init", "-q", "--bare", str(bare_cache / "checkouts" / "Bar")],
                        check=True, capture_output=True)
-        assert hh._nested_repository_refusal(bare_cache) == "holds a git repository at checkouts/Bar"
+        assert hh.repository_refusal(bare_cache) == "holds a git repository at checkouts/Bar"
         (bare_cache / "out" / "notes").mkdir(parents=True)
         (bare_cache / "out" / "notes" / "HEAD").write_text("not a repository\n", encoding="utf-8")
         shutil.rmtree(bare_cache / "checkouts" / "Bar")
-        assert hh._nested_repository_refusal(bare_cache) is None, "a file named HEAD alone is not a repository"
+        assert hh.repository_refusal(bare_cache) is None, "a file named HEAD alone is not a repository"
         # Kody on feb4bb6: a folder find cannot read can hide a repository, so
         # a walk that did not finish keeps the cache.  (Run as root, the walk
         # reads it anyway and finds the repository.)
@@ -6719,7 +7242,7 @@ def test_hh258_any_repository_or_mirror_keeps_a_nested_cache(hh):
         (sealed / "dep" / ".git").mkdir(parents=True)
         sealed.chmod(0)
         try:
-            refusal = hh._nested_repository_refusal(hidden)
+            refusal = hh.repository_refusal(hidden)
         finally:
             sealed.chmod(0o700)
         assert refusal in ("could not walk it for repositories (OSError)",
@@ -6733,28 +7256,28 @@ def test_hh258_any_repository_or_mirror_keeps_a_nested_cache(hh):
         subprocess.run(["/usr/bin/git", "init", "-q", "--bare", str(linked)], check=True, capture_output=True)
         (linked / "HEAD").unlink()
         (linked / "HEAD").symlink_to("refs/heads/main")
-        assert hh._nested_repository_refusal(odd) == \
+        assert hh.repository_refusal(odd) == \
             "holds a git repository at out/nested/SourcePackages/repositories/Foo-1a2b3c4d", "a linked HEAD"
         shutil.rmtree(linked)
         lower = odd / "out" / "lower"
         subprocess.run(["/usr/bin/git", "init", "-q", "--bare", str(lower)], check=True, capture_output=True)
         (lower / "HEAD").rename(lower / "head")
-        assert hh._nested_repository_refusal(odd) == "holds a git repository at out/lower", "a head in lower case"
+        assert hh.repository_refusal(odd) == "holds a git repository at out/lower", "a head in lower case"
         shutil.rmtree(lower)
         common = odd / "out" / "worktree-gitdir"
         common.mkdir(parents=True)
         (common / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         (common / "commondir").write_text("../../elsewhere\n", encoding="utf-8")
-        assert hh._nested_repository_refusal(odd) == "holds a git repository at out/worktree-gitdir", "commondir"
+        assert hh.repository_refusal(odd) == "holds a git repository at out/worktree-gitdir", "commondir"
         shutil.rmtree(common)
         (deep / "signing.p12").write_text("x", encoding="utf-8")
-        assert hh._nested_repository_refusal(odd) == "holds a mirror in out/nested/SourcePackages/repositories/"
+        assert hh.repository_refusal(odd) == "holds a mirror in out/nested/SourcePackages/repositories/"
         shutil.rmtree(odd / "out" / "nested")
         (odd / "out" / "other" / "repositories" / "x").mkdir(parents=True)
-        assert hh._nested_repository_refusal(odd) is None, "a folder named repositories that is no SwiftPM store"
+        assert hh.repository_refusal(odd) is None, "a folder named repositories that is no SwiftPM store"
         with mock.patch.object(hh, "_git", side_effect=AssertionError("a git command was run")):
-            assert hh._nested_repository_refusal(spm) is not None
-            assert hh._nested_repository_refusal(dd) is not None
+            assert hh.repository_refusal(spm) is not None
+            assert hh.repository_refusal(dd) is not None
         report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
         assert report["applied_count"] == 2, "the two DerivedData roots still go"
         assert spm.is_dir() and pkgs.is_dir()
