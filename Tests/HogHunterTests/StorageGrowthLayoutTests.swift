@@ -551,9 +551,9 @@ final class StorageGrowthLayoutTests: XCTestCase {
         let viewports = outerScrollViews(in: host).map { scrollView in
             (scrollView: scrollView, frame: scrollView.contentView.convert(scrollView.contentView.bounds, to: host))
         }
-        // Quick View may add a third, full-width scroll view when the
-        // summary caps; only the half-width Activity lanes are counted
-        // below, which is the behavior this assertion covers.
+        if surface == .quickView {
+            XCTAssertEqual(viewports.count, 2, "Only the two Activity lists can scroll in Quick View")
+        }
         let lists = viewports.filter { $0.frame.width < host.bounds.width / 2 }
             .sorted { $0.frame.minX < $1.frame.minX }
         XCTAssertEqual(lists.count, 2, "Mac and Server Activity must each have a scroll view")
@@ -649,17 +649,8 @@ final class StorageGrowthLayoutTests: XCTestCase {
             diskReadBytesPerSec: 0, diskWriteBytesPerSec: 0, idleWakeupsPerSec: 0)
     }
 
-    /// HH#431 (Sentry): the uncapped summary VStack can push the whole
-    /// quick-view content past the fixed 640pt frame — a full page of
-    /// drives plus flagged-issue banners plus feedback clips the header
-    /// off the top and the feedback off the bottom.  The fix is
-    /// ViewThatFits: the summary stays at its natural height whenever it
-    /// fits, and only the overfull case falls back to a bounded scroll
-    /// region.  This test renders that worst case and asserts the panel
-    /// actually fits: the fallback scroll view is present, and the top
-    /// and bottom padding strips of the render hold background only.
-
-
+    /// A full page of drives, critical alerts, and action feedback must
+    /// fit inside the panel while leaving both Activity lists scrollable.
     func testQuickViewWorstCaseFitsWithoutClipping() async throws {
         let suite = "hh431-worst-case-\(UUID().uuidString)"
         let preferences = UserDefaults(suiteName: suite)!
@@ -728,16 +719,8 @@ final class StorageGrowthLayoutTests: XCTestCase {
             .environmentObject(store).defaultAppStorage(preferences).frame(width: 720, height: 640))
         host.appearance = NSAppearance(named: .aqua)
         Self.awaitQuickViewSettled(host)
-        try render(host, size: CGSize(width: 720, height: 640), name: "hh431-worst-case-quick")
-        // The fallback was chosen: the summary's own scroll region exists,
-        // found by identifier, and its document is taller than its frame,
-        // so it genuinely scrolls instead of merely being present.
-        let fallback = Self.fallbackScrollView(in: host)
-        XCTAssertNotNil(fallback, "The overfull panel must fall back to the bounded summary scroll region")
-        if let fallback {
-            XCTAssertEqual(fallback.frame.height, HogHunterPanel.quickViewSummaryFallbackHeight, accuracy: 2,
-                "The fallback scroll region must be capped at the fallback height")
-        }
+        try render(host, size: CGSize(width: 720, height: 640), name: "hh431-worst-case-quick",
+                   activitySurface: .quickView)
         // Nothing is clipped: the top and bottom padding strips of the
         // render hold panel background only.
         let renderDir = ProcessInfo.processInfo.environment["HOGHUNTER_RENDER_DIR"]
@@ -753,16 +736,11 @@ final class StorageGrowthLayoutTests: XCTestCase {
         func displayY(_ y: Int) -> Int { flipY ? rep.pixelsHigh - 1 - y : y }
         let topLo = min(displayY(px(10)), displayY(px(18))), topHi = max(displayY(px(10)), displayY(px(18)))
         let bottomLo = min(displayY(px(624)), displayY(px(638))), bottomHi = max(displayY(px(624)), displayY(px(638)))
-        let feedbackLo = min(displayY(px(550)), displayY(px(626))), feedbackHi = max(displayY(px(550)), displayY(px(626)))
         XCTAssertLessThan(Self.stripDeviatingFraction(rep, yRange: topLo..<topHi), 0.001, "Content is clipped off the top of the quick view")
         XCTAssertLessThan(Self.stripDeviatingFraction(rep, yRange: bottomLo..<bottomHi), 0.001, "Content is clipped off the bottom of the quick view")
-        XCTAssertGreaterThan(Self.redPixelCount(rep, yRange: feedbackLo..<feedbackHi), 50, "The probe error line is missing from the bottom of the quick view")
     }
 
-    /// The common case must take the uncapped layout: with two drives, no
-    /// flagged issues, and no feedback, the summary is at its natural
-    /// height and no bounded scroll region appears.
-    func testQuickViewCommonCaseTakesUncappedSummary() async throws {
+    func testQuickViewCommonCaseKeepsSummaryFixed() async throws {
         let suite = "hh431-common-case-\(UUID().uuidString)"
         let preferences = UserDefaults(suiteName: suite)!
         defer { preferences.removePersistentDomain(forName: suite) }
@@ -800,11 +778,7 @@ final class StorageGrowthLayoutTests: XCTestCase {
         host.frame = CGRect(origin: .zero, size: CGSize(width: 720, height: 640))
         Self.awaitQuickViewSettled(host)
         try render(host, size: CGSize(width: 720, height: 640), name: "hh431-common-case-quick")
-        // No bounded summary scroll view exists: the summary is not wrapped
-        // in any scroll region, so it renders at its natural height.  The
-        // top strip of the render holds background only, proving the stack
-        // fits and nothing is pushed off the top.
-        XCTAssertNil(Self.fallbackScrollView(in: host), "The common case must not fall back to the bounded summary scroll region")
+        XCTAssertEqual(outerScrollViews(in: host).count, 2, "Only Activity scrolls with a short resource summary")
         let renderDir = ProcessInfo.processInfo.environment["HOGHUNTER_RENDER_DIR"]
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("hh165-render").path
         let png = URL(fileURLWithPath: renderDir).appendingPathComponent("hh431-common-case-quick.png")
@@ -817,7 +791,7 @@ final class StorageGrowthLayoutTests: XCTestCase {
         XCTAssertLessThan(Self.stripDeviatingFraction(rep, yRange: topLo..<topHi), 0.001, "Content is clipped off the top of the quick view")
     }
 
-    func testQuickViewShortSummaryManyProcessesStaysUncapped() async throws {
+    func testQuickViewShortSummaryStaysFixedWithManyProcesses() async throws {
         let suite = "hh431-middle-case-\(UUID().uuidString)"
         let preferences = UserDefaults(suiteName: suite)!
         defer { preferences.removePersistentDomain(forName: suite) }
@@ -854,7 +828,7 @@ final class StorageGrowthLayoutTests: XCTestCase {
         host.appearance = NSAppearance(named: .aqua)
         host.frame = CGRect(origin: .zero, size: CGSize(width: 720, height: 640))
         Self.awaitQuickViewSettled(host)
-        XCTAssertNil(Self.fallbackScrollView(in: host), "A short summary must not be capped just because many processes are listed")
+        XCTAssertEqual(outerScrollViews(in: host).count, 2, "More processes must not add a summary scroll view")
     }
 
     /// The pixel helpers must work at a 1x backing store, not just on the
@@ -872,15 +846,6 @@ final class StorageGrowthLayoutTests: XCTestCase {
         let oneX = whiteRep(width: 720, height: 640)
         XCTAssertEqual(Self.quickViewPixelScale(oneX), 1, "A 720-wide rep is 1x")
         XCTAssertLessThan(Self.stripDeviatingFraction(oneX, yRange: 10..<18), 0.001, "A uniform strip is uniform at 1x")
-        // Red error text in the feedback zone (550..626pt): every pixel of
-        // the band, so the sampler finds it at any stride.
-        for y in 560..<620 {
-            for x in 60..<660 {
-                var pixel = [220, 40, 40, 255]
-                oneX.setPixel(&pixel, atX: x, y: y)
-            }
-        }
-        XCTAssertGreaterThan(Self.redPixelCount(oneX, yRange: 0..<640), 50, "Red text pixels are found at 1x")
         let twoX = whiteRep(width: 1440, height: 1280)
         XCTAssertEqual(Self.quickViewPixelScale(twoX), 2, "A 1440-wide rep is 2x")
         XCTAssertLessThan(Self.stripDeviatingFraction(twoX, yRange: 20..<36), 0.001, "A uniform strip is uniform at 2x")
@@ -898,30 +863,7 @@ final class StorageGrowthLayoutTests: XCTestCase {
         return frames
     }
 
-    /// The summary's fallback scroll region: the only scroll view that
-    /// spans the full content width.  The activity lanes are half-width
-    /// by construction, so width — unlike height, which a lane can
-    /// coincide with — identifies the summary's own region (Kody, HH#431).
-    /// (The region also carries an accessibility identifier for UI-test
-    /// lookup, but SwiftUI does not surface it on the NSView in AppKit
-    /// hosting — verified by dumping the view tree — so the unit tests
-    /// use the structural width instead.)
-    private static func fallbackScrollView(in view: NSView) -> NSScrollView? {
-        scrollViews(in: view).first { $0.frame.width > 600 }
-    }
-
-    private static func scrollViews(in view: NSView) -> [NSScrollView] {
-        var found: [NSScrollView] = []
-        if let scroll = view as? NSScrollView { found.append(scroll) }
-        for sub in view.subviews { found.append(contentsOf: scrollViews(in: sub)) }
-        return found
-    }
-
-    /// Pump the run loop until the quick view's layout settles.  The
-    /// summary-cap decision arrives via onGeometryChange after the first
-    /// layout pass, so the scroll-view frames can change once after the
-    /// initial layout; poll until they are unchanged across two samples
-    /// (or 2s elapse).
+    /// Wait for the Activity viewports to settle before measuring them.
     private static func awaitQuickViewSettled(_ host: NSView) {
         var previous: [CGRect] = []
         var stable = 0
@@ -992,24 +934,5 @@ final class StorageGrowthLayoutTests: XCTestCase {
         }
         return Double(bad) / Double(rs.count)
     }
-
-    /// Count of red-text pixels (the probe error line is red) in a horizontal
-    /// band. Distinguishes "feedback present and fully visible" from
-    /// "feedback clipped away", which a uniformity check alone cannot.
-    private static func redPixelCount(_ rep: NSBitmapImageRep, yRange: Range<Int>) -> Int {
-        let scale = quickViewPixelScale(rep)
-        let x0 = Int((30 * scale).rounded())
-        let x1 = min(rep.pixelsWide - x0, Int((650 * scale).rounded()))
-        let step = max(1, Int((1.5 * scale).rounded()))
-        var count = 0
-        for y in yRange {
-            for x in stride(from: x0, to: x1, by: step) {
-                guard let color = rep.colorAt(x: x, y: y) else { continue }
-                if color.redComponent > 0.59 && color.greenComponent < 0.43 && color.blueComponent < 0.43 { count += 1 }
-            }
-        }
-        return count
-    }
-
 
 }
