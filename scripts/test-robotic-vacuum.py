@@ -3014,6 +3014,605 @@ class TestTickWatchdog(unittest.TestCase):
         self.assertEqual(thread.call_count, 1)
 
 
+class TestWatchdogWedgeBanner(unittest.TestCase):
+    """HH-262: a tick wedged inside its own vacuum imports never defines the
+    alert check, so its watchdog used to write only a log line, and a wedge
+    that happens every tick told nobody.  The watchdog now posts one banner of
+    its own, with the standard library alone, at most once every six hours
+    across ticks.  Every test injects the notifier, the clock, the marker
+    and the environment, or replaces what a default would reach.  The one
+    that takes every default, as the watchdog does on the Mac, points HOME at
+    a temporary folder and replaces the module's `subprocess.run`.  None runs osascript or touches the real
+    data folder."""
+
+    T0 = 1_800_000_000.0
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        self.marker = self.root / "Library/Application Support/HogHunter/Maintain/watchdog-wedge-banner.json"
+        self.clock = [self.T0]
+        self.posted = []
+
+    def notifier(self, title, body):
+        self.posted.append((title, body))
+
+    def banner(self, maintain, **overrides):
+        """The watchdog's banner with every seam injected."""
+        kwargs = dict(notifier=self.notifier, clock=lambda: self.clock[0], marker=self.marker, env={}, platform="darwin")
+        kwargs.update(overrides)
+        return maintain._wedge_banner(**kwargs)
+
+    def watchdog(self, maintain, join_seconds=5.0, **overrides):
+        """One watchdog alert pass with the injected banner.  Returns the log."""
+        err = io.StringIO()
+        with patch.object(maintain.sys, "stderr", err):
+            maintain._watchdog_alerts(join_seconds=join_seconds, banner=lambda: self.banner(maintain, **overrides))
+        return err.getvalue()
+
+    @contextlib.contextmanager
+    def wedged(self, maintain):
+        """The module as the watchdog finds it while the tick is still inside
+        its vacuum imports: every name bound below the watchdog's arm is gone,
+        so a banner that leans on one of them fails here, not on the Mac."""
+        import ast
+
+        tree = ast.parse((REPO / "scripts" / "maintain.py").read_text(encoding="utf-8"))
+        names, below = [], False
+        for node in tree.body:
+            if not below:
+                below = isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == "_tick_timeout" for t in node.targets)
+                continue
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                names += [(a.asname or a.name).split(".")[0] for a in node.names]
+            elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                names.append(node.name)
+            elif isinstance(node, ast.Assign):
+                names += [t.id for t in node.targets if isinstance(t, ast.Name)]
+        self.assertIn("_check_alerts_now", names)
+        self.assertIn("notify_macos", names)
+        saved = {n: getattr(maintain, n) for n in names if hasattr(maintain, n)}
+        for n in saved:
+            delattr(maintain, n)
+        try:
+            yield
+        finally:
+            for n, v in saved.items():
+                setattr(maintain, n, v)
+
+    def test_the_watchdog_posts_a_banner_when_the_tick_never_finished_its_imports(self):
+        import maintain
+        from vacuum.config import DEFAULT_DATA_DIR, expand_path
+
+        self.assertFalse(self.marker.parent.exists())
+        with self.wedged(maintain):
+            log = self.watchdog(maintain)
+            self.assertEqual(self.posted, [("Hog Hunter", maintain._WEDGE_BANNER_BODY)])
+            self.assertIn("could not check the alerts: the tick never finished its imports", log)
+            self.assertIn("watchdog posted a banner", log)
+            # The next tick wedges the same way 20 minutes later: still one banner.
+            self.clock[0] += 20 * 60
+            log = self.watchdog(maintain)
+        self.assertEqual(len(self.posted), 1)
+        self.assertIn("could not check the alerts", log)
+        self.assertNotIn("posted a banner", log)
+        # The data folder was created, the marker holds the time, and no temporary file is left.
+        self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8")), {"posted_at": self.T0})
+        self.assertEqual([p.name for p in self.marker.parent.iterdir()], [self.marker.name])
+        self.assertEqual(maintain._wedge_banner_marker(), expand_path(DEFAULT_DATA_DIR) / "watchdog-wedge-banner.json")
+
+    def test_the_watchdog_posts_the_banner_through_every_default_as_on_the_mac(self):
+        """`_watchdog_exit` calls `_watchdog_alerts()` with no banner, and that
+        calls `_wedge_banner()` with every default: the marker from
+        vacuum.config's `expand_path` and `DEFAULT_DATA_DIR`, the process
+        environment, the platform, the clock and the osascript notifier.  This
+        runs exactly that call with every name bound below the arm removed.
+        HOME is a temporary folder, and the module's `subprocess.run` is a fake
+        that records argv, put in place before the switch is turned on and the
+        platform made macOS, so nothing real is posted."""
+        import maintain
+
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append((list(argv), kwargs))
+            return subprocess.CompletedProcess(argv, 0)
+
+        home = self.root / "home"
+        home.mkdir()
+        marker = home / "Library" / "Application Support" / "HogHunter" / "Maintain" / "watchdog-wedge-banner.json"
+        logs, times = [], []
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(maintain.subprocess, "run", run))
+            stack.enter_context(patch.dict(os.environ, {"HOME": str(home)}))
+            os.environ.pop("HOGHUNTER_NO_NOTIFY", None)
+            stack.enter_context(patch.object(maintain.sys, "platform", "darwin"))
+            stack.enter_context(self.wedged(maintain))
+            for _ in range(2):
+                err = io.StringIO()
+                modules = set(sys.modules)
+                before = time.time()
+                with patch.object(maintain.sys, "stderr", err):
+                    maintain._watchdog_alerts()
+                times.append((before, time.time()))
+                # The thread imported nothing: an import there could wait on the wedged tick's.
+                self.assertEqual(set(sys.modules) - modules, set())
+                logs.append(err.getvalue().splitlines())
+        self.assertEqual(os.environ.get("HOGHUNTER_NO_NOTIFY"), "1")
+
+        could_not = "[hoghunter] watchdog could not check the alerts: the tick never finished its imports"
+        self.assertEqual(logs[0], [could_not, "[hoghunter] " + maintain._WEDGE_BANNER_LOG["posted"]])
+        self.assertEqual(len(calls), 1)
+        argv, kwargs = calls[0]
+        self.assertEqual(argv, ["osascript", "-e",
+                                f'display notification "{maintain._WEDGE_BANNER_BODY}" with title "Hog Hunter"'])
+        self.assertFalse(kwargs.get("shell", False))
+        self.assertGreater(kwargs["timeout"], 0)
+        self.assertLessEqual(kwargs["timeout"], 10)
+        # The marker landed in the Maintain data folder under HOME, and nothing beside it.
+        self.assertEqual([p.name for p in marker.parent.iterdir()], [marker.name])
+        record = json.loads(marker.read_text(encoding="utf-8"))
+        self.assertEqual(set(record), {"posted_at"})
+        self.assertGreaterEqual(record["posted_at"], times[0][0])
+        self.assertLessEqual(record["posted_at"], times[0][1])
+        # The next tick, moments later, posts nothing and says why.
+        self.assertEqual(logs[1], [could_not, "[hoghunter] " + maintain._WEDGE_BANNER_LOG["recent"]])
+        self.assertEqual(len(calls), 1)
+
+    def test_the_banner_waits_six_hours_between_posts_across_ticks(self):
+        import maintain
+
+        self.assertEqual(maintain._WEDGE_BANNER_EVERY_SEC, 6 * 3600)
+        self.assertEqual(self.banner(maintain), "posted")
+        for later in (1.0, 20 * 60.0, 3 * 3600.0, 6 * 3600.0 - 1):
+            self.clock[0] = self.T0 + later
+            self.assertEqual(self.banner(maintain), "recent", later)
+        self.assertEqual(len(self.posted), 1)
+        self.clock[0] = self.T0 + 6 * 3600
+        self.assertEqual(self.banner(maintain), "posted")
+        self.assertEqual(len(self.posted), 2)
+        self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8"))["posted_at"], self.T0 + 6 * 3600)
+
+    def test_a_marker_that_holds_no_usable_time_does_not_silence_the_banner(self):
+        """A plain file at the marker's path that is garbage, has no usable
+        time, or a time ahead of the clock is not a recent banner: it is
+        rewritten and the banner goes out, so nothing in it can silence the
+        banner for good.  That holds whatever the parse or the check raises,
+        not only the errors json names: an integer too big for a float raises
+        OverflowError, and on Python 3.9 (the Mac's system Python) a deeply nested file
+        raises RecursionError."""
+        import maintain
+
+        self.marker.parent.mkdir(parents=True)
+        huge = "1" + "0" * 400
+        contents = (
+            "not json", "[1, 2]", "{}", '{"posted_at": "soon"}', '{"posted_at": true}',
+            '{"posted_at": NaN}', '{"posted_at": Infinity}', b"\xff\xfe not utf-8",
+            json.dumps({"posted_at": self.T0 + 3600}),
+            # Too big for a float: OverflowError, which the first guard did not catch.
+            '{"posted_at": %s}' % huge, '{"posted_at": -%s}' % huge,
+            # RecursionError on Python 3.9; Python 3.14 at its default stack reads them as plain bad JSON.
+            "[" * 4000, '{"a": ' * 680, '{"posted_at": ' + "[" * 4000,
+            "", "null", '"posted_at"', '{"posted_at": null}', '{"posted_at": [%r]}' % self.T0,
+            '{"posted_at": 1e999}', '{"posted_at": -1e999}', '{"posted_at": -0.0}',
+            "\ufeff" + json.dumps({"posted_at": self.T0 - 60}),
+            # A recent time past the byte cap is cut off, so it is not read as one.
+            json.dumps({"posted_at": self.T0 - 60, "pad": "x" * 5000}),
+        )
+        for content in contents:
+            self.marker.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+            self.assertEqual(self.banner(maintain), "posted", content[:60])
+            self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8")), {"posted_at": self.T0}, content[:60])
+        self.assertEqual(len(self.posted), len(contents))
+
+        # Python 3.9's RecursionError, and any other error the parser might
+        # raise, stand in here through the parser itself, because Python 3.14
+        # at its default stack reads 4,000 brackets without one.
+        recent = json.dumps({"posted_at": self.T0 - 60})
+        errors = (RecursionError("maximum recursion depth exceeded while decoding a JSON array"),
+                  MemoryError(), OverflowError("int too large to convert to float"), RuntimeError("anything"))
+        for error in errors:
+            self.marker.write_text(recent, encoding="utf-8")
+            with patch.object(maintain.json, "loads", side_effect=error):
+                outcome = self.banner(maintain)
+            self.assertEqual(outcome, "posted", repr(error))
+            self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8")), {"posted_at": self.T0}, repr(error))
+        # Read with the real parser the same file is a recent banner, so the error is what made it due.
+        self.marker.write_text(recent, encoding="utf-8")
+        self.assertEqual(self.banner(maintain), "recent")
+        self.assertEqual(len(self.posted), len(contents) + len(errors))
+
+        # JSON `true` is not the time 1.  With the clock a minute past 1, the time 1 is recent and `true` is due.
+        self.clock[0] = 61.0
+        self.marker.write_text('{"posted_at": 1}', encoding="utf-8")
+        self.assertEqual(self.banner(maintain), "recent")
+        self.marker.write_text('{"posted_at": true}', encoding="utf-8")
+        self.assertEqual(self.banner(maintain), "posted")
+        self.assertEqual(len(self.posted), len(contents) + len(errors) + 1)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root opens a mode 000 file")
+    def test_an_unreadable_marker_is_due_and_is_replaced(self):
+        """A plain marker that cannot be opened (mode 000) is not a recent
+        banner, even when it holds a recent time: it is replaced and the
+        banner goes out."""
+        import maintain
+
+        self.marker.parent.mkdir(parents=True)
+        self.marker.write_text(json.dumps({"posted_at": self.T0 - 60}), encoding="utf-8")
+        self.assertEqual(self.banner(maintain), "recent")
+        self.marker.chmod(0)
+        with self.assertRaises(PermissionError):
+            self.marker.read_bytes()
+        self.assertEqual(self.banner(maintain), "posted")
+        self.assertEqual(len(self.posted), 1)
+        self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8")), {"posted_at": self.T0})
+        self.assertEqual([p.name for p in self.marker.parent.iterdir()], [self.marker.name])
+
+    def test_hoghunter_no_notify_suppresses_the_banner_and_reads_or_writes_no_marker(self):
+        """A banner the switch turns off reads no marker, looks up none and
+        writes none: the reader, the path and the writer all raise if called."""
+        import maintain
+
+        reader = Mock(side_effect=AssertionError("a suppressed banner read its marker"))
+        writer = Mock(side_effect=AssertionError("a suppressed banner wrote its marker"))
+        where = Mock(side_effect=AssertionError("a suppressed banner looked up its marker"))
+        with patch.object(maintain, "_wedge_banner_marker_state", reader), \
+             patch.object(maintain, "_record_wedge_banner", writer), \
+             patch.object(maintain, "_wedge_banner_marker", where):
+            for i, value in enumerate(("1", "yes", "true", "anything", " On ")):
+                marker = self.root / f"quiet{i}" / "watchdog-wedge-banner.json"
+                self.assertEqual(self.banner(maintain, marker=marker, env={"HOGHUNTER_NO_NOTIFY": value}), "suppressed", value)
+                self.assertFalse(marker.parent.exists(), value)
+            # The process environment and the default marker, as on the Mac.
+            with patch.dict(os.environ, {"HOGHUNTER_NO_NOTIFY": "1"}):
+                self.assertEqual(maintain._wedge_banner(notifier=self.notifier, clock=lambda: self.T0, platform="darwin"), "suppressed")
+        reader.assert_not_called()
+        writer.assert_not_called()
+        where.assert_not_called()
+        self.assertEqual(self.posted, [])
+        for i, env in enumerate([{}] + [{"HOGHUNTER_NO_NOTIFY": v} for v in ("", "0", "false", "no", "off", " OFF ", "No")]):
+            marker = self.root / f"loud{i}" / "watchdog-wedge-banner.json"
+            self.assertEqual(self.banner(maintain, marker=marker, env=env), "posted", env)
+        self.assertEqual(len(self.posted), 8)
+        with patch.dict(os.environ, {"HOGHUNTER_NO_NOTIFY": "0"}):
+            self.assertEqual(maintain._wedge_banner(notifier=self.notifier, clock=lambda: self.T0, marker=self.root / "env0" / "m.json", platform="darwin"), "posted")
+        self.assertEqual(len(self.posted), 9)
+
+    def test_every_could_not_check_line_is_followed_by_what_happened_to_the_banner(self):
+        """Whatever the banner did, the next log line says so: posted, one
+        recorded too recently, turned off, not macOS, refused, posted but not
+        recorded, failed, or an outcome the log does not know."""
+        import maintain
+
+        could_not = "[hoghunter] watchdog could not check the alerts: the tick never finished its imports"
+        expected = {
+            "posted": "watchdog posted a banner saying the tick is stuck in its imports",
+            "recent": "watchdog posted no banner: one was recorded less than six hours ago",
+            "suppressed": "watchdog posted no banner: HOGHUNTER_NO_NOTIFY turns banners off",
+            "not_macos": "watchdog posted no banner: this is not macOS",
+            "refused": "watchdog posted no banner: its marker is a link or not a plain file",
+            "posted_unrecorded": ("watchdog posted a banner saying the tick is stuck in its imports, but could "
+                                  "not record it in the Maintain data folder, so the next wedged tick may post another"),
+            "failed: OSError: osascript exited 1": "watchdog banner failed: OSError: osascript exited 1",
+            "something new": "watchdog banner gave an outcome this log does not know: 'something new'",
+            "": "watchdog banner gave an outcome this log does not know: ''",
+        }
+        with self.wedged(maintain):
+            for outcome, said in expected.items():
+                err = io.StringIO()
+                with patch.object(maintain.sys, "stderr", err):
+                    maintain._watchdog_alerts(join_seconds=5.0, banner=Mock(return_value=outcome))
+                self.assertEqual(err.getvalue().splitlines(), [could_not, "[hoghunter] " + said], repr(outcome))
+
+            # The real banner's quiet outcomes, through the watchdog.
+            self.assertEqual(self.watchdog(maintain).splitlines()[1], "[hoghunter] " + expected["posted"])
+            self.clock[0] += 60
+            self.assertEqual(self.watchdog(maintain).splitlines(), [could_not, "[hoghunter] " + expected["recent"]])
+            log = self.watchdog(maintain, marker=self.root / "off" / "m.json", env={"HOGHUNTER_NO_NOTIFY": "1"})
+            self.assertEqual(log.splitlines(), [could_not, "[hoghunter] " + expected["suppressed"]])
+            log = self.watchdog(maintain, marker=self.root / "linux" / "m.json", platform="linux")
+            self.assertEqual(log.splitlines(), [could_not, "[hoghunter] " + expected["not_macos"]])
+        self.assertEqual(len(self.posted), 1)
+
+    def test_the_no_notify_copy_matches_vacuum_alerts(self):
+        """maintain.py cannot import vacuum.alerts before the watchdog is armed,
+        so it keeps its own copy of the switch.  The copy must mean the same."""
+        import maintain
+
+        self.assertEqual(maintain._WEDGE_NO_NOTIFY_ENV, alerts.NO_NOTIFY_ENV)
+        self.assertEqual(maintain._WEDGE_NO_NOTIFY_FALSY, alerts._FALSY)
+        for env in [{}] + [{alerts.NO_NOTIFY_ENV: v} for v in
+                           ("", " ", "0", "1", "false", "False", "no", " No ", "off", "OFF", "on", "yes", "true", "2", "x")]:
+            self.assertEqual(maintain._wedge_banner_suppressed(env), alerts.notifications_suppressed(env), env)
+
+    def test_no_banner_while_the_alert_check_exists_whether_it_passes_or_fails(self):
+        import maintain
+
+        banner = Mock(return_value="posted")
+        for check in (Mock(return_value=[]), Mock(side_effect=RuntimeError("store unreadable"))):
+            err = io.StringIO()
+            with patch.object(maintain, "_check_alerts_now", check), patch.object(maintain.sys, "stderr", err):
+                maintain._watchdog_alerts(join_seconds=5.0, banner=banner)
+            check.assert_called_once_with()
+            self.assertNotIn("banner", err.getvalue())
+        banner.assert_not_called()
+
+    def test_a_notifier_that_raises_or_hangs_cannot_hold_up_the_watchdog(self):
+        import maintain
+
+        def boom(title, body):
+            raise RuntimeError("osascript exploded")
+
+        # A post that fails is said, not raised, and records nothing, so the next wedged tick tries again.
+        self.assertEqual(self.banner(maintain, notifier=boom), "failed: RuntimeError: osascript exploded")
+        self.assertFalse(self.marker.parent.exists())
+        self.clock[0] += 60
+        self.assertEqual(self.banner(maintain), "posted")
+        self.assertEqual(len(self.posted), 1)
+
+        uncaught = []
+        with self.wedged(maintain), patch.object(threading, "excepthook", uncaught.append):
+            log = self.watchdog(maintain, notifier=boom, marker=self.root / "raises" / "m.json")
+        self.assertIn("could not check the alerts", log)
+        self.assertIn("watchdog banner failed: RuntimeError: osascript exploded", log)
+        self.assertEqual(uncaught, [])
+
+        # Even a banner that raises past its own guard is caught in the thread and written to the log.
+        err = io.StringIO()
+        with self.wedged(maintain), patch.object(threading, "excepthook", uncaught.append), \
+             patch.object(maintain.sys, "stderr", err):
+            maintain._watchdog_alerts(join_seconds=5.0, banner=Mock(side_effect=OSError("disk gone")))
+        self.assertIn("watchdog banner failed: OSError: disk gone", err.getvalue())
+        self.assertEqual(uncaught, [])
+
+        release = threading.Event()
+        def hang(title, body):
+            release.wait(10)
+
+        err = io.StringIO()
+        with patch.object(maintain.sys, "stderr", err):
+            try:
+                with self.wedged(maintain):
+                    started = time.monotonic()
+                    maintain._watchdog_alerts(
+                        join_seconds=0.2,
+                        banner=lambda: self.banner(maintain, notifier=hang, marker=self.root / "hangs" / "m.json"))
+                    elapsed = time.monotonic() - started
+            finally:
+                release.set()
+                for worker in threading.enumerate():
+                    if worker.name == "hoghunter-watchdog-alerts":
+                        worker.join(5)
+        self.assertLess(elapsed, 2.0)
+        # The hung post is recorded once it ends, and the log says so then: the plain posted line, not the
+        # posted-but-unrecorded one that begins with the same words (HH-262 pre-merge review).
+        self.assertIn("[hoghunter] " + maintain._WEDGE_BANNER_LOG["posted"] + "\n", err.getvalue())
+        self.assertNotIn("could not record", err.getvalue())
+        self.assertEqual(json.loads((self.root / "hangs" / "m.json").read_text(encoding="utf-8")), {"posted_at": self.clock[0]})
+
+    def test_the_default_notifier_runs_osascript_with_an_argument_list_and_only_on_macos(self):
+        import maintain
+
+        calls = []
+        def run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0)
+
+        maintain._post_wedge_banner("Hog Hunter", 'a "quoted" \\ word', run=run, platform="darwin")
+        self.assertEqual(len(calls), 1)
+        argv, kwargs = calls[0]
+        self.assertEqual(argv, ["osascript", "-e", 'display notification "a \\"quoted\\" \\\\ word" with title "Hog Hunter"'])
+        self.assertFalse(kwargs.get("shell", False))
+        self.assertGreater(kwargs["timeout"], 0)
+        self.assertLessEqual(kwargs["timeout"], 10)
+        self.assertLess(kwargs["timeout"], maintain._WATCHDOG_ALERT_JOIN_SEC)
+
+        calls.clear()
+        for platform in ("linux", "win32"):
+            with self.assertRaises(OSError):
+                maintain._post_wedge_banner("Hog Hunter", "x", run=run, platform=platform)
+        self.assertEqual(calls, [])
+
+        # The banner uses this notifier when none is injected.
+        with patch.object(maintain, "_post_wedge_banner") as default:
+            self.assertEqual(maintain._wedge_banner(clock=lambda: self.T0, marker=self.marker, env={}, platform="darwin"), "posted")
+        default.assert_called_once_with("Hog Hunter", maintain._WEDGE_BANNER_BODY)
+
+    def test_a_banner_that_did_not_show_is_never_logged_as_posted(self):
+        """osascript that times out, is missing or exits non-zero posted no
+        banner, so the outcome and the log say it failed, and nothing is
+        recorded, so the next wedged tick tries again.  Off macOS nothing is
+        recorded or posted at all."""
+        import maintain
+
+        cases = (
+            (subprocess.TimeoutExpired(["osascript"], 10), "failed: TimeoutError: osascript did not finish in 10s"),
+            (FileNotFoundError(2, "No such file or directory"), "failed: FileNotFoundError"),
+            (PermissionError(13, "Permission denied"), "failed: PermissionError"),
+            (subprocess.CompletedProcess(["osascript"], 1), "failed: OSError: osascript exited 1"),
+        )
+        for i, (result, said) in enumerate(cases):
+            fake = Mock(side_effect=result) if isinstance(result, BaseException) else Mock(return_value=result)
+            def notifier(title, body, fake=fake):
+                maintain._post_wedge_banner(title, body, run=fake, platform="darwin")
+            outcome = self.banner(maintain, notifier=notifier, marker=self.root / f"fails{i}" / "m.json")
+            self.assertTrue(outcome.startswith(said), outcome)
+            fake.assert_called_once()
+            self.assertFalse((self.root / f"fails{i}").exists(), outcome)
+
+        with self.wedged(maintain):
+            fake = Mock(return_value=subprocess.CompletedProcess(["osascript"], 1))
+            log = self.watchdog(maintain, notifier=lambda t, b: maintain._post_wedge_banner(t, b, run=fake, platform="darwin"))
+        self.assertIn("watchdog banner failed: OSError: osascript exited 1", log)
+        self.assertNotIn("posted a banner", log)
+
+        self.assertEqual(self.banner(maintain, marker=self.root / "linux" / "m.json", platform="linux"), "not_macos")
+        self.assertFalse((self.root / "linux").exists())
+        self.assertEqual(self.posted, [])
+
+    def test_a_banner_that_cannot_be_recorded_still_goes_out_and_a_marker_that_is_not_a_file_posts_nothing(self):
+        """The banner is posted first and recorded only once it went out
+        (HH-262 review, the team's rule for saved data).  When it cannot be
+        recorded it still goes out, and the log says the next wedged tick may
+        post another: a wedge nobody hears about is the worse failure.  A link
+        at the marker's path is never followed, and a link or anything else
+        that is not a plain file is left as it is and posts nothing."""
+        import maintain
+
+        blocker = self.root / "Maintain"
+        blocker.write_text("a file where the data folder should be", encoding="utf-8")
+        unwritable = blocker / "watchdog-wedge-banner.json"
+        for minutes in (0, 20, 40, 60):
+            self.clock[0] = self.T0 + minutes * 60
+            self.assertEqual(self.banner(maintain, marker=unwritable), "posted_unrecorded")
+        self.assertEqual(len(self.posted), 4)
+        with self.wedged(maintain):
+            log = self.watchdog(maintain, marker=unwritable)
+        self.assertIn("but could not record it in the Maintain data folder", log)
+        self.assertEqual(len(self.posted), 5)
+        self.assertTrue(blocker.is_file())
+        self.posted.clear()
+
+        self.marker.parent.mkdir(parents=True)
+        elsewhere = self.root / "elsewhere.json"
+        stale = json.dumps({"posted_at": self.T0 - 7 * 3600})
+        elsewhere.write_text(stale, encoding="utf-8")
+        self.marker.symlink_to(elsewhere)
+        self.assertEqual(self.banner(maintain), "refused")
+        self.assertTrue(self.marker.is_symlink())
+        self.assertEqual(elsewhere.read_text(encoding="utf-8"), stale)
+        with self.wedged(maintain):
+            log = self.watchdog(maintain)
+        self.assertIn("posted no banner: its marker is a link or not a plain file", log)
+        self.marker.unlink()
+        self.marker.symlink_to(self.root / "missing.json")
+        self.assertEqual(self.banner(maintain), "refused")
+        self.assertFalse((self.root / "missing.json").exists())
+        self.marker.unlink()
+        self.marker.mkdir()
+        self.assertEqual(self.banner(maintain), "refused")
+        self.assertTrue(self.marker.is_dir())
+        self.assertEqual(self.posted, [])
+
+    def test_the_marker_is_left_readable_whatever_the_umask(self):
+        """HH-262 review (Kody): the process umask applies to the marker's
+        open.  The open still succeeds, but under a umask that masks the
+        owner's read bit the marker was left unreadable, the next tick read it
+        as due, and the six-hour limit did not hold.  Its mode is now set
+        after the open."""
+        import maintain
+
+        self.marker.parent.mkdir(parents=True)
+        for mask in (0o277, 0o377, 0o777):
+            self.clock[0] += 7 * 3600
+            old = os.umask(mask)
+            try:
+                self.assertEqual(self.banner(maintain), "posted", oct(mask))
+            finally:
+                os.umask(old)
+            self.assertEqual(self.marker.stat().st_mode & 0o777, 0o600, oct(mask))
+            self.clock[0] += 60
+            self.assertEqual(self.banner(maintain), "recent", oct(mask))
+        self.assertEqual(len(self.posted), 3)
+
+    def test_a_record_removes_temporary_records_a_watchdog_exit_left_behind(self):
+        """HH-262 review (Kody): the watchdog stops a tick with os._exit,
+        which runs no cleanup, so a record it cut short left its temporary
+        file behind for good.  The next record removes those once they are an
+        hour old: only the names a record writes, only plain files, never
+        through a link.  A failed look for them never fails the record."""
+        import maintain
+
+        folder = self.marker.parent
+        folder.mkdir(parents=True)
+        two_hours_ago = time.time() - 2 * 3600
+        old_leftover = folder / f".{self.marker.name}.4242.deadbeef.tmp"
+        fresh_leftover = folder / f".{self.marker.name}.4243.cafef00d.tmp"
+        other_names = [
+            folder / f".{self.marker.name}.4244.deadbeef.tmp.bak",
+            folder / f".{self.marker.name}.x.deadbeef.tmp",
+            folder / f".{self.marker.name}.4245.DEADBEEF.tmp",
+            folder / ".other.json.4246.deadbeef.tmp",
+            folder / "partial-run.json.1c0465eaec4843ff817eb9f2d30ea4de.tmp",
+        ]
+        for path in [old_leftover, fresh_leftover, *other_names]:
+            path.write_text("{}", encoding="utf-8")
+        target = self.root / "kept-target.json"
+        target.write_text("keep", encoding="utf-8")
+        link = folder / f".{self.marker.name}.4247.0badf00d.tmp"
+        link.symlink_to(target)
+        for path in [old_leftover, target, *other_names]:
+            os.utime(path, (two_hours_ago, two_hours_ago))
+        os.utime(link, (two_hours_ago, two_hours_ago), follow_symlinks=False)
+
+        self.assertEqual(self.banner(maintain), "posted")
+        self.assertFalse(old_leftover.exists())
+        for path in [fresh_leftover, *other_names]:
+            self.assertTrue(path.exists(), path.name)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8")), {"posted_at": self.T0})
+
+        self.clock[0] += 7 * 3600
+        with patch.object(maintain.os, "scandir", side_effect=PermissionError(13, "sealed")):
+            self.assertEqual(self.banner(maintain), "posted")
+        self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8")), {"posted_at": self.clock[0]})
+        self.assertEqual(len(self.posted), 2)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs mkfifo")
+    def test_a_special_file_swapped_in_after_the_first_look_is_still_refused(self):
+        """The marker is looked at by name, then opened.  A pipe put in its
+        place between the two is caught by a second look at what was opened,
+        so it is refused and left alone, never read as an empty marker and
+        replaced."""
+        import maintain
+
+        self.marker.parent.mkdir(parents=True)
+        os.mkfifo(self.marker)
+        plain = self.root / "plain.json"
+        plain.write_text("{}", encoding="utf-8")
+        real_lstat = os.lstat
+
+        def first_look(path, *args, **kwargs):
+            # The first look still saw a plain file at the marker's path.
+            return real_lstat(plain if Path(path) == self.marker else path, *args, **kwargs)
+
+        with patch.object(maintain.os, "lstat", first_look):
+            self.assertEqual(self.banner(maintain), "refused")
+        self.assertTrue(self.marker.is_fifo())
+        self.assertEqual(self.posted, [])
+
+    def test_the_marker_is_replaced_never_written_in_place(self):
+        """The record goes to a temporary file that is renamed over the marker,
+        so a reader never sees half of one and a second name for the old file
+        keeps what it held."""
+        import maintain
+
+        self.marker.parent.mkdir(parents=True)
+        old = json.dumps({"posted_at": self.T0 - 7 * 3600})
+        self.marker.write_text(old, encoding="utf-8")
+        second_name = self.root / "second-name.json"
+        os.link(self.marker, second_name)
+        self.assertEqual(self.banner(maintain), "posted")
+        self.assertEqual(second_name.read_text(encoding="utf-8"), old)
+        self.assertEqual(json.loads(self.marker.read_text(encoding="utf-8")), {"posted_at": self.T0})
+        self.assertEqual([p.name for p in self.marker.parent.iterdir()], [self.marker.name])
+
+    def test_the_banner_is_two_plain_sentences_with_a_real_sentence_gap(self):
+        import maintain
+
+        body = maintain._WEDGE_BANNER_BODY
+        self.assertEqual(maintain._WEDGE_BANNER_TITLE, "Hog Hunter")
+        self.assertEqual(body.count("\u00a0 "), 1)
+        self.assertNotIn("  ", body)
+        self.assertEqual(len(re.findall(r"[.!?](?:\u00a0 |$)", body)), 2)
+        self.assertIn("stuck", body)
+        self.assertIn("log", body)
+
+
 class TestPartialRunRecord(unittest.TestCase):
     """A tick the watchdog kills still has to report what it reclaimed.
 
