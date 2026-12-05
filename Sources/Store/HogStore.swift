@@ -1643,7 +1643,6 @@ final class HogStore: ObservableObject {
             InfisicalKey.refreshInterval: Self.infisicalNumber(refreshInterval),
             InfisicalKey.alertThresholdPercent: String(alertThresholdPercent),
             InfisicalKey.alertSustainedMinutes: String(alertSustainedMinutes),
-            InfisicalKey.maintainJanitorRetireMinDays: String(maintain.worktreeRetireMinDays),
         ]
         return try await InfisicalSeed.push(
             infisical: infisical,

@@ -105,18 +105,57 @@ enum InfisicalSeed {
         localFallbacks: @MainActor () -> [String: String] = { [:] },
         expectedGeneration: UUID
     ) async throws -> Result {
-        // HH-271 red run:  the pre-HH-271 Push, moved here unchanged but for its
-        // key order, so the new tests can be seen failing on it.  The next
-        // commit replaces it.
-        var values = InfisicalDefaults.values
-        for (key, value) in currentValues { values[key] = value }
-        for key in InfisicalKey.allNonSecret {
-            guard let value = values[key] else { continue }
-            try await infisical.set(value, forKey: key, expectedGeneration: expectedGeneration)
-        }
-        await infisical.refresh()
         guard infisical.connectionGeneration == expectedGeneration else { throw InfisicalError.configurationChanged }
-        return Result(seeded: values.count)
+        var result = Result()
+        do {
+            // Step 1, only against a cache a fetch filled:  `refresh` and
+            // `saveConfiguration` set `lastRefresh` after replacing the cache,
+            // and `clearCredential` resets it with a new generation.
+            var sentFirst = Set<String>()
+            if infisical.lastRefresh != nil {
+                let known = infisical.snapshot.values
+                for key in InfisicalKey.allNonSecret {
+                    guard let value = currentValues[key] else { continue }
+                    if let held = known[key], sameValue(held, value) { continue }
+                    try await infisical.set(value, forKey: key, expectedGeneration: expectedGeneration)
+                    sentFirst.insert(key)
+                    result.sent += 1
+                }
+            }
+
+            // Step 2.
+            guard try await readInfisical(infisical, expectedGeneration: expectedGeneration) else {
+                throw InfisicalSeedError.couldNotRead(sentCurrentValues: result.sent)
+            }
+
+            // Step 3.  A step 1 setting that matched the cache is checked again
+            // here, because the read can show it missing after all.
+            for key in InfisicalKey.allNonSecret where !sentFirst.contains(key) {
+                guard infisical.connectionGeneration == expectedGeneration else { throw InfisicalError.configurationChanged }
+                // The live cache, not a copy taken at the read:  a setting
+                // written since then is held now too.
+                if infisical.snapshot.values[key] != nil {
+                    result.leftAlone += 1
+                } else if let value = currentValues[key] {
+                    // A step 1 setting Infisical is missing.
+                    try await infisical.set(value, forKey: key, expectedGeneration: expectedGeneration)
+                    result.sent += 1
+                } else if let owner = owners[key] {
+                    owner.save()
+                    result.handedOff += 1
+                } else if let value = localFallbacks()[key] ?? InfisicalDefaults.values[key] {
+                    try await infisical.set(value, forKey: key, expectedGeneration: expectedGeneration)
+                    result.seeded += 1
+                }
+            }
+            return result
+        } catch let error as InfisicalSeedError {
+            throw error
+        } catch {
+            // The notice says what already went out, so a failure does not read as if nothing happened.
+            guard result.didSomething else { throw error }
+            throw InfisicalSeedError.stopped(done: result.summary, reason: InfisicalSettings.safeMessage(for: error))
+        }
     }
 
     /// The Advanced tab's message when Push throws.

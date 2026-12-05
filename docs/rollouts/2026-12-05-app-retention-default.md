@@ -6,7 +6,7 @@ Found by Kody on PR 451 (HH-268), Saturday, December 5.  HH-236 (PR 393, Novemb
 
 - The Maintenance settings text read "default 7 days".
 - `MaintainStore.worktreeRetireMinDays` started at 7 until the config was read, and a value out of range was reset to 7 on save.  Loading already fell back to 3.
-- `InfisicalDefaults.values` seeded `hoghunter.maintain.janitor.retireMinDays` as "7".  Settings' **Push current settings to Infisical** writes those defaults for every key the app does not set from a live value, and the retention was one of them.  Pressing it would have replaced the owner's 3 in Infisical, and `MaintainStore` then copies the Infisical value into the Maintain config the engine reads, so merged worktrees would have waited 7 days.
+- `InfisicalDefaults.values` seeded `hoghunter.maintain.janitor.retireMinDays` as "7".  Settings' **Push Current Values to Infisical** writes those defaults for every key the app does not set from a live value, and the retention was one of them.  Pressing it would have replaced the owner's 3 in Infisical, and `MaintainStore` then copies the Infisical value into the Maintain config the engine reads, so merged worktrees would have waited 7 days.
 
 ## What Changed
 
@@ -24,3 +24,5 @@ The Swift suites run in CI on macOS; this server has no Swift toolchain, and run
 ## Known Limits
 
 Push still sends shipped defaults for the other Maintain keys it does not read live (for example the low-free-space threshold).  Nothing applies those values today: the engine reads these knobs only from its environment, and the app's launcher (`MaintainStore`) passes it only the retention from Infisical.  A change that passes more of them would have to send their live values from Push first.
+
+**Corrected by HH-271** (`2026-12-05-push-seeds-missing-settings.md`).  The retention was not the one Maintain knob the app writes itself:  the step toggles and the SSH host write through too.  Nor did nothing apply those values:  the app reads the step toggles and the cleaning regimen from Infisical when connected, so Push's defaults reset them in the Mac app.  Push also read the retention once and could land it after a newer Maintenance save.  HH-271 replaced the live-value send with a hand-off to each setting's own writer.  Push now seeds what Infisical is missing and still sends the three General and Alerts values when Infisical holds others.

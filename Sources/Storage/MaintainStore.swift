@@ -448,40 +448,60 @@ final class MaintainStore: ObservableObject {
 
     func setStepEnabled(_ stepId: String, enabled: Bool) {
         stepToggles[stepId] = enabled
+        requestedStepToggles[stepId] = enabled
         // The toggle is not on the Mac's disk until the save lands, and the
         // script refuses a step that is still off, so "Run Now" waits for the
         // save rather than racing it.
         stepTogglesPersisted = false
         let launcher = self.launcher
         let infisical = self.infisical
-        Task { [weak self] in
+        // A newer save of this step waits for the older one to finish, so an
+        // older value can never land after it (HH-271).  The cancel drops an
+        // older save that has not started yet.  One that has started runs its
+        // write and its launcher to the end, so `config.json` follows whatever
+        // reached Infisical even if the newer save then fails; the unstructured
+        // tasks keep the cancel from aborting a request the server may already
+        // have applied.  A superseded save publishes no state:  the newest save
+        // always runs to the end and sets `stepTogglesPersisted`.
+        let previous = stepSaveTasks[stepId]
+        previous?.cancel()
+        stepSaveTasks[stepId] = Task { [weak self] in
+            _ = await previous?.value
+            if Task.isCancelled { return }
             if infisical.isConfigured {
                 let gen = infisical.connectionGeneration
                 do {
-                    try await infisical.set(
-                        enabled ? "true" : "false",
-                        forKey: "\(InfisicalKey.maintainStepPrefix)\(stepId)",
-                        expectedGeneration: gen
-                    )
+                    try await Task {
+                        try await infisical.set(
+                            enabled ? "true" : "false",
+                            forKey: "\(InfisicalKey.maintainStepPrefix)\(stepId)",
+                            expectedGeneration: gen
+                        )
+                    }.value
                 } catch {
+                    if Task.isCancelled { return }
                     // Infisical is the source of truth, so a failed write-through is a
                     // failed save: skip the local write and reload the unchanged value.
                     // Carrying on would let the refresh read the stale Infisical value
                     // over the local one and flip the toggle back with no word.
                     guard let self else { return }
+                    self.requestedStepToggles[stepId] = nil
                     self.lastError = Self.infisicalSaveFailure("that step setting", error: error)
                     self.stepTogglesPersisted = true
                     self.refresh()
                     return
                 }
             }
-            let outcome: Result<Bool, Error>
-            do {
-                outcome = .success(try await launcher(["--set-step", stepId, enabled ? "on" : "off"]))
-            } catch {
-                outcome = .failure(error)
-            }
+            let outcome = await Task { () -> Result<Bool, Error> in
+                do {
+                    return .success(try await launcher(["--set-step", stepId, enabled ? "on" : "off"]))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            if Task.isCancelled { return }
             guard let self else { return }
+            self.requestedStepToggles[stepId] = nil
             switch outcome {
             case .success(true):
                 self.lastError = nil
@@ -494,6 +514,15 @@ final class MaintainStore: ObservableObject {
             self.refresh()
         }
     }
+
+    /// The newest save of each step, so the next one can wait for it.
+    private var stepSaveTasks: [String: Task<Void, Never>] = [:]
+
+    /// The value the newest `setStepEnabled` asked for, per step, until that
+    /// save ends.  Another step's finished save reloads `stepToggles` from
+    /// disk and the cache, which drops a value still being saved, so Push's
+    /// hand-off reads this one first (HH-271).
+    private var requestedStepToggles: [String: Bool] = [:]
 
     /// What the owner reads when Infisical refused a Maintain save.  Uses the
     /// settings owner's safe message, which never carries a response body.
@@ -730,8 +759,14 @@ final class MaintainStore: ObservableObject {
 
     private var coolifyHostTask: Task<Void, Never>?
 
+    /// The host the newest `setCoolifyHost` asked for, until that save ends.
+    /// `coolifyHost` changes only once a save lands, so Push's hand-off
+    /// re-sends this one rather than the older host (HH-271).
+    private var requestedCoolifyHost: String?
+
     func setCoolifyHost(_ host: String) {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        requestedCoolifyHost = trimmed
         let launcher = self.launcher
         let infisical = self.infisical
         // Cancelling a Task does not stop a script it already launched, so a
@@ -758,6 +793,7 @@ final class MaintainStore: ObservableObject {
                     // save.  A newer edit that cancelled this one speaks for itself.
                     if Task.isCancelled { return }
                     guard let self else { return }
+                    self.requestedCoolifyHost = nil
                     self.lastError = Self.infisicalSaveFailure("the remote server SSH host", error: error)
                     self.refresh()
                     return
@@ -775,6 +811,7 @@ final class MaintainStore: ObservableObject {
             if Task.isCancelled { return }
             await MainActor.run {
                 guard let self else { return }
+                self.requestedCoolifyHost = nil
                 switch outcome {
                 case .success(true):
                     self.lastError = nil
@@ -792,7 +829,14 @@ final class MaintainStore: ObservableObject {
         return !coolifyHost.isEmpty
     }
 
-    /// HH-271 red run:  owners over main's writers, handing off the values shown.
+    /// The settings this store writes to Infisical itself, for Push (HH-271).
+    /// Every edit of them made while Infisical is connected writes through, so
+    /// Push hands one over only when Infisical is missing it, and the store
+    /// saves this Mac's newest value on its own path.  Each of the three
+    /// writers finishes an older save before a newer one, so Push holds no copy
+    /// that could land after a newer save.  A step's save and the host's save
+    /// also run the launcher, as the Mac's own controls do.  Push consults only
+    /// the keys in `InfisicalKey.allNonSecret`, which name six of the steps.
     func infisicalSeedOwners() -> [String: InfisicalSeedOwner] {
         var owners: [String: InfisicalSeedOwner] = [
             InfisicalKey.maintainJanitorRetireMinDays: InfisicalSeedOwner(save: { [weak self] in
@@ -800,14 +844,14 @@ final class MaintainStore: ObservableObject {
             }),
             InfisicalKey.maintainCoolifySshHost: InfisicalSeedOwner(save: { [weak self] in
                 guard let self else { return }
-                self.setCoolifyHost(self.coolifyHost)
+                self.setCoolifyHost(self.requestedCoolifyHost ?? self.coolifyHost)
             }),
         ]
         for entry in Self.catalog {
             let stepId = entry.id
             owners["\(InfisicalKey.maintainStepPrefix)\(stepId)"] = InfisicalSeedOwner(save: { [weak self] in
                 guard let self else { return }
-                self.setStepEnabled(stepId, enabled: self.isStepEnabled(stepId))
+                self.setStepEnabled(stepId, enabled: self.requestedStepToggles[stepId] ?? self.isStepEnabled(stepId))
             })
         }
         return owners
