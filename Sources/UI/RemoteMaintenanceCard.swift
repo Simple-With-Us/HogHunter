@@ -131,7 +131,7 @@ struct RemoteMaintenanceCard: View {
                 .accessibilityAddTraits(.isHeader)
             ForEach(result.strategies) { row in
                 let strategy = ServerMaintenanceStrategy(rawValue: row.id)
-                let isDocker = strategy == .buildCache || strategy == .images
+                let isDocker = strategy?.isDocker ?? false
                 LabeledContent(strategy?.title ?? "Selected Strategy") {
                     Text(strategyDetail(row, in: result, isDocker: isDocker))
                         .multilineTextAlignment(.trailing)

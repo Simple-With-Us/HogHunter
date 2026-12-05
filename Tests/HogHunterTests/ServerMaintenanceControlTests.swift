@@ -17,6 +17,20 @@ final class ServerMaintenanceControlTests: XCTestCase {
             "--strategy", "package-cache", "--strategy", "rotated-logs", "--strategy", "docker-build-cache", "--confirm"])
     }
 
+    func testFleetExtraStrategySelectionAndSummaryFormatting() throws {
+        let strategies: [ServerMaintenanceStrategy] = [.fleetScratch, .fleetAgentCache, .fleetLaneDeps]
+        let request = try PendingMaintenanceRequest(host: "server.example", mode: .scan, strategies: strategies)
+        XCTAssertEqual(request.arguments, [
+            "sudo", "-n", "/usr/local/sbin/hoghunter-maintain", "scan", "--manual",
+            "--strategy", "fleet-scratch", "--strategy", "fleet-agent-cache", "--strategy", "fleet-lane-deps"
+        ])
+        XCTAssertFalse(request.includesImages)
+        for s in strategies {
+            XCTAssertFalse(s.isDocker)
+            XCTAssertTrue(CompanionServerControl.strategies.contains(s.rawValue))
+        }
+    }
+
     func testInvalidHostsAndSelectorsCannotReachTransport() {
         for host in ["", "-oProxyCommand=x", "host name", "server;other", "server\nother", "server$(other)"] {
             XCTAssertThrowsError(try PendingMaintenanceRequest(host: host, mode: .scan, strategies: [.packageCache]))

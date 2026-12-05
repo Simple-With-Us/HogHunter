@@ -74,8 +74,11 @@ class MaintenanceTests(unittest.TestCase):
         # every other path keeps the fixture's real device.
         real_device_of = self.tool.device_of
         def device_of(path):
+            rel = str(path)
+            if str(self.root) in rel and str(path) == str(self.root):
+                return real_device_of(path)
             for fragment, device in overrides.items():
-                if fragment in str(path):
+                if rel.endswith(fragment) or f"/{fragment}/" in rel[len(str(self.root)):]:
                     return device
             return real_device_of(path)
         self.tool.device_of = device_of
@@ -534,10 +537,119 @@ class MaintenanceTests(unittest.TestCase):
     def test_new_strategies_are_in_scheduled_defaults_without_docker_images(self):
         result = self.tool.execute()
         ids = [item["id"] for item in result["strategies"]]
-        for strategy in ("git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived"):
+        for strategy in ("git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived",
+                         "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps"):
             self.assertIn(strategy, ids)
         self.assertNotIn("docker-images", ids)
         self.assertFalse(any("image" in part for command in self.commands for part in command))
+
+    def test_buildx_relative_human_duration_last_used_at_is_supported(self):
+        self.assertEqual(self.tool.buildx_age_seconds("Less than a second ago"), 0)
+        self.assertEqual(self.tool.buildx_age_seconds("About a minute ago"), 0)
+        self.assertEqual(self.tool.buildx_age_seconds("6 hours ago"), 6 * 3600)
+        self.assertEqual(self.tool.buildx_age_seconds("8 days ago"), 8 * 86400)
+        self.assertEqual(self.tool.buildx_age_seconds("2 weeks ago"), 14 * 86400)
+        self.assertEqual(self.tool.buildx_age_seconds("a month ago"), 28 * 86400)
+        for bad in ("", "unknown", "just now", None, 42):
+            with self.assertRaises(ValueError):
+                self.tool.buildx_age_seconds(bad)
+        records = [
+            dict(ID="old1234567890", Reclaimable=True, Mutable=False, Shared=False, Type="regular",
+                 LastUsedAt="2 weeks ago", Size="1.5MB"),
+            dict(ID="fresh12345678", Reclaimable=True, Mutable=False, Shared=False, Type="regular",
+                 LastUsedAt="6 hours ago", Size="10GB"),
+        ]
+        self.tool.runner = lambda argv: (0, "Driver: docker\nEndpoint: default\n" if argv[-1] == "inspect" else "\n".join(map(json.dumps, records)))
+        self.assertEqual(self.tool.docker_candidates("docker-build-cache"), ["old1234567890"])
+
+    def test_git_tmp_pack_ignores_source_trees_and_uses_one_hour_floor(self):
+        # Dense source tree must not consume WALK_LIMIT or hide pack tmp files,
+        # and files aged >= 1h (e.g. 2h) are eligible even when < 7d old.
+        target = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_1234", b"packdata")
+        recent = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_fresh", b"fresh")
+        for i in range(15):
+            self.make_file(f"mnt/fleet-extra/Code/repo/src/dir{i}/file.ts", b"code")
+        os.utime(target, (self.now - 7200, self.now - 7200))
+        os.utime(recent, (self.now - 300, self.now - 300))
+        with patch.object(m, "WALK_LIMIT", 10):
+            candidates = self.tool.walk_files("git-tmp-pack")
+        self.assertEqual([p for p, _ in candidates], [str(target)])
+
+    def test_walk_limit_overflow_fails_only_that_strategy_closed(self):
+        for i in range(5):
+            self.make_file(f"root/.npm/_cacache/sub/{i}.dat", b"x")
+        deb = self.cache()
+        with patch.object(m, "WALK_LIMIT", 2):
+            result = self.tool.execute("run", ["node-package-cache", "package-cache"], True)
+        self.assertEqual(result["status"], "partial")
+        by_id = {row["id"]: row for row in result["strategies"]}
+        self.assertEqual(by_id["node-package-cache"]["status"], "failed")
+        self.assertEqual(by_id["package-cache"]["status"], "ran")
+        self.assertFalse(deb.exists())
+
+    def test_fleet_scratch_and_agent_cache_reclaim_and_attribute_bytes_by_filesystem(self):
+        scratch = self.make_file("mnt/fleet-extra/apps/scratch/old.json", b"scratch")
+        agent_tmp = self.make_file("mnt/fleet-extra/agent-cache/tmp/junk.log", b"tmp")
+        uv_cache = self.make_file("mnt/fleet-extra/agent-cache/cache/uv/wheel.whl", b"wheeldata")
+        git_keep = self.make_file("mnt/fleet-extra/apps/scratch/repo/.git/config", b"git")
+        kept = self.make_file("mnt/fleet-extra/apps/scratch/protected/file.txt", b"keep")
+        (kept.parent / ".janitor-keep").touch()
+        result = self.tool.execute("run", ["fleet-scratch", "fleet-agent-cache"], True)
+        self.assertEqual(result["status"], "ran")
+        self.assertFalse(scratch.exists())
+        self.assertFalse(agent_tmp.exists())
+        self.assertFalse(uv_cache.exists())
+        self.assertTrue(git_keep.exists())
+        self.assertTrue(kept.exists())
+        dev_key = str(self.root.stat().st_dev)
+        expected_bytes = len(b"scratch") + len(b"tmp") + len(b"wheeldata")
+        self.assertEqual(result["removed_file_bytes"], expected_bytes)
+        self.assertEqual(result["removed_file_bytes_by_filesystem"], {dev_key: expected_bytes})
+
+    def test_fleet_lane_deps_safety_guards_cargo_symlinks_and_hardlinks(self):
+        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-old-lane"
+        lane.mkdir(parents=True)
+        (lane / ".git").write_text("gitdir: /mnt/fleet-extra/Code/BotFleet/.git/worktrees/codex-old-lane\n")
+        nm_file = lane / "node_modules/pkg/index.js"
+        nm_file.parent.mkdir(parents=True)
+        nm_file.write_bytes(b"singlelink")
+        bin_dir = lane / "node_modules/.bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "tool").symlink_to("../pkg/index.js")
+        # Hardlinked file inside pnpm node_modules must be unlinked but credit 0 bytes
+        store_file = self.make_file("mnt/fleet-extra/.pnpm-store/v3/shared", b"shared1234567890")
+        os.link(store_file, lane / "node_modules/pkg/shared.js")
+        # Cargo target WITH sibling Cargo.toml -> eligible; WITHOUT Cargo.toml -> kept
+        (lane / "Cargo.toml").write_text("[package]\nname='x'\n")
+        cargo_obj = lane / "target/debug/out"
+        cargo_obj.parent.mkdir(parents=True)
+        cargo_obj.write_bytes(b"bin")
+        non_cargo = self.make_file("mnt/fleet-extra/apps/lanes/Other/ag-a/target/data.txt", b"keep")
+        (self.root / "mnt/fleet-extra/apps/lanes/Other/ag-a/.git").write_text("gitdir: x\n")
+        # Nested .git inside node_modules -> entire dep dir refused
+        bad_lane = self.root / "mnt/fleet-extra/apps/lanes/Other/ag-nested"
+        bad_lane.mkdir(parents=True)
+        (bad_lane / ".git").write_text("gitdir: x\n")
+        nested_git = bad_lane / "node_modules/vendor/.git/HEAD"
+        nested_git.parent.mkdir(parents=True)
+        nested_git.write_text("ref: main\n")
+        # Primary clone (.git is dir, not file) -> refused
+        clone_lane = self.root / "mnt/fleet-extra/apps/lanes/Other/primary-clone"
+        (clone_lane / ".git").mkdir(parents=True)
+        clone_nm = clone_lane / "node_modules/x.js"
+        clone_nm.parent.mkdir(parents=True)
+        clone_nm.write_bytes(b"clone")
+
+        result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["status"], "ran")
+        self.assertFalse((lane / "node_modules").exists())
+        self.assertFalse((lane / "target").exists())
+        self.assertTrue(store_file.exists())
+        self.assertTrue(non_cargo.exists())
+        self.assertTrue(nested_git.exists())
+        self.assertTrue(clone_nm.exists())
+        expected_bytes = len(b"singlelink") + len(b"bin")
+        self.assertEqual(result["removed_file_bytes"], expected_bytes)
 
     def test_unknown_legacy_or_live_lock_is_preserved(self):
         self.tool.lock.mkdir()
@@ -1139,7 +1251,8 @@ class CallerTests(unittest.TestCase):
     def test_parser_accepts_all_current_strategies_including_new_ids(self):
         valid = self.response()
         ids = ("package-cache", "rotated-logs", "docker-images", "docker-build-cache",
-               "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived")
+               "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived",
+               "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps")
         strategies = [dict(id=strategy, status="skipped", candidate_count=0, removed_count=0,
                            attempted_count=0) for strategy in ids]
         parsed = parse_server_maintenance_result(json.dumps(dict(valid, strategies=strategies, candidate_count=0)))

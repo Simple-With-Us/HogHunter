@@ -260,9 +260,9 @@ final class CompanionServerActions {
             mode: result.mode,
             status: result.status,
             strategies: result.strategies.map { row in
-                let title = ServerMaintenanceStrategy(rawValue: row.id)?.title ?? "Selected Strategy"
-                let files = row.id == ServerMaintenanceStrategy.packageCache.rawValue ||
-                    row.id == ServerMaintenanceStrategy.rotatedLogs.rawValue
+                let strategy = ServerMaintenanceStrategy(rawValue: row.id)
+                let title = strategy?.title ?? "Selected Strategy"
+                let files = strategy.map { !$0.isDocker } ?? false
                 let unit = files ? (row.candidateCount == 1 ? "file" : "files") :
                     (row.candidateCount == 1 ? "record" : "records")
                 let eligibility = row.eligibilityIsKnown(in: result.status)

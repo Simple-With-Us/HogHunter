@@ -6,6 +6,9 @@ enum ServerMaintenanceStrategy: String, CaseIterable, Identifiable, Sendable {
     case packageCache = "package-cache"
     case rotatedLogs = "rotated-logs"
     case buildCache = "docker-build-cache"
+    case fleetScratch = "fleet-scratch"
+    case fleetAgentCache = "fleet-agent-cache"
+    case fleetLaneDeps = "fleet-lane-deps"
     case images = "docker-images"
 
     var id: String { rawValue }
@@ -15,9 +18,13 @@ enum ServerMaintenanceStrategy: String, CaseIterable, Identifiable, Sendable {
         case .packageCache: return "Package Cache"
         case .rotatedLogs: return "Rotated Backup Logs"
         case .buildCache: return "Docker Build Cache"
+        case .fleetScratch: return "Fleet Scratch"
+        case .fleetAgentCache: return "Fleet Agent Caches"
+        case .fleetLaneDeps: return "Idle Lane Dependencies"
         case .images: return "Unused Docker Images"
         }
     }
+    var isDocker: Bool { self == .buildCache || self == .images }
 }
 
 /// Immutable authorization target: changing settings while a sheet is open
