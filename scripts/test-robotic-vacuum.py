@@ -3387,8 +3387,11 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
                     if worker.name == "hoghunter-watchdog-alerts":
                         worker.join(5)
         self.assertLess(elapsed, 2.0)
-        # The hung post is recorded once it ends, and the log says so then.
-        self.assertIn("watchdog posted a banner", err.getvalue())
+        # The hung post is recorded once it ends, and the log says so then: the plain posted line, not the
+        # posted-but-unrecorded one that begins with the same words (HH-262 pre-merge review).
+        self.assertIn("[hoghunter] " + maintain._WEDGE_BANNER_LOG["posted"] + "\n", err.getvalue())
+        self.assertNotIn("could not record", err.getvalue())
+        self.assertEqual(json.loads((self.root / "hangs" / "m.json").read_text(encoding="utf-8")), {"posted_at": self.clock[0]})
 
     def test_the_default_notifier_runs_osascript_with_an_argument_list_and_only_on_macos(self):
         import maintain

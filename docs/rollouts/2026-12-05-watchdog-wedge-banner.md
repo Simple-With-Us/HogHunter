@@ -43,6 +43,15 @@ Kody's review of `222c120e` raised three findings, all taken.  Each has a test 
 2. **The umask could leave the marker unreadable.**  Kody said the open would fail with EACCES.  A probe on the server and on the owner's Mac showed it does not: the open succeeds under any umask, but under one that masks the owner's read bit (777) the marker is left mode 000, the next tick cannot read it and counts it as due, and the six-hour limit does not hold (under 277 or 377 it is left 0400, readable).  The record now sets mode 0600 with `fchmod`.  Test: `test_the_marker_is_left_readable_whatever_the_umask`.
 3. **A record cut short left its temporary file for good.**  `os._exit` runs no cleanup, and a wedged tick is exactly when the watchdog exits.  The next record removes such leftovers once they are an hour old.  Test: `test_a_record_removes_temporary_records_a_watchdog_exit_left_behind`, which also leaves a fresh leftover, other names, a link and the store's own `partial-run.json` temporaries alone.
 
+## Pre-Merge Review
+
+An adversarial review of the Kody round, with a skeptic checking each finding, confirmed two defects, both in text rather than code:
+
+- **AGENTS.md still described the old order.**  Its sentence on the watchdog said no banner is posted when the marker cannot be written.  It now says the marker is written only after a banner went out, so a failed post is tried again and a marker that cannot be written lets every wedged tick post one.  The HH-258 record's two mentions of the six-hour limit now say it holds while the banner can be recorded.
+- **The hang test could not tell a recorded post from an unrecorded one.**  It looked for "watchdog posted a banner", which the posted-but-unrecorded line also begins with, and never read the marker.  It now checks for the exact posted line, the absence of "could not record", and the marker's time.  A copy of `maintain.py` that refuses to record the hung post now fails it.
+
+The review found nothing below the watchdog's arm in the banner path, an outcome with no log line, or a way for the sweep to delete a live record, the marker or anything that is not its own temporary file.
+
 ## Tests
 
 `TestWatchdogWedgeBanner` in `scripts/test-robotic-vacuum.py`, 18 tests:
