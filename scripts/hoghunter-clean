@@ -3581,6 +3581,11 @@ class RepositoryFinding(NamedTuple):
     # Relative to the tree: the repository or store found, the folder that
     # could not be read, or "." when the walk itself failed.
     where: str = "."
+    # What was found: "git" for an entry find matched as `.git`, "gitdir" for
+    # a folder holding HEAD with objects, refs or commondir beside it,
+    # "mirror" for a SwiftPM store with something in it, "" for a walk that
+    # did not finish.
+    kind: str = ""
 
 
 def repository_hits(tree: Path) -> Iterator[RepositoryFinding]:
@@ -3597,13 +3602,19 @@ def repository_hits(tree: Path) -> Iterator[RepositoryFinding]:
         return
     stores = []
     for path in sorted(found):
+        # find printed it for one of three names, under its own case folding.
+        # In a UTF-8 locale that folds more than Python's lower() does (".gİt",
+        # U+0130, is `.git` to find and ".gi̇t" to Python), and find pruned
+        # what it matched as `.git`, so nothing inside it was listed.  So the
+        # name is read by elimination: anything that is not HEAD or a
+        # `repositories` folder is a `.git` (HH-261 pre-merge review).
         name = os.path.basename(path).lower()
-        if name == ".git":
-            rel = os.path.relpath(path, tree)
-            yield RepositoryFinding(f"holds a git repository at {rel}", where=rel)
-            continue
         if name == "repositories":
             stores.append(path)
+            continue
+        if name != "head":
+            rel = os.path.relpath(path, tree)
+            yield RepositoryFinding(f"holds a git repository at {rel}", where=rel, kind="git")
             continue
         here = os.path.dirname(path)
         rel = os.path.relpath(here, tree)
@@ -3613,7 +3624,7 @@ def repository_hits(tree: Path) -> Iterator[RepositoryFinding]:
             yield RepositoryFinding(f"could not read {rel} ({type(exc).__name__})", True, rel)
             return
         if beside & {"objects", "refs", "commondir"}:
-            yield RepositoryFinding(f"holds a git repository at {rel}", where=rel)
+            yield RepositoryFinding(f"holds a git repository at {rel}", where=rel, kind="gitdir")
     for store in stores:
         rel = os.path.relpath(store, tree)
         if rel.lower() != "repositories" and os.path.basename(os.path.dirname(store)).lower() != "sourcepackages":
@@ -3625,7 +3636,7 @@ def repository_hits(tree: Path) -> Iterator[RepositoryFinding]:
             yield RepositoryFinding(f"could not read {rel}/ ({type(exc).__name__})", True, rel)
             return
         if holds:
-            yield RepositoryFinding(f"holds a mirror in {rel}/", where=rel)
+            yield RepositoryFinding(f"holds a mirror in {rel}/", where=rel, kind="mirror")
 
 
 def repository_finding(tree: Path) -> RepositoryFinding | None:
@@ -3743,11 +3754,13 @@ def _clones_allow_intermediates(tree: Path, gits: Sequence[str] | None = None) -
     SwiftPM's path first, too.  So the tests for those checks ask this
     function directly.
 
-    `gits` is every `.git` in the root, as the `.git` hits of a finished
-    repository_hits walk list them: that walk runs the same `find -iname
-    .git -prune`, so _test_cache_scratch_finding passes them in rather than
-    walking a multi-gigabyte root a second time.  Without it the root is
-    walked here."""
+    `gits` is every `.git` in the root, as the hits of kind "git" of a
+    finished repository_hits walk list them: that walk runs the same `find
+    -iname .git -prune` and keeps every match it does not read as HEAD or a
+    `repositories` folder, so _test_cache_scratch_finding passes them in
+    rather than walking a multi-gigabyte root a second time.  A name find
+    matches and Python does not read as `.git` stays in the list, and fails
+    the path check below.  Without the list the root is walked here."""
     if gits is None:
         try:
             gits = find_paths([str(tree), "-iname", ".git", "-prune"],
@@ -4512,7 +4525,7 @@ def _test_cache_scratch_finding(tree: Path) -> tuple[str | None, bool]:
     reason = next((hit for hit in hits if _hit_keeps_intermediates(hit)), hits[0]).reason
     if not _hits_allow_intermediates(hits):
         return reason, False
-    gits = [os.path.join(str(tree), hit.where) for hit in hits if os.path.basename(hit.where).lower() == ".git"]
+    gits = [os.path.join(str(tree), hit.where) for hit in hits if hit.kind == "git"]
     return reason, _clones_allow_intermediates(tree, gits)
 
 

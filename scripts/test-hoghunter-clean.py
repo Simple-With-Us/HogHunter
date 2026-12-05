@@ -5174,6 +5174,7 @@ def test_hh261_repository_hits_names_every_repository_in_order(hh):
             "holds a git repository at SourcePackages/repositories/dep-1a2b3c4d",
             "holds a mirror in SourcePackages/repositories/",
         ], hits
+        assert [h.kind for h in hits] == ["git", "gitdir", "gitdir", "mirror"], hits
         assert hh.repository_finding(tree) == hits[0]
         real_listdir = os.listdir
 
@@ -5305,6 +5306,47 @@ def test_hh261_the_git_free_gate_reads_where_each_hit_is(hh):
         assert hh._hits_allow_intermediates([hit("SourcePackages/checkouts/a/.git"), hit(where)]) is False, where
     assert hh._hits_allow_intermediates([hit("SourcePackages/repositories/dep-1a2b3c4d", True)]) is False
     assert hh._hits_allow_intermediates([]) is False, "a root kept for no repository is not this gate's"
+
+
+def test_hh261_a_name_find_matches_as_git_is_a_repository_whatever_python_reads(hh):
+    """Pre-merge review of PR 449: in a UTF-8 locale find's -iname .git also
+    matches ".g\u0130t" (capital I with dot above) and prunes it, while
+    Python lowercases it to ".gi\u0307t".  The walk read such a match as a
+    HEAD, found nothing beside it, and dropped it with everything inside, so
+    the test cache's intermediates went with the repository in them.  Every
+    match that is not HEAD or a `repositories` folder is now a `.git`, and
+    the clone proof gets it by kind."""
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        output = tree / "Build" / "Intermediates.noindex"
+        blob(output / "XCBuildData" / "build.db")
+        upstream_clone(home, tree / "SourcePackages" / "checkouts" / "dep")
+        odd = output / ".g\u0130t"
+        (odd / "wt").mkdir(parents=True)
+        (odd / "wt" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (odd / "wt" / "commondir").write_text("../common\n", encoding="utf-8")
+        settle(base, 30)
+        real_find = hh.find_paths
+
+        def folding_find(args, *rest, **kw):
+            # find in a UTF-8 locale, on any host: the odd name matches -iname .git and is pruned.
+            found = real_find(args, *rest, **kw)
+            if "HEAD" in args and ".git" in args:
+                found = [p for p in found if p != str(odd) and not p.startswith(str(odd) + os.sep)] + [str(odd)]
+            return found
+
+        with mock.patch.object(hh, "find_paths", side_effect=folding_find):
+            hits = list(hh.repository_hits(tree))
+            assert [(h.where, h.kind) for h in hits] == [
+                ("Build/Intermediates.noindex/.g\u0130t", "git"), ("SourcePackages/checkouts/dep/.git", "git")], hits
+            assert hh._test_cache_scratch_finding(tree) == (
+                "holds a git repository at Build/Intermediates.noindex/.g\u0130t", False)
+            assert _hh261_offered(hh) == []
+        # Whatever this host's own find makes of the name, it keeps the intermediates.
+        reason, intermediates_only = hh._test_cache_scratch_finding(tree)
+        assert intermediates_only is False and ".g\u0130t" in reason, reason
+        assert _hh261_offered(hh) == []
+        assert output.is_dir() and (odd / "wt" / "HEAD").is_file()
 
 
 def test_hh261_the_test_cache_finding_walks_the_root_once(hh):
