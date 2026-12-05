@@ -218,6 +218,7 @@ struct StatusChip: View {
 struct CompanionRootView: View {
     @Bindable var model: CompanionModel
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         NavigationStack {
@@ -266,12 +267,19 @@ struct CompanionRootView: View {
         }
         .sheet(isPresented: codePresented) {
             CodeEntryView(model: model)
-                .presentationDetents([.medium])
+                .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
         }
-        .sheet(isPresented: $model.isRemoteSheetPresented) {
+        .sheet(isPresented: remotePresented) {
             RemoteConnectSheet(model: model)
                 .presentationDetents([.medium, .large])
         }
+    }
+
+    private var remotePresented: Binding<Bool> {
+        Binding(
+            get: { model.isRemoteSheetPresented },
+            set: { if !$0, model.isRemoteSheetPresented { model.cancelRemoteConnect() } }
+        )
     }
 
     private var codePresented: Binding<Bool> {
@@ -395,6 +403,17 @@ private struct StatusPage: View {
     var onDemoMode: (() -> Void)? = nil
 
     var body: some View {
+        GeometryReader { geometry in
+            ScrollView {
+                statusContent
+                    .padding(28)
+                    .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+            }
+        }
+        .background(Color(.systemBackground))
+    }
+
+    private var statusContent: some View {
         VStack(spacing: 16) {
             Image(systemName: "desktopcomputer")
                 .font(.largeTitle)
@@ -402,6 +421,7 @@ private struct StatusPage: View {
                 .accessibilityHidden(true)
             Text(title)
                 .font(.title2.weight(.semibold))
+                .multilineTextAlignment(.center)
             Text(message)
                 .font(.body)
                 .foregroundStyle(.secondary)
@@ -442,9 +462,6 @@ private struct StatusPage: View {
                 .padding(.top, 4)
             }
         }
-        .padding(28)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(.systemBackground))
     }
 }
 
@@ -505,6 +522,7 @@ private struct CodeEntryView: View {
                         .autocorrectionDisabled()
                         .font(.system(.title3, design: .monospaced))
                         .focused($focused)
+                        .disabled(model.isPairingNearby)
                     Text("Type the code shown in Hog Hunter Settings > iPhone on your Mac.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -512,7 +530,8 @@ private struct CodeEntryView: View {
                 Section {
                     TimelineView(.periodic(from: Date(), by: 1)) { context in
                         Button {
-                            Task { await model.requestApproval() }
+                            focused = false
+                            model.requestApproval()
                         } label: {
                             HStack {
                                 Label(model.isWaitingForApproval ? "Check Your Mac and Click Allow" : "Ask Mac to Approve Instead", systemImage: "desktopcomputer")
@@ -520,7 +539,7 @@ private struct CodeEntryView: View {
                                 if model.isWaitingForApproval { ProgressView() }
                             }
                         }
-                        .disabled(model.isWaitingForApproval || model.isSubmittingCode || model.codeRetryRemaining(now: context.date) > 0)
+                        .disabled(model.isPairingNearby || model.codeRetryRemaining(now: context.date) > 0)
                     }
                 } footer: {
                     Text("No code needed.\u{00A0} Your Mac shows an alert where you allow this iPhone and choose whether it can quit apps or run the disk cleaner.\u{00A0} Quit, tame, and clean work only on the same network or over Tailscale.")
@@ -554,8 +573,8 @@ private struct CodeEntryView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     TimelineView(.periodic(from: Date(), by: 1)) { context in
-                        Button("Pair") { Task { await model.submitCode() } }
-                            .disabled(model.isSubmittingCode || model.codeRetryRemaining(now: context.date) > 0)
+                        Button("Pair", action: model.submitCode)
+                            .disabled(model.isPairingNearby || model.codeRetryRemaining(now: context.date) > 0)
                     }
                 }
             }
@@ -2701,7 +2720,6 @@ private struct Pill: View {
 
 struct RemoteConnectSheet: View {
     @Bindable var model: CompanionModel
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
@@ -2741,7 +2759,7 @@ struct RemoteConnectSheet: View {
                     Text("Leave the code blank and your Mac will ask whether to allow this iPhone.\u{00A0} Or type the code from Hog Hunter Settings > iPhone.")
                 }
 
-                if model.isWaitingForApproval {
+                if model.isWaitingForRemoteApproval {
                     Section {
                         Label("Check your Mac and click Allow.", systemImage: "desktopcomputer")
                             .font(.subheadline.weight(.semibold))
@@ -2768,7 +2786,7 @@ struct RemoteConnectSheet: View {
                                     ProgressView()
                                         .padding(.trailing, 6)
                                 }
-                                Text(model.isWaitingForApproval ? "Waiting for Mac…" : (model.isConnectingRemote ? "Connecting…" : "Connect to Mac"))
+                                Text(model.isWaitingForRemoteApproval ? "Waiting for Mac…" : (model.isConnectingRemote ? "Connecting…" : "Connect to Mac"))
                                     .font(.body.weight(.semibold))
                                 Spacer()
                             }
@@ -2787,15 +2805,7 @@ struct RemoteConnectSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        model.cancelRemoteConnect()
-                        dismiss()
-                    }
-                }
-            }
-            .onChange(of: model.isRemoteSheetPresented) { _, isPresented in
-                if !isPresented {
-                    dismiss()
+                    Button("Cancel", action: model.cancelRemoteConnect)
                 }
             }
             .onChange(of: model.remoteUseTLS) { _, isTLS in
@@ -2812,11 +2822,6 @@ struct RemoteConnectSheet: View {
                         model.remotePortDraft = "443"
                     }
                 }
-            }
-            .onDisappear {
-                // cancelRemoteConnect() must also run for a connect that was just
-                // scheduled: isConnectingRemote is not set until the task body runs.
-                model.cancelRemoteConnect()
             }
         }
     }

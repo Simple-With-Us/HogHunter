@@ -84,7 +84,9 @@ final class CompanionModel {
     private(set) var saved: SavedMac?
     var codeDraft = ""
     var codeError: String?
-    var isSubmittingCode = false
+    var isSubmittingCode: Bool { bonjourPairingMethod == .code }
+    var isWaitingForApproval: Bool { bonjourPairingMethod == .approval }
+    var isPairingNearby: Bool { bonjourPairingMethod != nil }
     var isCleaning = false
     var lastCleanResult: CompanionCleanResponse?
     var cleanError: String?
@@ -234,7 +236,7 @@ final class CompanionModel {
         return false
     }
     /// True while the Mac is showing its "Pair this iPhone?" alert.
-    var isWaitingForApproval = false
+    private(set) var isWaitingForRemoteApproval = false
     /// False when this iPhone has no Wi-Fi path, so Bonjour cannot find a
     /// Mac and the app should offer Tailscale or a custom address instead.
     private(set) var isOnWiFi = true
@@ -252,6 +254,12 @@ final class CompanionModel {
     // re-enter .code on the next 401 after an explicit cancel; it stays
     // offline until the user starts pairing again.
     private var pairingDismissed = false
+    private enum BonjourPairingMethod {
+        case code
+        case approval
+    }
+    private var bonjourPairingMethod: BonjourPairingMethod?
+    private var bonjourPairTask: Task<Void, Never>?
     /// Why the last pairing attempt failed.  `codeError` carries the words to
     /// show, but its presence alone does not say why: the short-code guard and
     /// an unreachable Mac set it too, and neither means the code was rejected.
@@ -333,7 +341,9 @@ final class CompanionModel {
     }
 
     func select(_ mac: DiscoveredMac) {
-        codeDraft = ""
+        guard !isDemoMode else { return }
+        cancelBonjourPairing()
+        refreshGeneration += 1
         codeError = nil
         codeFailure = nil
         pairingDismissed = false
@@ -341,6 +351,9 @@ final class CompanionModel {
     }
 
     func cancelCode() {
+        // A completed pairing has already changed the phase to .live.
+        guard case .code = phase else { return }
+        cancelBonjourPairing()
         // Capture the 401 diagnosis before clearing it: after a pairing-code
         // rotation the Mac answers (with 401), so "did not answer" would be
         // the wrong message.  Read the recorded kind, not `codeError`'s mere
@@ -349,12 +362,6 @@ final class CompanionModel {
         let wasUnauthorized = codeFailure == .unauthorized
         codeError = nil
         codeFailure = nil
-        guard case .code = phase else {
-            reconcile()
-            return
-        }
-        // Only a real cancel of the pairing sheet.  SwiftUI also calls this
-        // when submitCode() flips phase to .live and the sheet dismisses.
         pairingDismissed = true
         if saved == nil {
             phase = discovered.isEmpty ? .looking : .choose
@@ -382,34 +389,68 @@ final class CompanionModel {
         }
     }
 
-    func submitCode() async {
-        guard case let .code(peerID) = phase, let mac = discovered.first(where: { $0.id == peerID }) else { return }
+    func submitCode() {
+        startBonjourPairing(.code)
+    }
+
+    /// Both actions share one task so changing how to pair requires cancelling first.
+    func requestApproval() {
+        startBonjourPairing(.approval)
+    }
+
+    private func startBonjourPairing(_ method: BonjourPairingMethod) {
+        guard bonjourPairTask == nil, case let .code(peerID) = phase else { return }
+        guard let mac = discovered.first(where: { $0.id == peerID }) else {
+            codeError = "That Mac is no longer on this Wi-Fi.\u{00A0} Keep Hog Hunter open on it, or use Connect by Tailscale or Address."
+            codeFailure = .other
+            return
+        }
         if codeRetryRemaining() > 0 {
             codeError = CompanionFreshness.countdownText(remainingSeconds: codeRetryRemaining()).map { "\($0)." } ?? codeError
             return
         }
-        let token = CompanionToken.normalizeCode(codeDraft)
-        guard token.count == 8 else {
+        let code = CompanionToken.normalizeCode(codeDraft)
+        if method == .code, code.count != 8 {
             codeError = "Enter the 8 character code from Hog Hunter Settings on your Mac."
             codeFailure = .other
             return
         }
-        isSubmittingCode = true
-        defer { isSubmittingCode = false }
+        codeError = nil
+        bonjourPairingMethod = method
+        bonjourPairTask = Task { [weak self] in
+            await self?.finishBonjourPairing(method, with: mac, code: code)
+        }
+    }
+
+    private func cancelBonjourPairing() {
+        bonjourPairTask?.cancel()
+        bonjourPairTask = nil
+        bonjourPairingMethod = nil
+        codeDraft = ""
+    }
+
+    private func finishBonjourPairing(_ method: BonjourPairingMethod, with mac: DiscoveredMac, code: String) async {
+        guard !Task.isCancelled, let attempt = bonjourPairTask else { return }
+        defer {
+            if bonjourPairTask == attempt {
+                bonjourPairTask = nil
+                bonjourPairingMethod = nil
+            }
+        }
         do {
-            let credential = try await Self.credential(forCode: token, endpoint: mac.endpoint)
-            let next = try await Self.fetch(endpoint: mac.endpoint, token: credential)
-            saved = SavedMac(peerID: mac.id, name: mac.name, token: credential)
-            persistSaved()
-            adoptSnapshot(next)
-            codeError = nil
-            codeFailure = nil
-            codeRetryAvailableAt = nil
-            pairingDismissed = false
-            phase = .live
+            let token = switch method {
+            case .code: try await Self.credential(forCode: code, endpoint: mac.endpoint)
+            case .approval: try await Self.approve(endpoint: mac.endpoint)
+            }
+            try Task.checkCancellation()
+            let next = try await Self.fetch(endpoint: mac.endpoint, token: token)
+            guard !Task.isCancelled, bonjourPairTask == attempt, phase == .code(mac.id) else { return }
+            codeDraft = ""
+            acceptPairing(SavedMac(peerID: mac.id, name: mac.name, token: token), snapshot: next)
         } catch {
+            guard !Task.isCancelled, bonjourPairTask == attempt, phase == .code(mac.id) else { return }
             noteCodeThrottled(error)
-            codeError = Self.codeMessage(for: error)
+            codeError = method == .code ? Self.codeMessage(for: error) : Self.approvalMessage(for: error)
             codeFailure = Self.failureKind(for: error)
         }
     }
@@ -445,42 +486,6 @@ final class CompanionModel {
         default:
             if let hint = transportHint(error) { return hint }
             return "The Mac did not answer.\u{00A0} Check that Share With iPhone is on, Hog Hunter is open on the Mac, and both devices share the same Wi-Fi (or the Mac is reachable over Tailscale)."
-        }
-    }
-
-    /// Asks the Mac on this Wi-Fi to approve the phone instead of typing the
-    /// code.  The Mac shows an alert; on Allow it hands the code back.
-    func requestApproval() async {
-        guard case let .code(peerID) = phase else {
-            codeError = "Pick a Mac first."
-            codeFailure = .other
-            return
-        }
-        guard let mac = discovered.first(where: { $0.id == peerID }) else {
-            codeError = "That Mac is no longer on this Wi-Fi.\u{00A0} Keep Hog Hunter open on it, or use Connect by Tailscale or Address."
-            codeFailure = .other
-            return
-        }
-        if codeRetryRemaining() > 0 {
-            codeError = CompanionFreshness.countdownText(remainingSeconds: codeRetryRemaining()).map { "\($0)." } ?? codeError
-            return
-        }
-        codeError = nil
-        codeFailure = nil
-        isWaitingForApproval = true
-        defer { isWaitingForApproval = false }
-        do {
-            let token = try await Self.approve(endpoint: mac.endpoint)
-            let next = try await Self.fetch(endpoint: mac.endpoint, token: token)
-            saved = SavedMac(peerID: mac.id, name: mac.name, token: token)
-            persistSaved()
-            adoptSnapshot(next)
-            codeRetryAvailableAt = nil
-            phase = .live
-        } catch {
-            noteCodeThrottled(error)
-            codeError = Self.approvalMessage(for: error)
-            codeFailure = Self.failureKind(for: error)
         }
     }
 
@@ -553,15 +558,16 @@ final class CompanionModel {
     }
 
     func forget() {
-        resetCleaner()
-        refreshGeneration += 1
+        cancelBonjourPairing()
+        cancelRemoteConnect()
+        isDemoMode = false
+        invalidateConnectionData()
+        clearWidgetData()
         remotePairingRequired = false
         if let peerID = saved?.peerID {
             CompanionKeychain.deleteToken(peerID: peerID)
         }
         saved = nil
-        snapshot = nil
-        codeDraft = ""
         codeError = nil
         codeFailure = nil
         pairingDismissed = false
@@ -570,9 +576,9 @@ final class CompanionModel {
     }
 
     func enterDemoMode() {
-        resetCleaner()
-        // An in-flight live read must not replace the sample after this switch.
-        refreshGeneration += 1
+        cancelBonjourPairing()
+        cancelRemoteConnect()
+        invalidateConnectionData()
         isDemoMode = true
         let now = Date()
         var sample = Self.sample
@@ -589,9 +595,8 @@ final class CompanionModel {
     }
 
     func exitDemoMode() {
-        resetCleaner()
+        invalidateConnectionData()
         isDemoMode = false
-        snapshot = nil
         if remotePairingRequired {
             phase = .offline
             return
@@ -960,17 +965,26 @@ final class CompanionModel {
             cleanerError = "Not connected to your Mac.\u{00A0} Wait for Hog Hunter to find it, then try again."
             return
         }
+        let connection = connectionID
         cleanSettingsInFlight += 1
-        defer { cleanSettingsInFlight -= 1 }
+        defer {
+            if connection == connectionID { cleanSettingsInFlight -= 1 }
+        }
         do {
             let res = try await CompanionConnection.triggerCleanSettingsUpdate(endpoint: endpoint, token: saved.token, update: update, useTLS: isUsingTLS(for: saved))
+            guard connection == connectionID else { return }
             if res.status != "ok" {
                 cleanerError = res.error ?? "The Mac did not accept that change."
             }
+        } catch CompanionClientError.unauthorized {
+            handleRejectedCredential(saved, connection: connection)
+            return
         } catch {
+            guard connection == connectionID else { return }
             cleanerError = Self.describe(error)
         }
         try? await Task.sleep(for: .milliseconds(400))
+        guard connection == connectionID else { return }
         await refresh()
     }
 
@@ -1297,6 +1311,7 @@ final class CompanionModel {
 
     func presentRemoteConnect() {
         guard !isRemoteSheetPresented else { return }
+        cancelCode()
         remoteHostDraft = saved?.remoteHost ?? ""
         remotePortDraft = saved?.remoteHost == nil ? "" : String(saved?.remotePort ?? Self.defaultPort)
         remoteCodeDraft = ""
@@ -1307,7 +1322,7 @@ final class CompanionModel {
     }
 
     func startRemoteConnect() {
-        guard remoteConnectTask == nil, codeRetryRemaining() == 0 else { return }
+        guard isRemoteSheetPresented, remoteConnectTask == nil, codeRetryRemaining() == 0 else { return }
         remoteConnectTask = Task { [weak self] in
             await self?.connectRemote()
         }
@@ -1316,9 +1331,10 @@ final class CompanionModel {
     func cancelRemoteConnect() {
         remoteConnectTask?.cancel()
         remoteConnectTask = nil
+        isRemoteSheetPresented = false
         remoteCodeDraft = ""
         isConnectingRemote = false
-        isWaitingForApproval = false
+        isWaitingForRemoteApproval = false
     }
 
     private func connectRemote() async {
@@ -1328,7 +1344,7 @@ final class CompanionModel {
             if remoteConnectTask == attempt {
                 remoteConnectTask = nil
                 isConnectingRemote = false
-                isWaitingForApproval = false
+                isWaitingForRemoteApproval = false
             }
         }
         let address: CompanionPeer.ManualAddress
@@ -1364,34 +1380,24 @@ final class CompanionModel {
         do {
             let token: String
             if rawCode.isEmpty {
-                isWaitingForApproval = true
+                isWaitingForRemoteApproval = true
                 token = try await Self.approve(endpoint: endpoint, useTLS: address.useTLS)
             } else {
                 token = try await Self.credential(forCode: code, endpoint: endpoint, useTLS: address.useTLS)
             }
-            guard !Task.isCancelled else { return }
-            isWaitingForApproval = false
+            guard !Task.isCancelled, remoteConnectTask == attempt else { return }
+            isWaitingForRemoteApproval = false
             let fetched = try await Self.fetch(endpoint: endpoint, token: token, useTLS: address.useTLS)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, remoteConnectTask == attempt, isRemoteSheetPresented else { return }
             let trimmedName = remoteNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
             let displayName = trimmedName.isEmpty ? fetched.hostName : trimmedName
             let peerID = "remote-\(host):\(port)"
-            refreshGeneration += 1
-            saved = SavedMac(peerID: peerID, name: displayName, token: token, remoteHost: host, remotePort: port, useTLS: address.useTLS)
-            persistSaved()
-            remotePairingRequired = false
-            pairingDismissed = false
-            codeFailure = nil
-            codeRetryAvailableAt = nil
-            snapshotRetryAvailableAt = nil
-            adoptSnapshot(fetched)
-            phase = .live
-            statusLine = "\(displayName) (Remote)"
+            let mac = SavedMac(peerID: peerID, name: displayName, token: token, remoteHost: host, remotePort: port, useTLS: address.useTLS)
+            acceptPairing(mac, snapshot: fetched)
             remoteCodeDraft = ""
             isRemoteSheetPresented = false
-            storeSnapshotForWidgets(fetched)
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, remoteConnectTask == attempt, isRemoteSheetPresented else { return }
             if let error = error as? CompanionClientError, error != .badResponse {
                 noteCodeThrottled(error)
                 remoteConnectError = error == .unauthorized
@@ -1403,6 +1409,45 @@ final class CompanionModel {
                 remoteConnectError = "Could not reach \(host) on port \(port).\u{00A0} Check that Hog Hunter is open on the Mac, Share With iPhone is on, and Tailscale or Cloudflare Tunnel is connected."
             }
         }
+    }
+
+    private func acceptPairing(_ mac: SavedMac, snapshot fetched: CompanionSnapshot) {
+        invalidateConnectionData()
+        isDemoMode = false
+        saved = mac
+        persistSaved()
+        remotePairingRequired = false
+        pairingDismissed = false
+        codeError = nil
+        codeFailure = nil
+        codeRetryAvailableAt = nil
+        lastUpgradeAttempt = .distantPast
+        macPredatesTokens = false
+        adoptSnapshot(fetched)
+        phase = .live
+        statusLine = mac.remoteHost != nil ? "\(mac.name) (Remote)" : mac.name
+        storeSnapshotForWidgets(fetched, replacingConnection: true)
+    }
+
+    /// Identifies the current pairing (or Sample Data) across ordinary snapshot polls.
+    private(set) var connectionID = UUID()
+
+    private func invalidateConnectionData() {
+        connectionID = UUID()
+        refreshGeneration += 1
+        snapshot = nil
+        snapshotVersionMismatch = false
+        lastSuccessfulRefresh = .distantPast
+        snapshotRetryAvailableAt = nil
+        lastCleanResult = nil
+        cleanError = nil
+        isCleaning = false
+        isCleaningSelection = false
+        cleanSettingsInFlight = 0
+        cleanTier = "standard"
+        showCleanDialogRequested = false
+        cleanRequestAt = nil
+        resetCleaner()
     }
 
     /// How long a widget timeline reload is rate limited to.  The widget sets
@@ -1424,7 +1469,24 @@ final class CompanionModel {
         return UserDefaults(suiteName: appGroupSuite)
     }
 
-    private func storeSnapshotForWidgets(_ fetched: CompanionSnapshot) {
+    private func removeWidgetData(from defaults: UserDefaults) -> Bool {
+        var removedData = false
+        let keys = ["last_snapshot", "clean_status", "last_clean_bytes", "last_clean_date"]
+        for key in keys where defaults.object(forKey: key) != nil {
+            defaults.removeObject(forKey: key)
+            removedData = true
+        }
+        lastWidgetReload = nil
+        lastCleanKeysForWidget = nil
+        return removedData
+    }
+
+    private func clearWidgetData() {
+        guard let defaults = sharedWidgetDefaults(), removeWidgetData(from: defaults) else { return }
+        WidgetCenter.shared.reloadTimelines(ofKind: "HogHunterWidgets")
+    }
+
+    private func storeSnapshotForWidgets(_ fetched: CompanionSnapshot, replacingConnection: Bool = false) {
         // The payload changes on every poll (sampledAt plus live CPU and
         // memory), so comparing bytes cannot suppress the reload.  Write
         // every poll the container can actually hold, and rate limit the reload.
@@ -1433,7 +1495,12 @@ final class CompanionModel {
         // internals stay out of it.  The widget gets only the server's state,
         // reading times and CPU and memory percentages (`widgetCopy`).
         let data = try? CompanionJSON.encode(fetched.widgetCopy())
-        guard let defaults = sharedWidgetDefaults(), let data else { return }
+        guard let defaults = sharedWidgetDefaults() else { return }
+        let removedOldData = replacingConnection && removeWidgetData(from: defaults)
+        guard let data else {
+            if removedOldData { WidgetCenter.shared.reloadTimelines(ofKind: "HogHunterWidgets") }
+            return
+        }
         defaults.set(data, forKey: "last_snapshot")
         let cleanKeys = [
             defaults.string(forKey: "clean_status") ?? "",
@@ -1492,8 +1559,9 @@ final class CompanionModel {
         // A rejected manual credential needs a new pairing. Continuing to
         // send it while the form is open would use up the Mac's retry budget.
         guard !remotePairingRequired else { return }
+        if case .code = phase { return }
         guard let saved, let endpoint = activeEndpoint(for: saved) else {
-            if let saved, phase != .code(saved.peerID) {
+            if let saved {
                 if CompanionReach.keepsManualHost(saved.remoteHost) {
                     phase = .offline
                     statusLine = "Check the address and port for \(saved.name), then reconnect."
@@ -1504,11 +1572,11 @@ final class CompanionModel {
             }
             return
         }
-        if case .code = phase { return }
         // Counts fetches, so a slower older fetch cannot write an older
         // snapshot over a newer one.
         refreshGeneration += 1
         let generation = refreshGeneration
+        let connection = connectionID
         do {
             let fetched = try await Self.fetch(endpoint: endpoint, token: saved.token, useTLS: isUsingTLS(for: saved))
             // A newer fetch already brought a newer snapshot: this one is
@@ -1522,25 +1590,7 @@ final class CompanionModel {
             storeSnapshotForWidgets(fetched)
             Task { await upgradeToDeviceTokenIfNeeded() }
         } catch CompanionClientError.unauthorized {
-            guard generation == refreshGeneration else { return }
-            snapshot = nil
-            if CompanionReach.keepsManualHost(saved.remoteHost) {
-                remotePairingRequired = true
-                phase = .offline
-            } else if pairingDismissed {
-                // The user already cancelled this pairing attempt; the next
-                // poll must not re-present the sheet on every 401.
-                phase = .offline
-                statusLine = "The code for \(saved.name) no longer matches.\u{00A0} Reconnect to pair again."
-            } else {
-                codeError = CompanionToken.isDeviceToken(saved.token)
-                    ? "This iPhone is no longer paired with the Mac.\u{00A0} Enter the code from Hog Hunter Settings to pair it again."
-                    : "The code no longer matches.\u{00A0} Enter the code from Hog Hunter Settings on your Mac."
-                // Only a 401 gets here, so this is the case cancelCode() must
-                // report as a code problem rather than a connectivity one.
-                codeFailure = .unauthorized
-                phase = .code(saved.peerID)
-            }
+            handleRejectedCredential(saved, connection: connection)
         } catch CompanionClientError.throttled(let seconds) {
             guard generation == refreshGeneration else { return }
             // Told to wait (429): the poll loop sleeps until then.  Not a
@@ -1566,6 +1616,28 @@ final class CompanionModel {
         }
     }
 
+    func handleRejectedCredential(_ rejected: SavedMac, connection: UUID) {
+        guard connectionID == connection, saved == rejected, !isDemoMode else { return }
+        invalidateConnectionData()
+        clearWidgetData()
+        // Keep the selected Mac if the person already opened pairing.
+        if case .code = phase { return }
+        if CompanionReach.keepsManualHost(rejected.remoteHost) {
+            remotePairingRequired = true
+            phase = .offline
+        } else if pairingDismissed {
+            // The user already cancelled this pairing attempt.  Polling must not reopen it.
+            phase = .offline
+            statusLine = "The code for \(rejected.name) no longer matches.\u{00A0} Reconnect to pair again."
+        } else {
+            codeError = CompanionToken.isDeviceToken(rejected.token)
+                ? "This iPhone is no longer paired with the Mac.\u{00A0} Enter the code from Hog Hunter Settings to pair it again."
+                : "The code no longer matches.\u{00A0} Enter the code from Hog Hunter Settings on your Mac."
+            codeFailure = .unauthorized
+            phase = .code(rejected.peerID)
+        }
+    }
+
     private var lastUpgradeAttempt = Date.distantPast
     private var macPredatesTokens = false
 
@@ -1581,14 +1653,16 @@ final class CompanionModel {
               Date().timeIntervalSince(lastUpgradeAttempt) >= 60,
               let endpoint = activeEndpoint(for: current) else { return }
         lastUpgradeAttempt = Date()
+        let connection = connectionID
         do {
             let token = try await CompanionConnection.enroll(endpoint: endpoint, code: current.token, deviceName: await Self.deviceName(), useTLS: isUsingTLS(for: current))
             // Pairing may have changed while the Mac answered.
-            guard var latest = saved, latest.peerID == current.peerID, latest.token == current.token else { return }
+            guard connection == connectionID, var latest = saved, latest == current else { return }
             latest.token = token
             saved = latest
             persistSaved()
         } catch CompanionClientError.tooOld {
+            guard connection == connectionID else { return }
             macPredatesTokens = true
         } catch {
             // Wrong code, off the local network, throttled: stay as we are
@@ -1598,6 +1672,8 @@ final class CompanionModel {
 
     /// Triggers a safe Standard Clean on the connected Mac over the local network or Tailscale/Domain.
     func triggerRemoteClean() async {
+        guard !isCleaning else { return }
+        let connection = connectionID
         if isDemoMode {
             isCleaning = true
             cleanError = nil
@@ -1615,6 +1691,7 @@ final class CompanionModel {
                 error: nil
             )
             try? await Task.sleep(for: .milliseconds(800))
+            guard connection == connectionID else { return }
             snapshot?.cleanProgress = CompanionCleanProgress(
                 isCleaning: true,
                 phase: "cleaning",
@@ -1629,6 +1706,7 @@ final class CompanionModel {
                 error: nil
             )
             try? await Task.sleep(for: .milliseconds(800))
+            guard connection == connectionID else { return }
             let demoRes = CompanionCleanResponse(
                 status: "success",
                 bytesReclaimed: 4_200_000_000,
@@ -1675,35 +1753,43 @@ final class CompanionModel {
         // Start high-frequency polling during clean execution so progress updates are relayed smoothly
         let pollingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 600_000_000)
-                await self?.refresh()
+                try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled, let self, self.connectionID == connection else { return }
+                await self.refresh()
             }
         }
 
         defer {
             pollingTask.cancel()
-            isCleaning = false
+            if connection == connectionID { isCleaning = false }
         }
 
         do {
             let res = try await CompanionConnection.triggerClean(endpoint: endpoint, token: saved.token, useTLS: isUsingTLS(for: saved))
+            guard connection == connectionID else { return }
             lastCleanResult = res
             defaults?.set("Cleaned", forKey: "clean_status")
             defaults?.set(Date().timeIntervalSince1970, forKey: "last_clean_date")
             defaults?.set(res.formattedBytesReclaimed, forKey: "last_clean_bytes")
             // Final refresh to ensure completed clean state is captured
             await refresh()
+        } catch CompanionClientError.unauthorized {
+            handleRejectedCredential(saved, connection: connection)
         } catch CompanionClientError.forbidden(let reason) {
+            guard connection == connectionID else { return }
             cleanError = reason
             defaults?.set("Clean not allowed", forKey: "clean_status")
         } catch CompanionClientError.rejected(let reason) {
+            guard connection == connectionID else { return }
             // The Mac is already cleaning (409).  Its progress is on screen.
             cleanError = reason
             defaults?.set("Clean busy", forKey: "clean_status")
         } catch {
+            guard connection == connectionID else { return }
             // The reply can be lost while the Mac keeps cleaning: the phone
             // slept, or the Wi-Fi blinked.  Look before calling it a failure.
             await refresh()
+            guard connection == connectionID else { return }
             if snapshot?.cleanProgress?.isCleaning == true {
                 cleanError = "Lost the connection while the Mac was cleaning.\u{00A0} It is still running; its progress shows here."
                 defaults?.set("Cleaning…", forKey: "clean_status")
@@ -1718,7 +1804,7 @@ final class CompanionModel {
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: CompanionService.type, domain: nil), using: .tcp)
         browser.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, !self.isDemoMode else { return }
                 switch state {
                 case .waiting:
                     self.statusLine = "Allow Local Network for Hog Hunter when this iPhone asks."
@@ -1743,6 +1829,7 @@ final class CompanionModel {
     }
 
     private func noteDiscovery() {
+        guard !isDemoMode else { return }
         if case .code = phase { return }
         if CompanionReach.keepsManualHost(saved?.remoteHost) { return }
         if phase == .live, saved != nil, discovered.contains(where: { $0.id == saved?.peerID }) {

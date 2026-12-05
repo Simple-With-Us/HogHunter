@@ -701,10 +701,19 @@ final class CompanionServerOptInTests: XCTestCase {
         let store = try makeStore(reading: nil)
         try await read(store)
         let vps = store.maintain.vpsStore
+        store.allowRemoteServerStatus = true
         XCTAssertEqual(vps.lastReadError, canaryError)
         vps.fetch(force: true)
-        XCTAssertNil(vps.errorMessage, "the retry clears the Mac's own message")
-        XCTAssertEqual(vps.lastReadError, canaryError, "the phone still reads the failure")
+        XCTAssertNil(vps.errorMessage, "the retry clears the transient message")
+        XCTAssertEqual(vps.lastReadError, canaryError)
+        let macIssue = store.flaggedIssues.first { $0.id == "server.unreachable" }
+        XCTAssertEqual(macIssue?.message, canaryError)
+        XCTAssertEqual(macIssue?.actionTitle, "Retry")
+        let detail = try XCTUnwrap(store.companionSnapshots().detailed)
+        XCTAssertEqual(detail.server?.resolvedState(), .error)
+        let phoneIssue = detail.flaggedIssues?.first { $0.id == "server.unreachable" }
+        XCTAssertEqual(phoneIssue?.message, canaryError)
+        XCTAssertEqual(phoneIssue?.actionKind, .retry)
     }
 }
 

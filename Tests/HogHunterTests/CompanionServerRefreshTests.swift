@@ -240,6 +240,7 @@ final class CompanionServerRefreshActionTests: XCTestCase {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         vps.fetch()
+        vps.pollSnapshot()
         XCTAssertFalse(vps.hasQueuedForcedFetch)
         gate.release()
         for _ in 0..<200 where vps.isLoading {
@@ -247,6 +248,37 @@ final class CompanionServerRefreshActionTests: XCTestCase {
         }
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(counter.calls.count, 1, "a host change reads once, and a poll during it is not repeated")
+    }
+
+    @MainActor
+    func testNextScheduledPollRunsEvenWhenAnOnDemandReadWouldSkip() async throws {
+        let counter = Counter()
+        let reading = VPSStatusSnapshot(generatedAt: Date().ISO8601Format(), host: "server-1", devices: [:])
+        let vps = VPSStatusStore(initialHost: "fixture", fetcher: { host in
+            counter.add(host)
+            return reading
+        }, history: SizeGrowthHistory(fileURL: nil))
+        defer { vps.stopPolling() }
+
+        vps.fetch()
+        for _ in 0..<200 where vps.isLoading {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(vps.isLoading)
+        XCTAssertNotNil(vps.lastFetchDate)
+        XCTAssertEqual(counter.calls.count, 1)
+
+        vps.fetch()
+        XCTAssertFalse(vps.isLoading, "on-demand reads still respect recent success")
+
+        vps.pollSnapshot()
+        XCTAssertTrue(vps.isLoading, "the scheduled tick starts the next read")
+        for _ in 0..<200 where vps.isLoading {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertFalse(vps.isLoading)
+        XCTAssertEqual(counter.calls.count, 2)
+        XCTAssertFalse(vps.hasQueuedForcedFetch)
     }
 
     @MainActor
