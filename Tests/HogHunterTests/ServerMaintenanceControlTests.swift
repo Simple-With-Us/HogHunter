@@ -50,6 +50,24 @@ final class ServerMaintenanceControlTests: XCTestCase {
         let laneResult = try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(laneScanObject)), for: laneRequest)
         let laneSummary = CompanionServerActions.summary(laneResult)
         XCTAssertEqual(laneSummary.strategies.first?.detail, "3 eligible folders · 16 KB candidate size")
+
+        let laneRunObject: [String: Any] = [
+            "schema_version": 1, "tool": "hoghunter-server-maintenance", "mode": "run", "manual": true,
+            "dry_run": false, "pressure": false, "status": "ran",
+            "before": ["free_bytes": 70000, "total_bytes": 100000, "used_percent": 30],
+            "after": ["free_bytes": 74096, "total_bytes": 100000, "used_percent": 29],
+            "reclaimed_bytes": 0, "observed_free_delta_bytes": 4096, "removed_file_bytes": 16384,
+            "candidate_count": 2, "duration_seconds": 0.2,
+            "lock": ["acquired": true, "released": true], "cancellation": ["requested": false],
+            "strategies": [[
+                "id": "fleet-lane-deps", "status": "ran", "inventory_complete": true,
+                "candidate_count": 2, "removed_count": 2, "attempted_count": 0,
+            ]]
+        ]
+        let laneRunRequest = try PendingMaintenanceRequest(host: "server", mode: .run, strategies: [.fleetLaneDeps])
+        let laneRunResult = try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(laneRunObject)), for: laneRunRequest)
+        let laneRunSummary = CompanionServerActions.summary(laneRunResult)
+        XCTAssertEqual(laneRunSummary.strategies.first?.detail, "2 eligible folders; 2 folders removed")
     }
 
     func testInvalidHostsAndSelectorsCannotReachTransport() {

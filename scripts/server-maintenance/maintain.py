@@ -96,6 +96,7 @@ SCRATCH_PRESERVE_SUFFIXES = (
     ".backup", ".db", ".sqlite", ".sqlite3", ".bundle",
 )
 SCRATCH_PRESERVE_TOKENS = ("recovery", "backup", "salvage")
+SCRATCH_PRESERVE_RE = re.compile(r"\.(?:tar(?:\.[^.]+)+|sqlite\d*(?:-[a-z0-9]+)?|db-(?:wal|shm|journal))$")
 HUMAN_DURATION_UNITS = {"second": 1, "minute": 60, "hour": 3600, "day": 86400,
                         "week": 7 * 86400, "month": 28 * 86400, "year": 365 * 86400}
 HUMAN_DURATION_RE = re.compile(r"^(?:About\s+)?(\d+)\s+(second|minute|hour|day|week|month|year)s?\s+ago$")
@@ -107,19 +108,21 @@ HUMAN_DURATION_EXACT = {
     "an hour ago": 3600,
     "About a day ago": 86400,
     "a day ago": 86400,
-    "About a week ago": 7 * 86400,
+    "About a week ago": 7 * 86400 - 1,
     "a week ago": 7 * 86400,
-    "About a month ago": 28 * 86400,
+    "About a month ago": 28 * 86400 - 1,
     "a month ago": 28 * 86400,
-    "About a year ago": 365 * 86400,
+    "About a year ago": 365 * 86400 - 1,
     "a year ago": 365 * 86400,
 }
 
 
 def is_preserved_scratch_file(name):
-    """True for archives, backups, databases, bundles, and recovery artifacts."""
+    """True for archives, backups, databases, SQLite sidecars, bundles, and recovery artifacts."""
     lowered = name.casefold()
-    return lowered.endswith(SCRATCH_PRESERVE_SUFFIXES) or any(tok in lowered for tok in SCRATCH_PRESERVE_TOKENS)
+    return (lowered.endswith(SCRATCH_PRESERVE_SUFFIXES)
+            or bool(SCRATCH_PRESERVE_RE.search(lowered))
+            or any(tok in lowered for tok in SCRATCH_PRESERVE_TOKENS))
 DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
 BUILD = DOCKER + ["buildx", "--builder", "default"]
 AGE = 7 * 86400
@@ -628,8 +631,10 @@ class Maintenance:
             candidates.sort(key=lambda item: item[0])
             return candidates
         candidates = []
+        visited = 0
         for root_path in roots:
-            visited = 0
+            if strategy == "fleet-agent-cache":
+                visited = 0
             root = self.path(root_path)
             if not root.exists() or root.is_symlink() or self.protected(root):
                 continue
@@ -972,6 +977,7 @@ class Maintenance:
                     total_visited += 1
                     if total_visited > LANE_DEPS_WALK_LIMIT:
                         budget_exceeded = True
+                        self.lane_deps_truncated = True
                         failed = True
                         break
                     if entry.name == ".git" or entry.name.casefold() == ".janitor-keep":
@@ -1005,6 +1011,7 @@ class Maintenance:
             lane_root = self.lane_root_for(tree)
             if lane_root is None or self.has_tracked_files(lane_root, tree):
                 continue
+            entries_removed = 0
             for path, s, _is_dir, is_link in sorted((e for e in entries if not e[2]), key=lambda e: e[0], reverse=True):
                 self.check()
                 parent = Path(path).parent
@@ -1024,11 +1031,9 @@ class Maintenance:
                     if is_link and not stat.S_ISLNK(now.st_mode):
                         continue
                     os.unlink(Path(path).name, dir_fd=fd)
-                    removed += 1
+                    entries_removed += 1
                     if not is_link and now.st_nlink == 1:
                         self.credit_removed_bytes(now.st_dev, now.st_size)
-                    if progress is not None:
-                        progress(removed)
                 finally:
                     os.close(fd)
             for path, _s, _is_dir, _is_link in sorted((e for e in entries if e[2]), key=lambda e: e[0], reverse=True):
@@ -1052,6 +1057,9 @@ class Maintenance:
             try:
                 try:
                     os.rmdir(tree.name, dir_fd=fd)
+                    removed += 1
+                    if progress is not None:
+                        progress(removed)
                 except OSError:
                     pass
             finally:
@@ -1262,7 +1270,7 @@ class Maintenance:
         if not isinstance(identity, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", identity):
             raise ValueError("malformed image identity")
         code, data = self.runner(DOCKER + ["image", "inspect", "--format",
-            '{"created":{{json .Created}},"tags":{{if index . "RepoTags"}}{{json (index . "RepoTags")}}{{else}}[]{{end}},"labels":{{if and (index . "Config") (index (index . "Config") "Labels")}}{{json (index (index . "Config") "Labels")}}{{else}}{}{{end}},"size":{{json .Size}},"parent":{{if index . "Parent"}}{{json (index . "Parent")}}{{else}}null{{end}}}', identity])
+            '{"created":{{json .Created}},"tags":{{if index . "RepoTags"}}{{json (index . "RepoTags")}}{{else}}[]{{end}},"labels":{{with index . "Config"}}{{with index . "Labels"}}{{json .}}{{else}}{}{{end}}{{else}}{}{{end}},"size":{{json .Size}},"parent":{{if index . "Parent"}}{{json (index . "Parent")}}{{else}}null{{end}}}', identity])
         if code:
             raise ValueError("image changed during inventory")
         record = json.loads(data)
@@ -1761,9 +1769,16 @@ class Maintenance:
                         candidates = self.lane_deps_candidates()
                     else:
                         candidates = self.docker_candidates(strategy)
-                    item["candidate_count"] = len(candidates)
                     truncated = (strategy == "fleet-lane-deps" and getattr(self, "lane_deps_truncated", False))
-                    item["inventory_complete"] = not truncated
+                    if truncated:
+                        # Client result contract requires incomplete rows to be
+                        # partial/failed with zero counts and no scan reclaim estimate.
+                        item.update(status="partial", inventory_complete=False,
+                                    candidate_count=0, removed_count=0, attempted_count=0,
+                                    reason="walk inventory limit reached before completing lane scan")
+                        continue
+                    item["candidate_count"] = len(candidates)
+                    item["inventory_complete"] = True
                     result["candidate_count"] += len(candidates)
                     mismatches = self.filesystem_mismatches[mismatch_start:]
                     if mismatches:
@@ -1797,8 +1812,6 @@ class Maintenance:
                     if not candidates:
                         if mismatches:
                             item["reason"] = "real filesystem differs from the intended filesystem; no action taken"
-                        elif truncated:
-                            item["reason"] = "walk inventory limit reached before completing lane scan"
                         continue
                     if not mutating:
                         item.update(status="planned", reason="age-qualified candidates; no changes")
@@ -1822,6 +1835,15 @@ class Maintenance:
                     elif strategy == "fleet-lane-deps":
                         item["removed_count"] = self.remove_lane_deps(candidates,
                             progress=lambda count: item.update(removed_count=count))
+                        if getattr(self, "lane_deps_truncated", False):
+                            if item["removed_count"] == 0:
+                                result["candidate_count"] -= len(candidates)
+                                item.update(status="partial", inventory_complete=False,
+                                            candidate_count=0, removed_count=0, attempted_count=0,
+                                            reason="walk inventory limit reached before completing lane cleanup")
+                            else:
+                                item.update(status="partial",
+                                            reason="walk inventory limit reached before removing all eligible lane folders")
                     else:
                         for identity in candidates:
                             self.check()
@@ -1840,7 +1862,8 @@ class Maintenance:
                                              "--filter", "type=regular"])
                             self.mutation(argv, strategy, identity)
                             item["attempted_count"] += 1
-                    item.update(status="ran" if item["removed_count"] or item["attempted_count"] else "skipped", reason="completed bounded eligible work")
+                    if item["status"] != "partial":
+                        item.update(status="ran" if item["removed_count"] or item["attempted_count"] else "skipped", reason="completed bounded eligible work")
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     item.update(status="failed", reason=type(exc).__name__)
                 finally:
@@ -1856,6 +1879,8 @@ class Maintenance:
             worked = any(s["removed_count"] or s["attempted_count"] for s in result["strategies"])
             if "failed" in statuses:
                 result.update(status="partial" if worked else "failed", reason="one or more strategies failed closed")
+            elif "partial" in statuses:
+                result.update(status="partial", reason="one or more strategies did not complete")
             elif worked:
                 result.update(status="ran", reason="completed eligible maintenance")
             elif "planned" in statuses:

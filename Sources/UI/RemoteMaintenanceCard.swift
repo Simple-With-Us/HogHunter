@@ -167,7 +167,9 @@ struct RemoteMaintenanceCard: View {
         if result.mode == "scan" {
             return row.reclaimableBytes.map { "\(eligibility) · \(HogFormat.memory($0.magnitude)) estimated" } ?? eligibility
         }
-        let cleanup = unitKind == .records ? "\(row.attemptedCount) cleanup attempts" : "\(row.removedCount) files removed"
+        let cleanup = unitKind == .records ? "\(row.attemptedCount) cleanup attempts" :
+            unitKind == .folders ? "\(row.removedCount) \(unitKind.label(count: row.removedCount)) removed" :
+            "\(row.removedCount) files removed"
         return "\(eligibility) · \(cleanup)"
     }
 

@@ -273,6 +273,8 @@ final class CompanionServerActions {
                     } ?? eligibility
                 } else if unitKind == .records {
                     detail = "\(eligibility); \(row.attemptedCount) cleanup attempts"
+                } else if unitKind == .folders {
+                    detail = "\(eligibility); \(row.removedCount) \(unitKind.label(count: row.removedCount)) removed"
                 } else {
                     detail = "\(eligibility); \(row.removedCount) files removed"
                 }
