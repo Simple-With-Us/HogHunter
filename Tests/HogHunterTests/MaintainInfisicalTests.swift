@@ -260,6 +260,22 @@ final class MaintainInfisicalTests: XCTestCase {
         XCTAssertEqual(setup.cache.string(for: key), "3")
     }
 
+    func testAnOutOfRangeRetentionFallsBackToTheShippedDefaultAndWritesNothing() async throws {
+        // HH-270: the fallback used to be 7 while the shipped default is 3.
+        let setup = try await makeConfiguredMaintain(secrets: [:], jsonRetireDays: 5)
+        XCTAssertEqual(setup.store.worktreeRetireMinDays, 5)
+        for bad in [0, 91, -3] {
+            setup.store.worktreeRetireMinDays = bad
+            setup.store.saveWorktreeRetireMinDays()
+            XCTAssertEqual(setup.store.worktreeRetireMinDays, MaintainDefaults.worktreeRetireMinDays, "\(bad)")
+        }
+        try await Task.sleep(nanoseconds: 500_000_000)
+        XCTAssertTrue(setup.client.written.isEmpty)
+        let json = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: setup.directory.appendingPathComponent("config.json"))) as? [String: Any]
+        XCTAssertEqual((json?["lanes"] as? [String: Any])?["retire_min_days"] as? Int, 5)
+    }
+
     func testNoncanonicalRetentionStringsFailSafe() async throws {
         for value in ["03", " 3 ", "3.0", "²", "٣"] {
             let setup = try await makeConfiguredMaintain(secrets: [:], jsonRetireDays: value)
