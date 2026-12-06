@@ -86,8 +86,13 @@ SCRATCH_ROOTS = ("/mnt/fleet-extra/apps/scratch", "/mnt/fleet-extra/agent-cache/
 SCRATCH_AGE = 3 * 86400
 LANE_DEPS_ROOT = "/mnt/fleet-extra/apps/lanes"
 LANE_DEPS_AGE = 3 * 86400
-LANE_DEPS_NAMES = frozenset(("node_modules", ".next", ".turbo", ".nuxt", "DerivedData",
-                             "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".venv"))
+# Mirrors scripts/vacuum/lanes.py REGENERABLE_NAMES.  The fleet's dependency
+# step never deletes removal-only .mypy_cache/.ruff_cache on its own, and
+# dist/build folders are deleted only when git check-ignore confirms ignored.
+LANE_DEPS_NAMES = frozenset(("node_modules", ".next", ".turbo", "dist", "build",
+                             ".gradle", "DerivedData", "Pods", "__pycache__",
+                             ".venv", ".pytest_cache"))
+LANE_DEPS_IGNORED_ONLY_NAMES = frozenset(("dist", "build"))
 LANE_DEPS_WALK_LIMIT = 50000
 SCRATCH_PRESERVE_DIRS = frozenset((".git", "node_modules", "bin", "bin-shim", "node26bin"))
 SCRATCH_PRESERVE_SUFFIXES = (
@@ -822,6 +827,27 @@ class Maintenance:
             raise
         return code != 0 or bool(out)
 
+    def is_git_ignored(self, lane_path, target_path):
+        """Return True only when git check-ignore confirms target_path is ignored."""
+        try:
+            rel = str(Path(target_path).relative_to(lane_path))
+        except ValueError:
+            return False
+        try:
+            code, _ = self.runner(["/usr/bin/git", "-C", str(lane_path), "check-ignore", "-q", "--", rel])
+        except StopWork:
+            return False
+        return code == 0
+
+    def lane_tree_blocked_by_git(self, lane_path, target_path):
+        """Fail closed if git tracks anything inside target_path, if a dist/build
+        folder is not git-ignored, or if git probes fail."""
+        target = Path(target_path)
+        if self.has_tracked_files(lane_path, target):
+            return True
+        if target.name in LANE_DEPS_IGNORED_ONLY_NAMES:
+            return not self.is_git_ignored(lane_path, target)
+        return False
     def lane_deps_candidates(self):
         """Find idle regenerable dependency/build dirs inside linked worktrees
         under a single aggregate visit budget (LANE_DEPS_WALK_LIMIT)."""
@@ -907,7 +933,7 @@ class Maintenance:
                                 continue
                             if self.clock() - max(ds.st_mtime, ds.st_ctime) < LANE_DEPS_AGE:
                                 continue
-                            if self.has_tracked_files(lane_path, entry.path):
+                            if self.lane_tree_blocked_by_git(lane_path, entry.path):
                                 continue
                             size = self.lane_dep_tree_idle_bytes(
                                 entry.path, LANE_DEPS_AGE, active, intended, budget=budget)
@@ -949,7 +975,7 @@ class Maintenance:
             if self.protected(tree.parent):
                 raise ValueError("directory became protected")
             lane_root = self.lane_root_for(tree)
-            if lane_root is None or self.has_tracked_files(lane_root, tree):
+            if lane_root is None or self.lane_tree_blocked_by_git(lane_root, tree):
                 continue
             try:
                 after = tree.stat(follow_symlinks=False)
@@ -1009,7 +1035,7 @@ class Maintenance:
             if self.protected(tree.parent):
                 raise ValueError("directory became protected")
             lane_root = self.lane_root_for(tree)
-            if lane_root is None or self.has_tracked_files(lane_root, tree):
+            if lane_root is None or self.lane_tree_blocked_by_git(lane_root, tree):
                 continue
             entries_removed = 0
             for path, s, _is_dir, is_link in sorted((e for e in entries if not e[2]), key=lambda e: e[0], reverse=True):

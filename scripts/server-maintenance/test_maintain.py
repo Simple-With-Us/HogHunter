@@ -685,6 +685,29 @@ class MaintenanceTests(unittest.TestCase):
         self.tool.runner = lambda argv: (0, "")
         self.assertEqual(len(self.tool.lane_deps_candidates()), 1)
 
+    def test_fleet_lane_deps_matches_lanes_rule_and_requires_git_ignore_for_dist_build(self):
+        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule"
+        lane.mkdir(parents=True)
+        (lane / ".git").write_text("gitdir: x\n")
+        mypy_file = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/.mypy_cache/x.json", b"m")
+        ruff_file = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/.ruff_cache/x", b"r")
+        untracked_build = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/build/hand.txt", b"h")
+        ignored_dist = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/dist/bundle.js", b"d")
+
+        def git_stub(argv):
+            if "check-ignore" in argv:
+                return (0, "") if argv[-1] == "dist" else (1, "")
+            return (0, "")
+
+        self.tool.runner = git_stub
+        result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["status"], "ran")
+        self.assertEqual(result["strategies"][0]["removed_count"], 1)
+        self.assertFalse(ignored_dist.exists())
+        self.assertTrue(mypy_file.exists())
+        self.assertTrue(ruff_file.exists())
+        self.assertTrue(untracked_build.exists())
+
     def test_fleet_lane_deps_handles_over_limit_pnpm_subdirs_without_partial_abort(self):
         # A node_modules or .pnpm subdirectory with >= LIMIT (1000) entries
         # must still delete completely without triggering self.protected()'s
