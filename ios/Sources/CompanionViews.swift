@@ -227,27 +227,18 @@ struct CompanionRootView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button(action: model.presentRemoteConnect) {
-                            Image(systemName: "network.badge.shield.half.filled")
-                        }
-                        .accessibilityLabel("Connect Remotely")
-                    }
-                    if model.saved != nil {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Menu {
-                                Button { model.showForgetConfirm = true } label: {
-                                    Image(systemName: "link")
+                        Menu {
+                            Button("Connect Remotely", systemImage: "network", action: model.presentRemoteConnect)
+                            if model.saved != nil {
+                                Button("Forget Mac…", systemImage: "link.badge.minus", role: .destructive) {
+                                    model.showForgetConfirm = true
                                 }
-                                if model.saved != nil {
-                                    Button("Forget Mac…", systemImage: "link.badge.minus", role: .destructive) {
-                                        model.showForgetConfirm = true
-                                    }
-                                }
-                            } label: {
-                                Label("Mac Connection", systemImage: "network.badge.shield.half.filled")
-                                    .labelStyle(.iconOnly)
                             }
+                        } label: {
+                            Label("Mac Connection", systemImage: "network.badge.shield.half.filled")
+                                .labelStyle(.iconOnly)
                         }
+                        .accessibilityLabel("Mac Connection")
                     }
                 }
         }
