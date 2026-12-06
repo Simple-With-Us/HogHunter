@@ -55,7 +55,7 @@ FILE_SPECS = {
 # active ``*.journal``; node caches are only the fixed cache roots below,
 # which is what makes the sweep cross-filesystem onto the fleet volume.
 WALK_SPECS = {
-    "git-tmp-pack": (("/mnt/fleet-extra/Code", "/root/Code"), r"tmp_pack_[A-Za-z0-9_.-]+", 7 * 86400, 6),
+    "git-tmp-pack": (("/mnt/fleet-extra/Code", "/root/Code"), r"tmp_pack_[A-Za-z0-9_.-]+", 7 * 86400, 2),
     "node-package-cache": (("/root/.npm/_cacache", "/root/.cache/pnpm",
                             "/root/.local/share/pnpm/store", "/root/.pnpm-store",
                             "/home/jay/.npm/_cacache", "/home/jay/.cache/pnpm",
@@ -81,7 +81,7 @@ WALK_SPECS = {
                           r"[A-Za-z0-9_.+%~-]+", 7 * 86400, 8),
     "journal-archived": (("/var/log/journal",), r"[A-Za-z0-9@_.-]+\.journal~", 30 * 86400, 2),
 }
-WALK_LIMIT = 10000
+WALK_LIMIT = 200000
 SCRATCH_ROOTS = ("/mnt/fleet-extra/apps/scratch", "/mnt/fleet-extra/agent-cache/tmp", "/mnt/fleet-extra/scratch")
 SCRATCH_AGE = 3 * 86400
 LANE_DEPS_ROOT = "/mnt/fleet-extra/apps/lanes"
@@ -93,7 +93,8 @@ LANE_DEPS_NAMES = frozenset(("node_modules", ".next", ".turbo", "dist", "build",
                              ".gradle", "DerivedData", "Pods", "__pycache__",
                              ".venv", ".pytest_cache"))
 LANE_DEPS_IGNORED_ONLY_NAMES = frozenset(("dist", "build"))
-LANE_DEPS_WALK_LIMIT = 50000
+LANE_DEPS_WALK_LIMIT = 300000
+LANE_DEPS_SKIP_OUTER_DIRS = frozenset(("test", "tests", "__tests__", "docs", ".build", "Fixtures"))
 SCRATCH_PRESERVE_DIRS = frozenset((".git", "node_modules", "bin", "bin-shim", "node26bin"))
 SCRATCH_PRESERVE_SUFFIXES = (
     ".tar", ".tar.gz", ".tgz", ".tar.zst", ".tzst", ".tar.bz2", ".tbz2",
@@ -602,11 +603,12 @@ class Maintenance:
                 continue
             for entry in listing:
                 self.check()
+                if (entry.name.startswith(".") or entry.name == "node_modules"
+                        or entry.is_symlink() or not entry.is_dir(follow_symlinks=False)):
+                    continue
                 visited += 1
                 if visited > WALK_LIMIT:
                     raise ValueError("walk inventory limit")
-                if entry.name == "node_modules" or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                    continue
                 try:
                     rs = entry.stat(follow_symlinks=False)
                 except OSError:
@@ -913,12 +915,12 @@ class Maintenance:
                         continue
                     for entry in entries:
                         self.check()
+                        if entry.name == ".git" or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
                         budget["visited"] += 1
                         if budget["visited"] > LANE_DEPS_WALK_LIMIT:
                             budget["truncated"] = True
                             break
-                        if entry.name == ".git" or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                            continue
                         is_cargo = (entry.name == "target" and (cur / "Cargo.toml").is_file() and not (cur / "Cargo.toml").is_symlink())
                         if entry.name in LANE_DEPS_NAMES or is_cargo:
                             try:
@@ -943,7 +945,7 @@ class Maintenance:
                                 continue
                             candidates.append((entry.path, ds))
                             self.lane_dep_tree_sizes[entry.path] = size
-                        elif depth < 4:
+                        elif depth < 2 and entry.name not in LANE_DEPS_SKIP_OUTER_DIRS:
                             stack.append((Path(entry.path), depth + 1))
         self.lane_deps_truncated = budget["truncated"]
         candidates.sort(key=lambda item: item[0])
