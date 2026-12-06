@@ -260,11 +260,10 @@ final class CompanionServerActions {
             mode: result.mode,
             status: result.status,
             strategies: result.strategies.map { row in
-                let title = ServerMaintenanceStrategy(rawValue: row.id)?.title ?? "Selected Strategy"
-                let files = row.id == ServerMaintenanceStrategy.packageCache.rawValue ||
-                    row.id == ServerMaintenanceStrategy.rotatedLogs.rawValue
-                let unit = files ? (row.candidateCount == 1 ? "file" : "files") :
-                    (row.candidateCount == 1 ? "record" : "records")
+                let strategy = ServerMaintenanceStrategy(rawValue: row.id)
+                let title = strategy?.title ?? "Selected Strategy"
+                let unitKind = strategy?.candidateUnit ?? .records
+                let unit = unitKind.label(count: row.candidateCount)
                 let eligibility = row.eligibilityIsKnown(in: result.status)
                     ? "\(row.candidateCount) eligible \(unit)" : "Eligibility not determined"
                 let detail: String
@@ -272,10 +271,12 @@ final class CompanionServerActions {
                     detail = row.reclaimableBytes.map {
                         "\(eligibility) · \(HogFormat.memory(UInt64($0))) candidate size"
                     } ?? eligibility
-                } else if files {
-                    detail = "\(eligibility); \(row.removedCount) files removed"
-                } else {
+                } else if unitKind == .records {
                     detail = "\(eligibility); \(row.attemptedCount) cleanup attempts"
+                } else if unitKind == .folders {
+                    detail = "\(eligibility); \(row.removedCount) \(unitKind.label(count: row.removedCount)) removed"
+                } else {
+                    detail = "\(eligibility); \(row.removedCount) files removed"
                 }
                 return CompanionServerMaintenanceRow(id: row.id, title: title, detail: detail)
             },

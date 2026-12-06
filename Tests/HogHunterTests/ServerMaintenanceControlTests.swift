@@ -17,6 +17,59 @@ final class ServerMaintenanceControlTests: XCTestCase {
             "--strategy", "package-cache", "--strategy", "rotated-logs", "--strategy", "docker-build-cache", "--confirm"])
     }
 
+    func testFleetExtraStrategySelectionAndSummaryFormatting() throws {
+        let strategies: [ServerMaintenanceStrategy] = [.fleetScratch, .fleetAgentCache, .fleetLaneDeps]
+        let request = try PendingMaintenanceRequest(host: "server.example", mode: .scan, strategies: strategies)
+        XCTAssertEqual(request.arguments, [
+            "sudo", "-n", "/usr/local/sbin/hoghunter-maintain", "scan", "--manual",
+            "--strategy", "fleet-scratch", "--strategy", "fleet-agent-cache", "--strategy", "fleet-lane-deps"
+        ])
+        XCTAssertFalse(request.includesImages)
+        for s in strategies {
+            XCTAssertFalse(s.isDocker)
+            XCTAssertTrue(CompanionServerControl.strategies.contains(s.rawValue))
+        }
+        XCTAssertEqual(ServerMaintenanceStrategy.fleetLaneDeps.candidateUnit, .folders)
+        XCTAssertEqual(ServerMaintenanceStrategy.fleetScratch.candidateUnit, .files)
+        XCTAssertEqual(ServerMaintenanceStrategy.buildCache.candidateUnit, .records)
+
+        let laneScanObject: [String: Any] = [
+            "schema_version": 1, "tool": "hoghunter-server-maintenance", "mode": "scan", "manual": true,
+            "dry_run": false, "pressure": false, "status": "planned",
+            "before": ["free_bytes": 70000, "total_bytes": 100000, "used_percent": 30],
+            "after": ["free_bytes": 70000, "total_bytes": 100000, "used_percent": 30],
+            "reclaimed_bytes": 0, "observed_free_delta_bytes": 0, "removed_file_bytes": 0,
+            "candidate_count": 3, "duration_seconds": 0.1,
+            "lock": ["acquired": false], "cancellation": ["requested": false],
+            "strategies": [[
+                "id": "fleet-lane-deps", "status": "planned", "inventory_complete": true,
+                "candidate_count": 3, "removed_count": 0, "attempted_count": 0, "reclaimable_bytes": 16_384,
+            ]]
+        ]
+        let laneRequest = try PendingMaintenanceRequest(host: "server", mode: .scan, strategies: [.fleetLaneDeps])
+        let laneResult = try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(laneScanObject)), for: laneRequest)
+        let laneSummary = CompanionServerActions.summary(laneResult)
+        XCTAssertEqual(laneSummary.strategies.first?.detail, "3 eligible folders · 16 KB candidate size")
+
+        let laneRunObject: [String: Any] = [
+            "schema_version": 1, "tool": "hoghunter-server-maintenance", "mode": "run", "manual": true,
+            "dry_run": false, "pressure": false, "status": "ran",
+            "before": ["free_bytes": 70000, "total_bytes": 100000, "used_percent": 30],
+            "after": ["free_bytes": 74096, "total_bytes": 100000, "used_percent": 29],
+            "reclaimed_bytes": 0, "observed_free_delta_bytes": 4096, "removed_file_bytes": 16384,
+            "candidate_count": 2, "duration_seconds": 0.2,
+            "lock": ["acquired": true, "released": true], "cancellation": ["requested": false],
+            "strategies": [[
+                "id": "fleet-lane-deps", "status": "ran", "inventory_complete": true,
+                "candidate_count": 2, "removed_count": 2, "attempted_count": 0,
+            ]]
+        ]
+        let laneRunRequest = try PendingMaintenanceRequest(host: "server", mode: .run, strategies: [.fleetLaneDeps])
+        let laneRunResult = try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(laneRunObject)), for: laneRunRequest)
+        let laneRunSummary = CompanionServerActions.summary(laneRunResult)
+        XCTAssertEqual(laneRunSummary.strategies.first?.detail, "2 eligible folders; 2 folders removed")
+    }
+
     func testInvalidHostsAndSelectorsCannotReachTransport() {
         for host in ["", "-oProxyCommand=x", "host name", "server;other", "server\nother", "server$(other)"] {
             XCTAssertThrowsError(try PendingMaintenanceRequest(host: host, mode: .scan, strategies: [.packageCache]))
