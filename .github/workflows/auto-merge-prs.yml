@@ -103,50 +103,48 @@ jobs:
           # of how many event-path runs interleave (SWEEP_OFFSET override
           # exists for tests only; the workflow never sets it).
           off="${SWEEP_OFFSET:-$(( $(date +%s) / 900 ))}"
-          pages="$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[] | {number, draft, full_name: (.head.repo.full_name // "")}')"
-          if [ -z "$pages" ]; then
-            prs='[]'
-          else
-            # Same-repo, non-draft only (fork PRs stay excluded by the
-            # reusable's own same-repo rule).  Per-tick fan-out cap: a sweep
-            # re-arms at most 50 PRs per tick, well under the 256-job matrix
-            # limit and, with max-parallel 4, a bounded queue/API load; when
-            # more are open the window rotates by clock tick so no PR waits
-            # behind the first page across successive clock ticks. Scheduled runs
-            # can be delayed or dropped, so there is no hard full-pass time bound.
-            prs="$(printf '%s' "$pages" | jq -sc --arg repo "$REPO" --argjson off "$off" '
-              [ .[] | select((.draft | not) and .full_name == $repo) | .number ]
-              | sort
-              | . as $all
-              | ($all | length) as $n
-              | if $n <= 50 then [$all[] | tostring]
-                else [range(0; 50) | $all[((($off * 50) + .) % $n)] | tostring]
-                end')"
-          fi
+          pages="$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100")"
+          [ -n "$pages" ] || { echo "::error::PR list fetch returned no data"; exit 1; }
+          # Same-repo, non-draft only (fork PRs stay excluded by the
+          # reusable's own same-repo rule).  Per-tick fan-out cap: a sweep
+          # re-arms at most 50 PRs per tick, well under the 256-job matrix
+          # limit and, with max-parallel 4, a bounded queue/API load; when
+          # more are open the window rotates by clock tick so no PR waits
+          # behind the first page across successive clock ticks. Scheduled runs
+          # can be delayed or dropped, so there is no hard full-pass time bound.
+          prs="$(printf '%s' "$pages" | jq -sc --arg repo "$REPO" --argjson off "$off" '
+            [ .[][] | select((.draft | not) and .head.repo.full_name == $repo) | .number ]
+            | sort
+            | . as $all
+            | ($all | length) as $n
+            | if $n <= 50 then [$all[] | tostring]
+              else [range(0; 50) | $all[((($off * 50) + .) % $n)] | tostring]
+              end')"
           printf '%s' "$prs" | jq -e 'type == "array"' > /dev/null
           echo "prs=$prs" >> "$GITHUB_OUTPUT"
 
   rearm-open-prs:
     needs: sweep
-    # A skipped or failed sweep leaves outputs.prs empty.  An empty string
-    # is not '[]', so fromJSON would fail the matrix.  Only a successful
-    # schedule/dispatch sweep with a non-empty list rearms, and the
-    # expression falls back to '[]' if the output is ever blank.
-    if: >-
-      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)))
-      && needs.sweep.result == 'success'
-      && needs.sweep.outputs.prs != ''
-      && needs.sweep.outputs.prs != '[]'
+    if: needs.sweep.result == 'success' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.repository.default_branch))) && needs.sweep.outputs.prs != '' && needs.sweep.outputs.prs != '[]'
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
         pr: ${{ fromJSON(needs.sweep.outputs.prs || '[]') }}
-    uses: Simple-With-Us/AI-Fleet-Coordinator/.github/workflows/auto-merge-reusable.yml@ec5eb78e0ec0566fcd3fcc8aa6d84ce531203869
+    uses: Simple-With-Us/AI-Fleet-Coordinator/.github/workflows/auto-merge-reusable.yml@30a395351f26b72b57f1366e7767f0a078161f04
     with:
       rearm_pr_number: ${{ matrix.pr }}
       expected_merge_actor: "swu-merge-automation[bot]"
       self_guard_paths: .github/workflows/auto-merge-prs.yml
+      # Effective review gate (AFC docs/AUTO-MERGE.md): arm on a full-review
+      # receipt for the exact head plus resolved threads and no outstanding
+      # CHANGES_REQUESTED, instead of requiring an APPROVED review on every
+      # head.  require_current_approval must be false for review_gate to
+      # take effect; true always wins.  GitHub's own rulesets (required
+      # checks, thread resolution, extra approval for unattributed changes)
+      # still apply on top and are not weakened here.
+      review_gate: effective
+      require_current_approval: false
     secrets:
       merge_app_id: ${{ vars.SWU_MERGE_AUTOMATION_APP_ID }}
       merge_app_private_key: ${{ secrets.SWU_MERGE_AUTOMATION_APP_PRIVATE_KEY }}
