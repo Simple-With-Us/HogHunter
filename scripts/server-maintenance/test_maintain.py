@@ -576,13 +576,14 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.tool.docker_candidates("docker-build-cache"), ["old1234567890", "aboutm123456789"])
 
     def test_git_tmp_pack_finds_nested_repos_and_uses_seven_day_floor(self):
-        # Dense source tree must not consume WALK_LIMIT or hide pack tmp files,
-        # nested repos up to max_depth are found, and the 7-day floor protects SMB writes.
+        # Dense source tree and non-repo documentation files must not consume WALK_LIMIT or hide pack
+        # tmp files; nested repos up to max_depth are found, and the 7-day floor protects SMB writes.
         target = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_1234", b"packdata")
         nested = self.make_file("mnt/fleet-extra/Code/org/subrepo/.git/objects/pack/tmp_pack_nested", b"nest")
         recent = self.make_file("mnt/fleet-extra/Code/repo/.git/objects/pack/tmp_pack_fresh", b"fresh")
         for i in range(15):
             self.make_file(f"mnt/fleet-extra/Code/repo/src/dir{i}/file.ts", b"code")
+            self.make_file(f"mnt/fleet-extra/Code/Docs/doc-{i}.md", b"doc")
         os.utime(recent, (self.now - 3 * 86400, self.now - 3 * 86400))
         with patch.object(m, "WALK_LIMIT", 10):
             candidates = self.tool.walk_files("git-tmp-pack")
