@@ -1626,6 +1626,54 @@ final class HogStore: ObservableObject {
         }
     }
 
+    /// The Advanced tab's Push Current Values (HH-271; `InfisicalSeed` has the
+    /// rules).  Active Refresh, CPU Above and the alert's minutes are read
+    /// here, all at once, before Push awaits anything:  a Settings window edit
+    /// of them arrives in `defaultsChanged` and does not write through (HH-272),
+    /// so Push is how it reaches Infisical, and a refresh during an await would
+    /// reset it first.  The cleaning regimen's local values seed a regimen
+    /// setting Infisical is missing; they are read when Push reaches it, so a
+    /// Cleanup Frequency edit made during Push is the one seeded.
+    /// - Parameter regimen:  the local regimen, injectable for tests.
+    func pushToInfisical(
+        expectedGeneration: UUID,
+        regimen: () -> CleanRegimen = { CleanRegimen.load() }
+    ) async throws -> InfisicalSeed.Result {
+        let currentValues = [
+            InfisicalKey.refreshInterval: Self.infisicalNumber(refreshInterval),
+            InfisicalKey.alertThresholdPercent: String(alertThresholdPercent),
+            InfisicalKey.alertSustainedMinutes: String(alertSustainedMinutes),
+        ]
+        return try await InfisicalSeed.push(
+            infisical: infisical,
+            currentValues: currentValues,
+            owners: maintain.infisicalSeedOwners(),
+            localFallbacks: { Self.regimenSeedValues(regimen().sanitized()) },
+            expectedGeneration: expectedGeneration
+        )
+    }
+
+    /// The regimen settings in the form Infisical holds them.  Each key is
+    /// the one its `CleanRegimen.effective*` reader falls back from.
+    nonisolated static func regimenSeedValues(_ regimen: CleanRegimen) -> [String: String] {
+        [
+            InfisicalKey.regimenIntervalHours: infisicalNumber(regimen.intervalHours),
+            InfisicalKey.regimenTargetsPerChunk: String(regimen.targetsPerChunk),
+            InfisicalKey.regimenChunkPauseSeconds: infisicalNumber(regimen.chunkPauseSeconds),
+            InfisicalKey.regimenPressuredTargetsPerChunk: String(regimen.pressuredTargetsPerChunk),
+            InfisicalKey.regimenPressuredChunkPauseSeconds: infisicalNumber(regimen.pressuredChunkPauseSeconds),
+            InfisicalKey.regimenExpensiveTierFreeGb: infisicalNumber(regimen.expensiveTierFreeGB),
+        ]
+    }
+
+    /// A whole number without a fraction ("5", as `writeThroughInfisical`
+    /// sends the refresh interval), else the full value ("2.5"), so a
+    /// fractional value Infisical holds is not rounded and sent back.
+    nonisolated static func infisicalNumber(_ value: Double) -> String {
+        guard value.isFinite, value == value.rounded(), abs(value) < 1e15 else { return String(value) }
+        return String(Int(value))
+    }
+
     private func persist() {
         guard !loadingSettings, !applyingInfisical else { return }
         defaults.set(window.rawValue, forKey: Key.window)

@@ -572,7 +572,10 @@ final class InfisicalSettingsTests: XCTestCase {
         XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainCoolifySshHost], "")
         XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainJanitorMaxLoadHard], "250")
         XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainJanitorLowFreeGib], "80")
-        XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainJanitorRetireMinDays], "7")
+        // HH-270: the shipped 3 days the engine and config/robotic-vacuum.json carry, from one constant.
+        XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainJanitorRetireMinDays], "3")
+        XCTAssertEqual(MaintainDefaults.worktreeRetireMinDays, 3)
+        XCTAssertTrue(CompanionMaintainLimits.worktreeRetireDaysRange.contains(MaintainDefaults.worktreeRetireMinDays))
         XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainWatchDiskFreeWarnGb], "25")
         XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainWatchSwapUsedPct], "90")
 

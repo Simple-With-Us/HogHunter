@@ -84,7 +84,8 @@ enum InfisicalKey {
     static let maintainWatchDiskFreeWarnGb = "hoghunter.maintain.watch.diskFreeWarnGb"
     static let maintainWatchSwapUsedPct = "hoghunter.maintain.watch.swapUsedPct"
 
-    /// Every non-secret key, for the Advanced tab's "push current values" seed.
+    /// Every non-secret key, in the order the Advanced tab's Push goes through
+    /// them (`InfisicalSeed`, HH-271).
     static let allNonSecret: [String] = [
         refreshInterval, alertThresholdPercent, alertSustainedMinutes, alertCooldownMinutes,
         reclaimCriticalFreeGb, reclaimAcuteFreeGb, reclaimHealthyFreeGb,
@@ -143,7 +144,7 @@ enum InfisicalDefaults {
         InfisicalKey.maintainCoolifySshHost: "",
         InfisicalKey.maintainJanitorMaxLoadHard: "250",
         InfisicalKey.maintainJanitorLowFreeGib: "80",
-        InfisicalKey.maintainJanitorRetireMinDays: "7",
+        InfisicalKey.maintainJanitorRetireMinDays: String(MaintainDefaults.worktreeRetireMinDays),
         InfisicalKey.maintainWatchDiskFreeWarnGb: "25",
         InfisicalKey.maintainWatchSwapUsedPct: "90",
     ]

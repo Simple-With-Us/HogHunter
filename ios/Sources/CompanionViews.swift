@@ -227,27 +227,18 @@ struct CompanionRootView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button(action: model.presentRemoteConnect) {
-                            Image(systemName: "network.badge.shield.half.filled")
-                        }
-                        .accessibilityLabel("Connect Remotely")
-                    }
-                    if model.saved != nil {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Menu {
-                                Button { model.showForgetConfirm = true } label: {
-                                    Image(systemName: "link")
+                        Menu {
+                            Button("Connect Remotely", systemImage: "network", action: model.presentRemoteConnect)
+                            if model.saved != nil {
+                                Button("Forget Mac…", systemImage: "link.badge.minus", role: .destructive) {
+                                    model.showForgetConfirm = true
                                 }
-                                if model.saved != nil {
-                                    Button("Forget Mac…", systemImage: "link.badge.minus", role: .destructive) {
-                                        model.showForgetConfirm = true
-                                    }
-                                }
-                            } label: {
-                                Label("Mac Connection", systemImage: "network.badge.shield.half.filled")
-                                    .labelStyle(.iconOnly)
                             }
+                        } label: {
+                            Label("Mac Connection", systemImage: "network.badge.shield.half.filled")
+                                .labelStyle(.iconOnly)
                         }
+                        .accessibilityLabel("Mac Connection")
                     }
                 }
         }
@@ -1537,76 +1528,42 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var activityContent: some View {
-        Section { metersAndPills }
+        // Explicit view boundaries keep the first render from resolving one
+        // deeply nested generic type for meters, pickers, rows, and menus.
+        Section { AnyView(metersAndPills) }
 
         Section {
-            VStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Text("Timing")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 68, alignment: .leading)
-                    Picker("Window", selection: Binding(
-                        get: {
-                            let w = snapshot.window.lowercased()
-                            if w.contains("24") || w.contains("day") { return "24h" }
-                            if w.contains("1") || w.contains("hour") { return "1h" }
-                            return "now"
-                        },
-                        set: { next in
-                            let win = next == "24h" ? "Past 24 Hours" : (next == "1h" ? "Past Hour" : "Now")
-                            Task { await model.switchWindow(win) }
-                        }
-                    )) {
-                        Text("Now").tag("now")
-                        Text("1 Hour").tag("1h")
-                        Text("24 Hours").tag("24h")
+            MacActivityOptions(
+                window: Binding(
+                    get: {
+                        let window = snapshot.window.lowercased()
+                        if window.contains("24") || window.contains("day") { return "24h" }
+                        if window.contains("1") || window.contains("hour") { return "1h" }
+                        return "now"
+                    },
+                    set: { next in
+                        let window = next == "24h" ? "Past 24 Hours" : (next == "1h" ? "Past Hour" : "Now")
+                        Task { await model.switchWindow(window) }
                     }
-                    .pickerStyle(.segmented)
-                }
-
-                HStack(spacing: 8) {
-                    Text("Grouping")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 68, alignment: .leading)
-                    Picker("Grouping", selection: Binding(
-                        get: { snapshot.grouping.lowercased() == "processes" ? "processes" : "apps" },
-                        set: { next in
-                            let grp = next == "processes" ? "Processes" : "Apps"
-                            Task { await model.switchGrouping(grp) }
-                        }
-                    )) {
-                        Text("Apps").tag("apps")
-                        Text("Processes").tag("processes")
+                ),
+                grouping: Binding(
+                    get: { snapshot.grouping.lowercased() == "processes" ? "processes" : "apps" },
+                    set: { next in
+                        let grouping = next == "processes" ? "Processes" : "Apps"
+                        Task { await model.switchGrouping(grouping) }
                     }
-                    .pickerStyle(.segmented)
-                }
-
-                HStack(spacing: 8) {
-                    Text("CPU Scale")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 68, alignment: .leading)
-                    Picker("CPU Scale", selection: Binding(
-                        get: { isMachineScale ? "machine" : "core" },
-                        set: { next in
-                            let scale = next == "machine" ? "Share of Machine" : "Per Core"
-                            Task { await model.switchCpuScale(scale) }
-                        }
-                    )) {
-                        Text("Per Core").tag("core")
-                        Text("Per Machine").tag("machine")
+                ),
+                cpuScale: Binding(
+                    get: { isMachineScale ? "machine" : "core" },
+                    set: { next in
+                        let scale = next == "machine" ? "Share of Machine" : "Per Core"
+                        Task { await model.switchCpuScale(scale) }
                     }
-                    .pickerStyle(.segmented)
-                }
-                Text(scaleExplanation)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.vertical, 2)
+                ),
+                scaleExplanation: scaleExplanation
+            )
             .disabled(!canEdit)
+
             if !canEdit {
                 Text(model.controlOffNote(optedIn: snapshot.remoteEditAllowed == true, optInNote: Self.editOffNote))
                     .font(.footnote)
@@ -1614,236 +1571,82 @@ struct DashboardView: View {
             }
         }
 
+        let rows = sortedRows
         Section {
-            if sortedRows.isEmpty {
+            if rows.isEmpty {
                 Text(snapshot.hasBaseline ? "Nothing is busy right now." : "Measuring…")
                     .foregroundStyle(.secondary)
             } else {
-                // Quit and Tame exist only when the Mac owner turned them on and
-                // this link is one the Mac takes controls on.  Without this
-                // the swipe and long-press actions showed on every row and
-                // answered 403 when used.
-                let controlsOn = macProcessControlsOn
-                ForEach(Array(sortedRows.enumerated()), id: \.element.id) { index, row in
-                    let rank = index + 1
-                    HStack(spacing: 4) {
-                        HStack(spacing: 10) {
-                            Text("#\(rank)")
-                                .font(.caption.weight(.bold).monospacedDigit())
-                                .foregroundStyle(rank <= 3 ? Color.orange : Color.secondary)
-                                .frame(width: 26, alignment: .leading)
-
-                            Image(systemName: row.isApp ? "app.fill" : "cpu")
-                                .frame(width: 20)
-                                .foregroundStyle(.secondary)
-                                .accessibilityHidden(true)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 4) {
-                                    Text(row.name)
-                                        .font(.body.weight(.medium))
-                                        .lineLimit(2)
-                                    if model.samplingRowId == row.id {
-                                        ProgressView()
-                                            .controlSize(.mini)
-                                            .accessibilityLabel("Sampling")
-                                    }
-                                    if row.isSleepBlocker == true {
-                                        Image(systemName: "moon.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(.indigo)
-                                            .accessibilityLabel("Preventing Sleep")
-                                    }
-                                    if row.isTamed == true {
-                                        StatusChip(text: "Tamed", tone: .notice)
-                                            .accessibilityLabel("Tamed")
-                                    }
-                                }
-                                Text(row.detail)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                            Spacer(minLength: 8)
-                            VStack(alignment: .trailing, spacing: 2) {
-                                if sortOrder == .memory {
-                                    Text(row.memoryText)
-                                        .font(.body.weight(.bold).monospacedDigit())
-                                        .foregroundStyle(Color.primary)
-                                    Text(row.cpuText)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(Color.secondary)
-                                } else {
-                                    Text(row.cpuText)
-                                        .font(.body.weight(.bold).monospacedDigit())
-                                        .foregroundStyle(.primary)
-                                    Text(row.memoryText)
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(Color.secondary)
-                                }
-                            }
-                        }
-                        .accessibilityElement(children: .combine)
-                        macProcessMenu(row)
-                    }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if controlsOn && row.canQuit && row.pid != nil {
-                            Button(role: .destructive) {
-                                confirmQuit(row: row, force: false)
-                            } label: {
-                                Label("Quit", systemImage: "xmark.circle")
-                            }
-                        }
-                    }
-                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                        if controlsOn, row.canTame != false, row.pid != nil {
-                            if row.isTamed == true {
-                                Button {
-                                    confirmTame(row: row, action: "untame")
-                                } label: {
-                                    Label("Restore", systemImage: "hare")
-                                }
-                                .tint(.blue)
-                            } else {
-                                Button {
-                                    confirmTame(row: row, action: "tame")
-                                } label: {
-                                    Label("Tame", systemImage: "tortoise")
-                                }
-                                .tint(.orange)
-                            }
-                        }
-                    }
-                    .contextMenu {
-                        if controlsOn {
-                            macProcessActions(row)
-                        } else {
-                            Text(model.controlOffNote(optedIn: snapshot.remoteQuitAllowed == true, optInNote: "Quit and Tame are off for \(snapshot.hostName).\u{00A0} Turn them on in Hog Hunter Settings > iPhone."))
-                        }
-                    }
+                let controlOffNote = model.controlOffNote(
+                    optedIn: snapshot.remoteQuitAllowed == true,
+                    optInNote: "Quit and Tame are off for \(snapshot.hostName).\u{00A0} Turn them on in Hog Hunter Settings > iPhone."
+                )
+                ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                    MacActivityRankRow(
+                        rank: index + 1,
+                        memoryFirst: sortOrder == .memory,
+                        sampling: model.samplingRowId == row.id,
+                        menu: macProcessMenu(row),
+                        controlOffNote: controlOffNote
+                    )
                 }
             }
         } header: {
-            HStack(spacing: 8) {
-                Text(snapshot.grouping == "Processes" ? "Busy Processes" : "Busy Apps")
-                Spacer()
-                Picker("Rank Processes By", selection: Binding(
+            MacActivitySortHeader(
+                title: snapshot.grouping == "Processes" ? "Busy Processes" : "Busy Apps",
+                sort: Binding(
                     get: { sortOrder },
                     set: { next in
-                        // A new sort starts at the top again, the way the Mac
-                        // does it.  The setter runs only when the person taps,
-                        // so taking the Mac's sort never resets the direction.
                         sortOrder = next
                         sortAscending = false
                         sendSort(next, ascending: false)
                     }
-                )) {
-                    ForEach(CompanionSort.allCases) { sort in
-                        Text(sort.rawValue).tag(sort)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(maxWidth: 150)
-
-                Button {
+                ),
+                ascending: sortAscending,
+                toggleDirection: {
                     let next = !sortAscending
                     sortAscending = next
                     sendSort(sortOrder, ascending: next)
-                } label: {
-                    Image(systemName: sortAscending ? "arrow.up" : "arrow.down")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(5)
-                        .background(Color(.secondarySystemBackground), in: Circle())
                 }
-                .accessibilityLabel(sortAscending ? "Sort lowest first" : "Sort highest first")
-            }
+            )
         }
 
         Section {
-            if snapshot.remoteQuitAllowed == true && model.controlsReachable {
-                if sortedRows.contains(where: { $0.pid != nil }) {
-                    Text("Open Actions beside a row to manage it on \(snapshot.hostName).\u{00A0} You confirm each action.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else if sortedRows.isEmpty {
-                    Text("Remote control is enabled on \(snapshot.hostName).\u{00A0} Waiting for active process telemetry.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Process actions appear when live process identities are available.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                Text(model.controlOffNote(optedIn: snapshot.remoteQuitAllowed == true, optInNote: "Quitting from iPhone is off.\u{00A0} Turn on Allow iPhone to Quit or Tame Apps & Processes in Hog Hunter Settings > iPhone on your Mac."))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
+            Text(activityControlDescription(for: rows))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
+    }
+
+    private func activityControlDescription(for rows: [CompanionRow]) -> String {
+        guard macProcessControlsOn else {
+            return model.controlOffNote(
+                optedIn: snapshot.remoteQuitAllowed == true,
+                optInNote: "Quitting from iPhone is off.\u{00A0} Turn on Allow iPhone to Quit or Tame Apps & Processes in Hog Hunter Settings > iPhone on your Mac."
+            )
+        }
+        if rows.contains(where: { $0.pid != nil }) {
+            return "Open Actions beside a row to manage it on \(snapshot.hostName).\u{00A0} You confirm each action."
+        }
+        if rows.isEmpty {
+            return "Remote control is enabled on \(snapshot.hostName).\u{00A0} Waiting for active process telemetry."
+        }
+        return "Process actions appear when live process identities are available."
     }
 
     private var macProcessControlsOn: Bool {
         snapshot.remoteQuitAllowed == true && model.controlsReachable
     }
 
-    @ViewBuilder
-    private func macProcessMenu(_ row: CompanionRow) -> some View {
-        if macProcessControlsOn, row.pid != nil {
-            Menu {
-                macProcessActions(row)
-            } label: {
-                Label("Actions for \(row.name)", systemImage: "ellipsis.circle")
-                    .labelStyle(.iconOnly)
-                    .font(.body.weight(.medium))
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-        }
-    }
-
-    @ViewBuilder
-    private func macProcessActions(_ row: CompanionRow) -> some View {
-        if row.canTame != false, row.pid != nil {
-            if row.isTamed == true {
-                Button {
-                    confirmTame(row: row, action: "untame")
-                } label: {
-                    Label("Restore Normal Priority", systemImage: "hare")
-                }
-            } else {
-                Button {
-                    confirmTame(row: row, action: "tame")
-                } label: {
-                    Label("Tame App (Lower Priority)", systemImage: "tortoise")
-                }
-            }
-        }
-
-        if row.pid != nil {
-            Button {
-                confirmSample(row)
-            } label: {
-                Label("Sample for 3 Seconds", systemImage: "waveform.path.ecg")
-            }
-            .disabled(model.samplingRowId != nil)
-        }
-
-        if row.canQuit, row.pid != nil {
-            Button {
-                confirmQuit(row: row, force: false)
-            } label: {
-                Label("Quit \(row.name)", systemImage: "xmark.circle")
-            }
-            Button(role: .destructive) {
-                confirmQuit(row: row, force: true)
-            } label: {
-                Label("Force Quit \(row.name)", systemImage: "bolt.horizontal.circle")
-            }
-        } else if let reason = row.quitBlockReason {
-            Text("Protected: \(reason)")
-        }
+    private func macProcessMenu(_ row: CompanionRow) -> MacProcessMenu {
+        MacProcessMenu(
+            row: row,
+            controlsOn: macProcessControlsOn,
+            samplingInProgress: model.samplingRowId != nil,
+            confirmQuit: { confirmQuit(row: row, force: $0) },
+            confirmTame: { confirmTame(row: row, action: $0) },
+            confirmSample: { confirmSample(row) }
+        )
     }
 
     @ViewBuilder
@@ -2557,6 +2360,269 @@ struct DashboardView: View {
         f.unitsStyle = .abbreviated
         return f
     }()
+}
+
+private struct MacActivityOptions: View {
+    @Binding var window: String
+    @Binding var grouping: String
+    @Binding var cpuScale: String
+    var scaleExplanation: String
+
+    var body: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                label("Timing")
+                Picker("Window", selection: $window) {
+                    Text("Now").tag("now")
+                    Text("1 Hour").tag("1h")
+                    Text("24 Hours").tag("24h")
+                }
+                .pickerStyle(.segmented)
+            }
+            HStack(spacing: 8) {
+                label("Grouping")
+                Picker("Grouping", selection: $grouping) {
+                    Text("Apps").tag("apps")
+                    Text("Processes").tag("processes")
+                }
+                .pickerStyle(.segmented)
+            }
+            HStack(spacing: 8) {
+                label("CPU Scale")
+                Picker("CPU Scale", selection: $cpuScale) {
+                    Text("Per Core").tag("core")
+                    Text("Per Machine").tag("machine")
+                }
+                .pickerStyle(.segmented)
+            }
+            Text(scaleExplanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func label(_ title: LocalizedStringKey) -> some View {
+        Text(title)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .frame(width: 68, alignment: .leading)
+    }
+}
+
+private struct MacActivitySortHeader: View {
+    var title: LocalizedStringKey
+    @Binding var sort: CompanionSort
+    var ascending: Bool
+    var toggleDirection: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+            Spacer()
+            Picker("Rank Processes By", selection: $sort) {
+                ForEach(CompanionSort.allCases) { sort in
+                    Text(sort.rawValue).tag(sort)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(maxWidth: 150)
+
+            Button(action: toggleDirection) {
+                Image(systemName: ascending ? "arrow.up" : "arrow.down")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.accentColor)
+                    .padding(5)
+                    .background(Color(.secondarySystemBackground), in: Circle())
+            }
+            .accessibilityLabel(ascending ? "Sort lowest first" : "Sort highest first")
+        }
+    }
+}
+
+private struct MacActivityRankRow: View {
+    var rank: Int
+    var memoryFirst: Bool
+    var sampling: Bool
+    var menu: MacProcessMenu
+    var controlOffNote: String
+
+    var body: some View {
+        HStack(spacing: 4) {
+            MacActivityRankLabel(rank: rank, row: menu.row, memoryFirst: memoryFirst, sampling: sampling)
+            menu
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            if menu.controlsOn && menu.row.canQuit && menu.row.pid != nil {
+                Button(role: .destructive) {
+                    menu.confirmQuit(false)
+                } label: {
+                    Label("Quit", systemImage: "xmark.circle")
+                }
+            }
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if menu.controlsOn, menu.row.canTame != false, menu.row.pid != nil {
+                if menu.row.isTamed == true {
+                    Button {
+                        menu.confirmTame("untame")
+                    } label: {
+                        Label("Restore", systemImage: "hare")
+                    }
+                    .tint(.blue)
+                } else {
+                    Button {
+                        menu.confirmTame("tame")
+                    } label: {
+                        Label("Tame", systemImage: "tortoise")
+                    }
+                    .tint(.orange)
+                }
+            }
+        }
+        .contextMenu {
+            if menu.controlsOn {
+                menu.actions
+            } else {
+                Text(controlOffNote)
+            }
+        }
+    }
+}
+
+private struct MacActivityRankLabel: View {
+    var rank: Int
+    var row: CompanionRow
+    var memoryFirst: Bool
+    var sampling: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("#\(rank)")
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(rank <= 3 ? Color.orange : Color.secondary)
+                .frame(width: 26, alignment: .leading)
+
+            Image(systemName: row.isApp ? "app.fill" : "cpu")
+                .frame(width: 20)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(row.name)
+                        .font(.body.weight(.medium))
+                        .lineLimit(2)
+                    if sampling {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .accessibilityLabel("Sampling")
+                    }
+                    if row.isSleepBlocker == true {
+                        Image(systemName: "moon.fill")
+                            .font(.caption)
+                            .foregroundStyle(.indigo)
+                            .accessibilityLabel("Preventing Sleep")
+                    }
+                    if row.isTamed == true {
+                        StatusChip(text: "Tamed", tone: .notice)
+                            .accessibilityLabel("Tamed")
+                    }
+                }
+                Text(row.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 2) {
+                if memoryFirst {
+                    Text(row.memoryText)
+                        .font(.body.weight(.bold).monospacedDigit())
+                        .foregroundStyle(Color.primary)
+                    Text(row.cpuText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
+                } else {
+                    Text(row.cpuText)
+                        .font(.body.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.primary)
+                    Text(row.memoryText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+private struct MacProcessMenu: View {
+    var row: CompanionRow
+    var controlsOn: Bool
+    var samplingInProgress: Bool
+    var confirmQuit: (Bool) -> Void
+    var confirmTame: (String) -> Void
+    var confirmSample: () -> Void
+
+    var body: some View {
+        if controlsOn, row.pid != nil {
+            Menu {
+                actions
+            } label: {
+                Label("Actions for \(row.name)", systemImage: "ellipsis.circle")
+                    .labelStyle(.iconOnly)
+                    .font(.body.weight(.medium))
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+
+    @ViewBuilder
+    var actions: some View {
+        if row.canTame != false, row.pid != nil {
+            if row.isTamed == true {
+                Button {
+                    confirmTame("untame")
+                } label: {
+                    Label("Restore Normal Priority", systemImage: "hare")
+                }
+            } else {
+                Button {
+                    confirmTame("tame")
+                } label: {
+                    Label("Tame App (Lower Priority)", systemImage: "tortoise")
+                }
+            }
+        }
+
+        if row.pid != nil {
+            Button {
+                confirmSample()
+            } label: {
+                Label("Sample for 3 Seconds", systemImage: "waveform.path.ecg")
+            }
+            .disabled(samplingInProgress)
+        }
+
+        if row.canQuit, row.pid != nil {
+            Button {
+                confirmQuit(false)
+            } label: {
+                Label("Quit \(row.name)", systemImage: "xmark.circle")
+            }
+            Button(role: .destructive) {
+                confirmQuit(true)
+            } label: {
+                Label("Force Quit \(row.name)", systemImage: "bolt.horizontal.circle")
+            }
+        } else if let reason = row.quitBlockReason {
+            Text("Protected: \(reason)")
+        }
+    }
 }
 
 private struct MeterCard: View {

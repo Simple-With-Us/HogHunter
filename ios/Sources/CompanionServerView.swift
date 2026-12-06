@@ -1001,6 +1001,9 @@ struct ServerActionOutcome: Identifiable {
         case CompanionServerControl.packageCacheStrategy: return "Package Cache"
         case CompanionServerControl.rotatedLogsStrategy: return "Rotated Backup Logs"
         case CompanionServerControl.buildCacheStrategy: return "Docker Build Cache"
+        case CompanionServerControl.fleetScratchStrategy: return "Fleet Scratch"
+        case CompanionServerControl.fleetAgentCacheStrategy: return "Fleet Agent Caches"
+        case CompanionServerControl.fleetLaneDepsStrategy: return "Idle Lane Dependencies"
         case CompanionServerControl.imageStrategy: return "Unused Docker Images"
         default: return id
         }

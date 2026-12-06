@@ -124,6 +124,9 @@ install_notify_leak_guard()
 NEVER = re.compile(r"(?!)")
 SHA_A = "a" * 40
 REPO_SLUG = "Simple-With-Us/HogHunter"
+# The floor AFC's lane doctor applies when it is not told one (scripts/fleet_lanes/doctor.py FRESH_DAYS).
+# The engine never relies on it, so only tests name it, to play a doctor whose default is not Hog Hunter's.
+DOCTOR_FRESH_DAYS = 7
 
 
 # --------------------------------------------------------------------------- fixtures
@@ -737,7 +740,7 @@ class TestSettings(unittest.TestCase):
                 cfg = load_config(path=path, home=Path(temp), env={})
                 self.assertEqual(lanes.lane_settings(cfg, Path(temp), env={}).retire_min_days, float(value), value)
 
-    def test_nondefault_retention_is_passed_to_doctor_without_changing_default_argv(self) -> None:
+    def test_configured_retention_is_passed_to_doctor_every_time(self) -> None:
         sb = Sandbox(self)
         settings = sb.settings(retire_min_days=5)
         seen = []
@@ -750,6 +753,13 @@ class TestSettings(unittest.TestCase):
         report = lanes.load_report(settings, sb.home, doctor_runner=run)
         self.assertTrue(report.ok, report.reason)
         self.assertEqual(seen[0], [*settings.command, "--cleaner-retention-days", "5"])
+
+        # HH-268: the shipped default travels too, because the doctor's own default is not Hog Hunter's,
+        # and so does the doctor's own default.
+        for days in (lanes.DEFAULT_RETIRE_MIN_DAYS, DOCTOR_FRESH_DAYS):
+            argv, error = lanes._doctor_argv(sb.settings(retire_min_days=days))
+            self.assertEqual(error, "")
+            self.assertEqual(argv, [*settings.command, "--cleaner-retention-days", str(days)], days)
 
         matching_cfg = sb.cfg(retire_min_days=5)
         matching_cfg["lanes"]["doctor_command"] = [*settings.command, "--cleaner-retention-days", "5"]
@@ -766,20 +776,44 @@ class TestSettings(unittest.TestCase):
         self.assertIn("conflicts", refused.reason)
         self.assertEqual(len(seen), 2, "a conflicting configured command must not run")
 
-    def test_report_retention_metadata_must_match_and_old_default_report_still_loads(self) -> None:
+    def test_report_retention_metadata_must_match_and_a_silent_report_is_refused_for_every_retention(self) -> None:
         sb = Sandbox(self)
         settings = sb.settings(retire_min_days=5)
         mismatched = lanes.validate_report(sb.report([], cleaner_min_days=7), settings, sb.home)
         self.assertFalse(mismatched.ok)
         self.assertIn("expected 5", mismatched.reason)
 
+        # HH-268 review (Kody): the engine always asks for a floor and schema 2 always reports one, so a
+        # report that does not say which floor it applied proves nothing, the doctor's own 7 included.
         missing = sb.report([])
         del missing["cleaner_min_days"]
-        missing_default = lanes.validate_report(missing, sb.settings(), sb.home)
-        self.assertTrue(missing_default.ok, missing_default.reason)
-        missing_nondefault = lanes.validate_report(missing, settings, sb.home)
-        self.assertFalse(missing_nondefault.ok)
-        self.assertIn("no cleaner_min_days", missing_nondefault.reason)
+        as_text = sb.report([], cleaner_min_days="3")
+        for days in (1, lanes.DEFAULT_RETIRE_MIN_DAYS, 5, DOCTOR_FRESH_DAYS, 90):
+            for silent in (missing, as_text):
+                refused = lanes.validate_report(silent, sb.settings(retire_min_days=days), sb.home)
+                self.assertFalse(refused.ok, (days, silent.get("cleaner_min_days")))
+                self.assertIn("no cleaner_min_days", refused.reason)
+            self.assertTrue(lanes.validate_report(sb.report([], cleaner_min_days=days),
+                                                  sb.settings(retire_min_days=days), sb.home).ok, days)
+
+    def test_shipped_default_loads_from_a_doctor_whose_own_floor_differs(self) -> None:
+        # HH-268: a doctor applies its own 7 days unless told otherwise.  With the shipped 3 days the
+        # engine used to send no flag, the doctor answered 7, and every report was refused.
+        sb = Sandbox(self)
+        settings = sb.settings()
+        self.assertNotEqual(settings.retire_min_days, DOCTOR_FRESH_DAYS)
+        seen = []
+
+        def doctor(argv, timeout):
+            seen.append(list(argv))
+            floor = DOCTOR_FRESH_DAYS
+            if lanes.DOCTOR_RETIRE_DAYS_FLAG in argv:
+                floor = int(argv[argv.index(lanes.DOCTOR_RETIRE_DAYS_FLAG) + 1])
+            return subprocess.CompletedProcess(argv, 0, json.dumps(sb.report([], cleaner_min_days=floor)), "")
+
+        report = lanes.load_report(settings, sb.home, doctor_runner=doctor)
+        self.assertTrue(report.ok, report.reason)
+        self.assertEqual(seen, [[*settings.command, "--cleaner-retention-days", str(lanes.DEFAULT_RETIRE_MIN_DAYS)]])
 
     def test_cached_report_with_a_different_retention_floor_is_rejected(self) -> None:
         sb = Sandbox(self)
@@ -823,6 +857,34 @@ class TestSettings(unittest.TestCase):
             self.assertEqual(settings.command, ())
         rep = lanes.load_report(lanes.lane_settings({"lanes": {"doctor_command": []}}, Path("/h"), env={}), Path("/h"))
         self.assertFalse(rep.ok)
+
+    def test_no_command_is_refused_before_the_cache_even_with_the_retention_flag(self) -> None:
+        # HH-268 review: the retention flag is always added, but it must not turn no command into a
+        # command named after the flag, whose failed run would fall back to a young cached report.
+        sb = Sandbox(self)
+        cache = sb.root / "cache" / "lane-doctor-report.json"
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(sb.report([])), encoding="utf-8")
+        ran = []
+
+        def doctor(argv, timeout):
+            ran.append(list(argv))
+            raise FileNotFoundError(argv[0])
+
+        for env in ({}, {lanes.DOCTOR_ENV_VAR: "'unterminated"}):
+            cfg = sb.cfg()
+            cfg["lanes"]["doctor_command"] = []
+            settings = lanes.lane_settings(cfg, sb.home, env=env)
+            self.assertEqual(settings.command, ())
+            self.assertEqual(lanes._doctor_argv(settings), ([], ""))
+            rep = lanes.load_report(settings, sb.home, doctor_runner=doctor, cache_file=cache)
+            self.assertFalse(rep.ok, env)
+            self.assertFalse(rep.cached, env)
+            self.assertEqual(rep.reason, "no doctor command configured")
+        self.assertEqual(ran, [], "no command must never run")
+        # The same cache is good: a real command whose run fails does fall back to it.
+        fallback = lanes.load_report(sb.settings(), sb.home, doctor_runner=doctor, cache_file=cache)
+        self.assertTrue(fallback.ok and fallback.cached, fallback.reason)
 
     def test_load_config_applies_infisical_env_knobs(self) -> None:
         # Test 1: hoghunter.maintain.* namespace overrides.

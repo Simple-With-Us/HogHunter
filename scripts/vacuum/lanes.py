@@ -120,10 +120,11 @@ DOCTOR_TIMEOUT_MAX_SECONDS = 900.0
 DOCTOR_TIMEOUT_MARGIN = 1.25
 DOCTOR_TIMEOUT_PAD_SECONDS = 45.0
 DOCTOR_LAST_RUN_NAME = "doctor-last-run.json"
-# The floor a doctor report has to agree with when it carries no retention of
-# its own.  It comes from the built-in lane settings so the two can never
-# drift apart: the shipped policy, the code constant and this one are the
-# same number.
+# Hog Hunter's shipped retention.  It comes from the built-in lane settings so
+# the two can never drift apart: the shipped policy and the code constant are
+# the same number.  It is not the lane doctor's own default (AFC's
+# scripts/fleet_lanes/doctor.py FRESH_DAYS, 7), so the configured retention
+# always travels on the command line (HH-268).
 DEFAULT_RETIRE_MIN_DAYS = int(DEFAULT_LANES["retire_min_days"])
 DOCTOR_RETIRE_DAYS_FLAG = "--cleaner-retention-days"
 DEPS_MIN_HOURS = 24.0
@@ -160,7 +161,7 @@ def _expand_arg(arg: str, home: Path) -> str:
 def lane_settings(cfg: Mapping[str, Any], home: Path, env: Optional[Mapping[str, str]] = None) -> LaneSettings:
     """Read the doctor command from the `lanes` block of the Vacuum config (or HOGHUNTER_LANE_DOCTOR_COMMAND).
     Report age, schema, doctor timeout, and dependency idle time are code constants.  The merged-worktree
-    retention is configurable from 1 to 90 whole days, defaulting safely to 7 when invalid."""
+    retention is configurable from 1 to 90 whole days, falling back to DEFAULT_RETIRE_MIN_DAYS (3) when invalid."""
     env = os.environ if env is None else env
     raw: dict = dict(DEFAULT_LANES)
     block = cfg.get("lanes")
@@ -345,12 +346,18 @@ def _save_doctor_cache(cache_file: Path, payload: str) -> None:
 
 
 def _doctor_argv(settings: LaneSettings) -> tuple[list[str], str]:
-    """Add the configured cleaner floor only when it differs from the doctor default.
+    """Add the configured cleaner floor to the doctor command, every time.
 
-    A custom command may already carry the flag.  Keep one exact match, but reject malformed,
-    duplicate, or conflicting values rather than allowing two sources to disagree.
+    The doctor's own default (7 days) is not Hog Hunter's, so leaving the flag
+    off for the default made the doctor apply its 7 days to an engine expecting 3, and
+    validate_report refused every report (HH-268).  A custom command may already carry the
+    flag.  Keep one exact match, but reject malformed, duplicate, or conflicting values rather
+    than allowing two sources to disagree.  No command stays no command, so load_report still
+    refuses it without trying to run the flag as a program and falling back to the cache.
     """
     argv = list(settings.command)
+    if not argv:
+        return argv, ""
     found: list[int] = []
     index = 0
     while index < len(argv):
@@ -374,7 +381,7 @@ def _doctor_argv(settings: LaneSettings) -> tuple[list[str], str]:
         return argv, f"doctor command repeats {DOCTOR_RETIRE_DAYS_FLAG}"
     if found and found[0] != expected:
         return argv, f"doctor command {DOCTOR_RETIRE_DAYS_FLAG}={found[0]} conflicts with configured {expected} days"
-    if not found and expected != DEFAULT_RETIRE_MIN_DAYS:
+    if not found:
         argv.extend((DOCTOR_RETIRE_DAYS_FLAG, str(expected)))
     return argv, ""
 
@@ -505,9 +512,12 @@ def validate_report(data: Any, settings: LaneSettings, home: Path, clock: Callab
         return _fail(f"doctor schema {schema} is below the required {settings.min_schema}")
     reported_retire_days = _num(data.get("cleaner_min_days"))
     if reported_retire_days is None:
-        if settings.retire_min_days != DEFAULT_RETIRE_MIN_DAYS:
-            return _fail("doctor report has no cleaner_min_days for the configured retention")
-    elif reported_retire_days != settings.retire_min_days:
+        # Schema 2, the oldest accepted above, always carries the floor as a
+        # number, and the engine always asks for one.  A report that does not
+        # say which floor it applied proves nothing about it, so it is refused
+        # whatever the configured retention (HH-268 review).
+        return _fail("doctor report has no cleaner_min_days, so the floor it applied is unknown")
+    if reported_retire_days != settings.retire_min_days:
         return _fail(
             f"doctor cleaner_min_days is {reported_retire_days:g}, expected {settings.retire_min_days:g}"
         )
