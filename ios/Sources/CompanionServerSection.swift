@@ -1,19 +1,23 @@
 import Foundation
 
-/// The Server tab's sections, named and divided as the Mac's dashboard divides
-/// its server view (`VPSResourceSection`).  Overview shows every reading, as
-/// the Mac's Overview does.  Each other section shows one part of the same
-/// snapshot, so the rows a person acts on are not buried under the rest.
+/// The iPhone Server tab has focused panes, like the Mac dashboard.  Both
+/// hosts belong on the app's top-level Overview, not in a nested Server pane.
 ///
 /// Foundation only, so the Mac test bundle can pin which rows each section
 /// shows.
 enum CompanionServerSection: String, CaseIterable, Identifiable {
-    case overview = "Overview"
+    case overview = "Overview" // Legacy storage and screenshot frames only.
     case activity = "Activity"
     case storage = "Storage"
     case maintenance = "Maintenance"
 
     var id: String { rawValue }
+
+    static let interactiveCases: [Self] = [.activity, .storage, .maintenance]
+
+    static func visibleSections(for screenshot: Self?) -> [Self] {
+        screenshot == .overview ? [.overview] + interactiveCases : interactiveCases
+    }
 
     /// CPU, memory and swap, and the paging readings beside them.
     var showsActivityReadings: Bool { self == .overview || self == .activity }
@@ -49,8 +53,9 @@ enum CompanionServerSection: String, CaseIterable, Identifiable {
     /// The Scan frame captures the cleaner controls directly in the Server list.
     static let screenshotShowsCleaner = ProcessInfo.processInfo.arguments.contains("-HogHunterServerScan")
 
-    /// The section a stored value names, Overview for anything else.
+    /// Old installs saved Overview.  Open Activity without losing other choices.
     static func stored(_ raw: String) -> CompanionServerSection {
-        CompanionServerSection(rawValue: raw) ?? .overview
+        guard let section = Self(rawValue: raw), interactiveCases.contains(section) else { return .activity }
+        return section
     }
 }

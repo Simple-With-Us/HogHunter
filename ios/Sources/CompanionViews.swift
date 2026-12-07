@@ -16,8 +16,7 @@ enum CompanionTab: String, CaseIterable, Identifiable {
     case upkeep = "Upkeep"
     var id: String { rawValue }
 
-    /// The Mac and Server symbols match the machine cards on the Server
-    /// tab, so a machine keeps one icon wherever it appears.
+    /// The Mac and Server symbols identify their host tabs.
     var symbol: String {
         switch self {
         case .overview: return "house"
@@ -602,7 +601,7 @@ struct DashboardView: View {
         if arguments.contains("-HogHunterNetwork") { return .network }
         return .activity
     }()
-    @AppStorage("hoghunter.ios.serverSection") private var storedServerSection = CompanionServerSection.overview.rawValue
+    @AppStorage("hoghunter.ios.serverSection") private var storedServerSection = CompanionServerSection.activity.rawValue
     @AppStorage("hoghunter.ios.macOverviewRanking") private var macOverviewRanking = CompanionSort.cpu
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var serverReadingListID = UUID()
@@ -1200,58 +1199,49 @@ struct DashboardView: View {
     }
 
     private func selectServerSection(_ section: CompanionServerSection) {
-        guard CompanionServerSection.screenshotSection == nil else { return }
+        guard CompanionServerSection.screenshotSection == nil,
+              CompanionServerSection.interactiveCases.contains(section) else { return }
         storedServerSection = section.rawValue
-        // Each destination opens at the start of its readings, even if the
-        // user chose the same section again from Overview.
-        serverReadingListID = UUID()
     }
 
     private var serverTab: some View {
-        VStack(spacing: 0) {
-            ServerSectionPicker(snapshot: snapshot, selection: serverSectionSelection)
-            List {
-                if !model.isDemoMode {
-                    Section {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Mac Connection")
-                                .font(.subheadline.weight(.semibold))
-                            macLinkFreshness
-                        }
-                        .accessibilityElement(children: .combine)
-                    }
-                }
+        List {
+            if case .available(let server) = snapshot.serverAccess, server.hasReading,
+               ServerScreenshotFrame.current == .top || ServerScreenshotFrame.current == .section {
+                CompanionPanePicker(
+                    title: "Server Section",
+                    options: CompanionServerSection.visibleSections(for: CompanionServerSection.screenshotSection),
+                    selection: serverSectionSelection
+                )
+                .disabled(CompanionServerSection.screenshotSection != nil)
+            }
+
+            ServerTabContent(snapshot: snapshot, model: model, section: selectedServerSection)
+
+            if selectedServerSection == .activity || selectedServerSection == .overview {
                 FlaggedIssuesSection(snapshot: snapshot, scope: .server,
                                       macReadingIsCurrent: macIssuesAreCurrent,
                                       canAct: issueActionAllowed, onAction: performIssueAction)
-                ServerTabContent(snapshot: snapshot, model: model, section: selectedServerSection)
             }
-            .listStyle(.insetGrouped)
-            .refreshable {
-                // Pulling here also asks the Mac to read the server when
-                // this phone may see it.
-                if issueActionAllowed(.retry) {
-                    await model.refreshServer()
-                } else {
-                    await model.refresh()
+            if !model.isDemoMode {
+                Section("Connection via Mac") {
+                    macLinkFreshness
                 }
             }
-            .id(serverReadingListID)
         }
+        .listStyle(.insetGrouped)
+        .refreshable {
+            if issueActionAllowed(.retry) {
+                await model.refreshServer()
+            } else {
+                await model.refresh()
+            }
+        }
+        .id(serverReadingListID)
     }
 
-    /// The Mac tab's panes.  Three short segments fit, and the tab above
-    /// already names the host, so the picker only chooses a view of it.
     private var macPanePickerSection: some View {
-        Section {
-            Picker("Mac Pane", selection: $macPane) {
-                ForEach(CompanionMacPane.allCases) { pane in
-                    Text(pane.rawValue).tag(pane)
-                }
-            }
-            .pickerStyle(.segmented)
-            .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-        }
+        CompanionPanePicker(title: "Mac Pane", options: CompanionMacPane.allCases, selection: $macPane)
     }
 
     private var hostHeaderSection: some View {
@@ -1434,6 +1424,9 @@ struct DashboardView: View {
     ) -> some View {
         Button(title, systemImage: systemImage) {
             selectServerSection(section)
+            // A shortcut can land from a scrolled Server list.  Picker taps
+            // must not replace the list while its control is handling a tap.
+            serverReadingListID = UUID()
             selectedTab = .server
         }
     }
@@ -2360,6 +2353,33 @@ struct DashboardView: View {
         f.unitsStyle = .abbreviated
         return f
     }()
+}
+
+private struct CompanionPanePicker<Pane: Hashable & RawRepresentable>: View where Pane.RawValue == String {
+    let title: LocalizedStringKey
+    let options: [Pane]
+    @Binding var selection: Pane
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        Section {
+            if dynamicTypeSize.isAccessibilitySize {
+                picker.pickerStyle(.menu)
+            } else {
+                picker
+                    .pickerStyle(.segmented)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+            }
+        }
+    }
+
+    private var picker: some View {
+        Picker(title, selection: $selection) {
+            ForEach(options, id: \.self) { pane in
+                Text(pane.rawValue).tag(pane)
+            }
+        }
+    }
 }
 
 private struct MacActivityOptions: View {

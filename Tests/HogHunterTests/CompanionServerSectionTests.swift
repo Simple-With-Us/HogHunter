@@ -6,8 +6,11 @@ import XCTest
 final class CompanionServerSectionTests: XCTestCase {
     private typealias Section = CompanionServerSection
 
-    func testSectionsAreInMacDashboardOrder() {
-        XCTAssertEqual(Section.allCases.map(\.rawValue), ["Overview", "Activity", "Storage", "Maintenance"])
+    func testInteractiveSectionsDoNotRepeatTheCombinedOverview() {
+        XCTAssertEqual(Section.interactiveCases, [.activity, .storage, .maintenance])
+        XCTAssertEqual(Section.visibleSections(for: nil), Section.interactiveCases)
+        XCTAssertEqual(Section.visibleSections(for: .storage), Section.interactiveCases)
+        XCTAssertEqual(Section.visibleSections(for: .overview), [.overview, .activity, .storage, .maintenance])
     }
 
     func testOverviewShowsEveryPart() {
@@ -44,7 +47,7 @@ final class CompanionServerSectionTests: XCTestCase {
             ("tools", \.showsTools), ("controls", \.showsMaintenanceControls),
         ]
         for (name, path) in parts {
-            XCTAssertTrue(Section.allCases.contains { $0[keyPath: path] }, "\(name) is shown nowhere")
+            XCTAssertTrue(Section.interactiveCases.contains { $0[keyPath: path] }, "\(name) is shown nowhere")
         }
     }
 
@@ -59,12 +62,14 @@ final class CompanionServerSectionTests: XCTestCase {
         XCTAssertNil(Section.screenshotOverride(arguments: ["-HogHunterSample"]))
     }
 
-    func testStoredValueFallsBackToOverview() {
+    func testStoredOverviewAndUnknownValuesFallBackToActivity() {
         XCTAssertEqual(Section.stored("Storage"), .storage)
         XCTAssertEqual(Section.stored("Maintenance"), .maintenance)
-        XCTAssertEqual(Section.stored(""), .overview)
-        XCTAssertEqual(Section.stored("storage"), .overview)
-        XCTAssertEqual(Section.stored("Retired"), .overview)
+        XCTAssertEqual(Section.stored("Activity"), .activity)
+        XCTAssertEqual(Section.stored("Overview"), .activity)
+        XCTAssertEqual(Section.stored(""), .activity)
+        XCTAssertEqual(Section.stored("storage"), .activity)
+        XCTAssertEqual(Section.stored("Retired"), .activity)
     }
 
     func testDetailsAndControlsFramesWinOverAStoredSection() {
