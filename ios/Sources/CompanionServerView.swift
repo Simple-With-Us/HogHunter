@@ -230,40 +230,6 @@ private struct FlaggedIssueRow: View {
 
 // MARK: - Server Tab
 
-/// The selector stays visible while the Server tab's readings scroll.
-struct ServerSectionPicker: View {
-    let snapshot: CompanionSnapshot
-    @Binding var selection: CompanionServerSection
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-
-    var body: some View {
-        let frame = ServerScreenshotFrame.current
-        if case .available(let server) = snapshot.serverAccess,
-           server.hasReading, frame == .top || frame == .section {
-            Group {
-                if dynamicTypeSize.isAccessibilitySize {
-                    picker.pickerStyle(.menu)
-                } else {
-                    picker.pickerStyle(.segmented)
-                }
-            }
-            .disabled(CompanionServerSection.screenshotSection != nil)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(Color(uiColor: .systemGroupedBackground))
-        }
-    }
-
-    private var picker: some View {
-        Picker("Server Section", selection: $selection) {
-            ForEach(CompanionServerSection.allCases) { choice in
-                Text(choice.rawValue).tag(choice)
-            }
-        }
-    }
-}
-
 /// The Server tab shows the Mac's last server reading alongside its existing controls.
 struct ServerTabContent: View {
     let snapshot: CompanionSnapshot
@@ -285,18 +251,18 @@ struct ServerTabContent: View {
     var body: some View {
         switch snapshot.serverAccess {
         case .macTooOld:
-            machinesSection(server: nil)
+            serverIdentitySection(server: nil)
             noteSection(icon: "arrow.up.circle", title: "Update the Mac", note: Self.tooOldNote)
         case .optInOff:
-            machinesSection(server: nil)
+            serverIdentitySection(server: nil)
             noteSection(icon: "lock", title: "Server Status Is Off", note: Self.optInNote)
         case .notOnThisLink:
-            machinesSection(server: nil)
+            serverIdentitySection(server: nil)
             noteSection(icon: "network.slash", title: "Not Available on This Connection", note: Self.linkNote)
         case .available(let server):
             let frame = ServerScreenshotFrame.current
             if frame == .top {
-                machinesSection(server: server)
+                serverIdentitySection(server: server)
                 stateSection(server)
                 if server.resolvedState() != .notConfigured {
                     refreshSection
@@ -345,49 +311,23 @@ struct ServerTabContent: View {
         }
     }
 
-    /// The two machines side by side.  A phone that cannot read the server
-    /// still shows the card, with dashes, so the layout does not imply there is
-    /// only one machine.
-    private func machinesSection(server: CompanionServerStatus?) -> some View {
+    /// The Server tab identifies only the selected host.  Its metrics
+    /// belong to the active pane, or to the combined top-level Overview.
+    private func serverIdentitySection(server: CompanionServerStatus?) -> some View {
         Section {
-            HStack(alignment: .top, spacing: 12) {
-                MachineCard(
-                    icon: "laptopcomputer",
-                    kind: "Mac",
-                    name: snapshot.hostName,
-                    cpu: snapshot.hasBaseline ? snapshot.pulse.cpuText : nil,
-                    cpuSeverity: snapshot.pulse.cpuSeverity,
-                    memory: String(format: "%.0f%%", snapshot.pulse.memoryPercent),
-                    memorySeverity: snapshot.pulse.pressureSeverity,
-                    disk: snapshot.storage.map { String(format: "%.0f%% used", $0.usedPercent) },
-                    diskSeverity: nil
-                )
-                MachineCard(
-                    icon: "server.rack",
-                    kind: "Server",
-                    name: server?.host ?? ServerFormat.dash,
-                    cpu: server?.headline?.cpuText,
-                    cpuSeverity: server?.headline?.cpuSeverity,
-                    memory: server?.headline?.memoryText,
-                    memorySeverity: server?.headline?.memorySeverity,
-                    disk: server?.headline?.diskText,
-                    diskSeverity: server?.headline?.diskSeverity
-                )
-            }
-            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-            .modifier(ServerProcessConfirmation(pending: $previewProcess, host: server?.host, model: model))
-            .onAppear {
-                guard ProcessInfo.processInfo.arguments.contains("-HogHunterServerConfirm"), previewProcess == nil,
-                      let row = server?.processes(for: processRanking)?.first else { return }
-                previewProcess = PendingServerProcessAction(row: row, action: "quit")
-            }
-        } header: {
-            Text("Mac and Server")
+            Label(server?.host ?? "Server", systemImage: "server.rack")
+                .font(.subheadline.weight(.semibold))
+                .accessibilityIdentifier("serverIdentity")
+                .modifier(ServerProcessConfirmation(pending: $previewProcess, host: server?.host, model: model))
+                .onAppear {
+                    guard ProcessInfo.processInfo.arguments.contains("-HogHunterServerConfirm"), previewProcess == nil,
+                          let row = server?.processes(for: processRanking)?.first else { return }
+                    previewProcess = PendingServerProcessAction(row: row, action: "quit")
+                }
         }
     }
 
-    /// The Mac card's Refresh button.  No confirmation: it reads the server
-    /// again and changes nothing there.  Pull to refresh does the same.
+    /// Reads the server again through the paired Mac without changing the server.
     private var refreshSection: some View {
         Section {
             TimelineView(.periodic(from: Date(), by: 1)) { context in
@@ -414,8 +354,6 @@ struct ServerTabContent: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-        } footer: {
-            Text("Asks the Mac to read the server now instead of at its next minute.\u{00A0} Nothing on the server changes.")
         }
     }
 
@@ -465,50 +403,7 @@ struct ServerTabContent: View {
     }
 }
 
-private struct MachineCard: View {
-    let icon: String
-    let kind: String
-    let name: String
-    let cpu: String?
-    let cpuSeverity: String?
-    let memory: String?
-    let memorySeverity: String?
-    let disk: String?
-    let diskSeverity: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Label(kind, systemImage: icon)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(name)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-            reading("CPU", cpu, cpuSeverity)
-            reading("Memory", memory, memorySeverity)
-            reading("Disk", disk, diskSeverity)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func reading(_ label: String, _ value: String?, _ severity: String?) -> some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 4)
-            Text(value ?? ServerFormat.dash)
-                .monospacedDigit()
-                .foregroundStyle(.primary)
-        }
-        .font(.caption)
-    }
-}
-
-/// The screenshot lane's flags.  A UI capture sees only the top of a long list,
-/// so a flag starts the list further down and every row gets looked at.
-private enum ServerScreenshotFrame {
+enum ServerScreenshotFrame {
     /// `section` is a capture of one picker section: the cards above it are
     /// left off so the section's own rows sit on screen under the picker.
     case top, details, controls, section
