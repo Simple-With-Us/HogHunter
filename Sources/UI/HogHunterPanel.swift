@@ -42,7 +42,9 @@ struct HogHunterPanel: View {
     /// and the page alone changes.  Any other sub-tab switches: a clean the
     /// iPhone started runs without the embedded cleaner, and Apps and Drives
     /// share one Storage view, so neither unmounts a running clean.
-               if isOverview, store.lastNotice != nil || store.lastError != nil { nonisolated static func subTabOpeningDrives(from current: StorageSubTab, isCleaning: Bool) -> StorageSubTab {
+               if isOverview, store.lastNotic            if isOverview {
+                ServerControlOutcomeView(control: store.serverControl, compact: true)
+            }e != nil || store.lastError != nil { nonisolated static func subTabOpeningDrives(from current: StorageSubTab, isCleaning: Bool) -> StorageSubTab {
         current == .clean && isCleaning ? .clean : .drives
     }
 
