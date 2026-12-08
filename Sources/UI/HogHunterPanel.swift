@@ -42,9 +42,7 @@ struct HogHunterPanel: View {
     /// and the page alone changes.  Any other sub-tab switches: a clean the
     /// iPhone started runs without the embedded cleaner, and Apps and Drives
     /// share one Storage view, so neither unmounts a running clean.
-               if isOverview, store.lastNotic            if isOverview {
-                ServerControlOutcomeView(control: store.serverControl, compact: true)
-            }e != nil || store.lastError != nil { nonisolated static func subTabOpeningDrives(from current: StorageSubTab, isCleaning: Bool) -> StorageSubTab {
+    nonisolated static func subTabOpeningDrives(from current: StorageSubTab, isCleaning: Bool) -> StorageSubTab {
         current == .clean && isCleaning ? .clean : .drives
     }
 
@@ -1772,7 +1770,7 @@ private struct CompactActivityLists: View {
         activityColumn(
             title: "Mac", symbol: "laptopcomputer", scope: store.window.rawValue
         ) {
-            if store.lastNotice != nil || store.lastError != nil {
+            if isOverview, store.lastNotice != nil || store.lastError != nil {
                 ActivityActionFeedbackButton(title: "Mac Action Feedback", notice: store.lastNotice, error: store.lastError)
             }
             Picker("Sort Mac Activity By", selection: $store.sort) {
@@ -1814,7 +1812,9 @@ private struct CompactActivityLists: View {
         let readingIsStale = vps.isStale || vps.lastReadError != nil
             || CompanionServerStatus.readingState(generatedAt: vps.snapshot?.generatedAtDate, now: .now) != .ok
         return activityColumn(title: "Server", symbol: "server.rack") {
-            ServerControlOutcomeView(control: store.serverControl, compact: true)
+            if isOverview {
+                ServerControlOutcomeView(control: store.serverControl, compact: true)
+            }
             Picker("Sort Server Activity By", selection: $serverRank) {
                 Text("CPU").tag(ServerProcessRank.cpu)
                 Text("Memory").tag(ServerProcessRank.memory)
