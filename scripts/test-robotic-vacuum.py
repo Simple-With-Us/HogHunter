@@ -3744,6 +3744,263 @@ class TestPartialRunRecord(unittest.TestCase):
         self.assertEqual(status["partial_run"]["run_id"], "killed-run")
 
 
+class TestStoreTemporaryFiles(unittest.TestCase):
+    """HH-274: the store's temporary files.
+
+    `_atomic_write` writes `<file>.<32 hex>.tmp` and renames it into place.  A
+    write that failed left that file behind, and so does a process that dies
+    between the write and the rename (the tick watchdog's `os._exit`), and
+    every write picks a new name, so they piled up in the Maintain folder.  A
+    failed write now removes its own, and every tick sweeps the ones an hour
+    old.
+    """
+
+    HEX = "1c0465eaec4843ff817eb9f2d30ea4de"
+
+    def setUp(self) -> None:
+        self.home = Path(tempfile.mkdtemp(prefix="hhtemps-"))
+        self.addCleanup(shutil.rmtree, str(self.home), True)
+        self.cfg = load_config(home=self.home)
+        self.cfg["housekeeper_lock"] = str(self.home / ".housekeeper.lock")
+        self.cfg["data_dir"] = str(self.home / "rv")
+        self.store = VacuumStore(self.cfg, home=self.home)
+        self.data = self.store.data_dir
+        self.two_hours_ago = time.time() - 2 * 3600
+
+    def temps(self) -> list:
+        return sorted(p.name for p in self.data.iterdir() if p.name.endswith(".tmp"))
+
+    def leftover(self, name: str, text: str = "{}", old: bool = True) -> Path:
+        path = self.data / name
+        path.write_text(text, encoding="utf-8")
+        if old:
+            os.utime(path, (self.two_hours_ago, self.two_hours_ago))
+        return path
+
+    def quiet_tick(self, now: float, **intervals: float) -> None:
+        """Set the cadences so only the ones named are due."""
+        self.cfg["intervals_seconds"] = {"watch": 99999, "janitor": 99999, "full": 99999, **intervals}
+        for kind in ("watch", "janitor", "full"):
+            if kind not in intervals:
+                self.store.touch_scheduler(f"last_{kind}", now)
+
+    # A write that fails.
+
+    def test_a_write_that_fails_removes_its_temporary_file_and_raises(self):
+        """A full disk: the temporary file was created and half written when
+        the write failed.  It is removed, the error goes on up, and the old
+        file is left as it was."""
+        self.store.clear_partial_run()
+        before = self.store.partial_run_path.read_text(encoding="utf-8")
+        path_cls = type(self.store.partial_run_path)
+        real_write_text = path_cls.write_text
+
+        def disk_full(path, text, *args, **kwargs):
+            real_write_text(path, text[:7], *args, **kwargs)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with patch.object(path_cls, "write_text", disk_full):
+            with self.assertRaises(OSError) as raised:
+                self.store.write_partial_run(RunRecord("cut", TriggerKind.FULL, started_at=100))
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        self.assertEqual(self.temps(), [])
+        self.assertEqual(self.store.partial_run_path.read_text(encoding="utf-8"), before)
+
+    def test_a_rename_that_fails_removes_its_temporary_file_and_raises(self):
+        """The temporary file holds the whole record when the rename fails.  It
+        is removed all the same, and the error goes on up."""
+        self.store.publish_status({"before": True})
+        before = self.store.status_path.read_text(encoding="utf-8")
+        path_cls = type(self.store.status_path)
+        with patch.object(path_cls, "replace", side_effect=OSError(errno.EXDEV, "Cross-device link")):
+            with self.assertRaises(OSError) as raised:
+                self.store.publish_status({"after": True})
+        self.assertEqual(raised.exception.errno, errno.EXDEV)
+        self.assertEqual(self.temps(), [])
+        self.assertEqual(self.store.status_path.read_text(encoding="utf-8"), before)
+
+    def test_an_interrupted_write_removes_its_temporary_file_and_frees_the_lock(self):
+        """KeyboardInterrupt is not an Exception, and the cleanup runs for it
+        too.  The store lock is let go, so the next write goes through."""
+        path_cls = type(self.store.state_path)
+        with patch.object(path_cls, "replace", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.store.touch_scheduler("last_watch", 100)
+        self.assertEqual(self.temps(), [])
+        self.assertFalse(self.store.state_path.exists())
+        self.store.touch_scheduler("last_watch", 200)
+        self.assertEqual(self.store.scheduler_state(), {"last_watch": 200})
+        self.assertEqual(self.temps(), [])
+
+    def test_every_file_the_store_writes_is_one_the_sweep_knows(self):
+        """The sweep matches the store's own file names only, so a new file
+        written through `_atomic_write` has to join `STORE_FILES` or its
+        stranded temporary files would never be removed."""
+        from vacuum.store import STORE_FILES
+
+        written = []
+        real = VacuumStore._atomic_write
+
+        def spy(path, data):
+            written.append(Path(path).name)
+            real(path, data)
+
+        record = RunRecord("r", TriggerKind.WATCH, started_at=100)
+        with patch.object(VacuumStore, "_atomic_write", staticmethod(spy)):
+            self.store.append_run(record)
+            self.store.write_partial_run(record)
+            self.store.clear_partial_run(record.run_id)
+            self.store.touch_scheduler("last_watch", 100)
+            self.store.merge_scheduler_state({"prev_disk_free_gb": 100.0})
+            self.store.publish_status({})
+            self.store.save_alert_state({})
+            self.store.save_step_toggles({"npm_cache": False})
+            self.store.save_config_value("history_max_runs", 50)
+            self.store.save_coolify_host("")
+        self.assertEqual(set(written), set(STORE_FILES))
+        self.assertEqual(self.temps(), [])
+
+    # The sweep.
+
+    def test_the_sweep_removes_only_old_temporary_files_of_the_stores_own_files(self):
+        """Only `<store file>.<32 lowercase hex>.tmp`, only plain files, never
+        through a link, and only those an hour old.  The wedge banner's own
+        temporary files have their own sweeper and are left alone, as are the
+        lane doctor's fixed-name one, the store lock and the store's files."""
+        from vacuum.store import STALE_TEMP_SECONDS, STORE_FILES
+
+        self.assertEqual(STALE_TEMP_SECONDS, 3600.0)
+        stranded = [self.leftover(f"{name}.{self.HEX}.tmp", '{"run_id": "killed"}') for name in STORE_FILES]
+        stranded.append(self.leftover(f"partial-run.json.{'0' * 32}.tmp", ""))
+        fresh = self.leftover(f"partial-run.json.{'a' * 32}.tmp", old=False)
+        kept = [
+            self.leftover(name)
+            for name in (
+                ".watchdog-wedge-banner.json.4242.deadbeef.tmp",
+                "lane-doctor-report.json.tmp",
+                f"partial-run.json.{self.HEX[:31]}.tmp",
+                f"partial-run.json.{self.HEX}0.tmp",
+                # Upper case is not what `_atomic_write` writes.  Their hex is
+                # used by no other name here, because the Mac's disk ignores
+                # case and would make them the same file as a stranded one.
+                f"partial-run.json.{'ABCDEF0123456789' * 2}.tmp",
+                f"partial-run.json.{'7' * 32}.TMP",
+                f"partial-run.json.{self.HEX}.tmp.bak",
+                f".partial-run.json.{self.HEX}.tmp",
+                f"other.json.{self.HEX}.tmp",
+                ".store.lock",
+                "partial-run.json",
+                "history.json",
+            )
+        ]
+        folder = self.data / f"status.json.{'b' * 32}.tmp"
+        folder.mkdir()
+        os.utime(folder, (self.two_hours_ago, self.two_hours_ago))
+        target = self.home / "outside.json"
+        target.write_text("keep", encoding="utf-8")
+        os.utime(target, (self.two_hours_ago, self.two_hours_ago))
+        link = self.data / f"history.json.{'c' * 32}.tmp"
+        link.symlink_to(target)
+        os.utime(link, (self.two_hours_ago, self.two_hours_ago), follow_symlinks=False)
+
+        self.assertEqual(self.store.prune_stale_temps(), len(stranded))
+        for path in stranded:
+            self.assertFalse(path.exists(), path.name)
+        for path in [fresh, *kept]:
+            self.assertTrue(path.exists(), path.name)
+        self.assertTrue(folder.is_dir())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(self.store.prune_stale_temps(), 0)
+
+    def test_the_age_limit_and_the_clock_can_be_given(self):
+        path = self.leftover(f"config.json.{'d' * 32}.tmp", old=False)
+        self.assertEqual(self.store.prune_stale_temps(max_age_seconds=3600), 0)
+        self.assertTrue(path.exists())
+        later = time.time() + 2 * 3600
+        self.assertEqual(self.store.prune_stale_temps(max_age_seconds=3600, now=lambda: later), 1)
+        self.assertFalse(path.exists())
+
+    def test_a_sweep_that_cannot_look_or_remove_never_raises(self):
+        path = self.leftover(f"alert-state.json.{'e' * 32}.tmp")
+        with patch("vacuum.store.os.scandir", side_effect=PermissionError(errno.EACCES, "sealed")):
+            self.assertEqual(self.store.prune_stale_temps(), 0)
+        with patch("vacuum.store.os.unlink", side_effect=PermissionError(errno.EACCES, "sealed")):
+            self.assertEqual(self.store.prune_stale_temps(), 0)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.store.prune_stale_temps(), 1)
+
+    def test_the_sweep_holds_the_store_lock_and_gives_up_quietly_when_it_is_busy(self):
+        """A writer that holds the store lock may be between its temporary
+        file and its rename, so the sweep removes nothing until it has the
+        lock.  The lock's bounded wait runs out at once here, and the sweep
+        says it removed nothing rather than raising."""
+        import fcntl as _fcntl
+
+        path = self.leftover(f"scheduler-state.json.{'f' * 32}.tmp")
+        with open(self.store._lock_path, "a+", encoding="utf-8") as peer:
+            _fcntl.flock(peer.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            try:
+                with patch("vacuum.store.time") as clock:
+                    clock.monotonic.side_effect = [0.0, 10.0]
+                    self.assertEqual(self.store.prune_stale_temps(), 0)
+            finally:
+                _fcntl.flock(peer.fileno(), _fcntl.LOCK_UN)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.store.prune_stale_temps(), 1)
+        self.assertFalse(path.exists())
+
+    # The tick.
+
+    def test_a_tick_sweeps_before_its_run_starts(self):
+        from vacuum.scheduler import run_scheduler_tick
+
+        now = time.time()
+        self.quiet_tick(now, watch=1)
+        stranded = self.leftover(f"partial-run.json.{'1' * 32}.tmp", '{"run_id": "killed"}')
+        fresh = self.leftover(f"partial-run.json.{'2' * 32}.tmp", old=False)
+        record = RunRecord("w", TriggerKind.WATCH, started_at=now)
+        record.finish(0, summary="watch")
+        seen_at_run = []
+
+        def run_watch_tick(*_args, **_kwargs):
+            seen_at_run.append(stranded.exists())
+            return record, [], False
+
+        with patch("vacuum.scheduler.VacuumEngine") as engine_cls, patch(
+            "vacuum.alerts.launchd_loaded", return_value=True
+        ), patch("vacuum.alerts.notify_macos"):
+            engine_cls.return_value.run_watch_tick.side_effect = run_watch_tick
+            run_scheduler_tick(self.store, now=now)
+        self.assertEqual(seen_at_run, [False])
+        self.assertFalse(stranded.exists())
+        self.assertTrue(fresh.exists())
+
+    def test_a_sweep_that_fails_never_stops_the_tick(self):
+        from vacuum.scheduler import run_scheduler_tick
+
+        now = time.time()
+        self.quiet_tick(now)
+        with patch.object(self.store, "prune_stale_temps", side_effect=RuntimeError("sweep broke")) as sweep, patch(
+            "vacuum.alerts.launchd_loaded", return_value=True
+        ), patch("vacuum.alerts.notify_macos"):
+            result = run_scheduler_tick(self.store, now=now)
+        sweep.assert_called_once_with()
+        self.assertIn("status", result)
+        self.assertTrue(self.store.status_path.is_file())
+
+    def test_a_dry_run_tick_removes_nothing(self):
+        from vacuum.scheduler import run_scheduler_tick
+
+        now = time.time()
+        self.quiet_tick(now)
+        stranded = self.leftover(f"partial-run.json.{'3' * 32}.tmp")
+        with patch("vacuum.alerts.launchd_loaded", return_value=True), patch("vacuum.alerts.notify_macos"):
+            result = run_scheduler_tick(self.store, now=now, dry_run=True)
+        self.assertTrue(result["dry_run"])
+        self.assertTrue(stranded.exists())
+
+
 class TestTickBudget(unittest.TestCase):
     """The reclaim budget has to fit inside the tick the watchdog kills.
 

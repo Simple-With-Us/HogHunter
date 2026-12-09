@@ -428,7 +428,9 @@ def _watchdog_exit(seconds: float) -> None:
 def _start_tick_watchdog(seconds: float) -> None:
     """Arm the watchdog.  Nothing is lost when it fires: the store writes
     through a temporary file and renames it, so a kill leaves the last good
-    state in place.
+    state in place.  A temporary file a kill strands between the write and
+    the rename is removed by a later tick once it is an hour old
+    (`VacuumStore.prune_stale_temps`).
 
     Arming happens twice per tick -- once below, before the vacuum imports,
     and once from main() -- and the second call is a no-op.  Two threads
