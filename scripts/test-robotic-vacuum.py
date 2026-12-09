@@ -3950,6 +3950,64 @@ class TestStoreTemporaryFiles(unittest.TestCase):
         self.assertEqual(self.store.prune_stale_temps(), 1)
         self.assertFalse(path.exists())
 
+    def test_publish_and_alert_writes_hold_the_store_lock(self):
+        """`publish_status` and `save_alert_state` used to write without the
+        lock, so the sweep could remove a live write's temporary file when
+        the write stalled past the age limit.  Both now write under the lock:
+        a peer cannot take it while either write is between its temporary
+        file and its rename."""
+        import fcntl as _fcntl
+
+        held = []
+        real = VacuumStore._atomic_write
+
+        def spy(path, data):
+            with open(self.store._lock_path, "a+", encoding="utf-8") as peer:
+                try:
+                    _fcntl.flock(peer.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                except BlockingIOError:
+                    held.append(Path(path).name)
+                else:
+                    _fcntl.flock(peer.fileno(), _fcntl.LOCK_UN)
+            real(path, data)
+
+        with patch.object(VacuumStore, "_atomic_write", staticmethod(spy)):
+            self.store.publish_status({})
+            self.store.save_alert_state({})
+        self.assertEqual(held, ["status.json", "alert-state.json"])
+        self.assertEqual(self.temps(), [])
+
+    def test_a_failed_sweep_reports_its_reason_to_stderr(self):
+        """A sweep that cannot look removes nothing and still never raises,
+        but the failure is on stderr now, not swallowed: a sweep that has
+        silently stopped working is how the stranded files piled up."""
+        path = self.leftover(f"alert-state.json.{'9' * 32}.tmp")
+        err = io.StringIO()
+        with patch("vacuum.store.os.scandir", side_effect=PermissionError(errno.EACCES, "sealed")), (
+            contextlib.redirect_stderr(err)
+        ):
+            self.assertEqual(self.store.prune_stale_temps(), 0)
+        self.assertIn("stale-temp sweep", err.getvalue())
+        self.assertIn("PermissionError", err.getvalue())
+        self.assertTrue(path.exists())
+
+    def test_a_tick_logs_how_many_the_sweep_removed(self):
+        """The tick keeps the sweep's count: a tick whose sweep removed a
+        stranded file says so on stderr, so the removals are visible in the
+        log the same way a failed sweep's reason is."""
+        from vacuum.scheduler import run_scheduler_tick
+
+        now = time.time()
+        self.quiet_tick(now)
+        stranded = self.leftover(f"partial-run.json.{'4' * 32}.tmp", '{"run_id": "killed"}')
+        err = io.StringIO()
+        with patch("vacuum.alerts.launchd_loaded", return_value=True), patch(
+            "vacuum.alerts.notify_macos"
+        ), contextlib.redirect_stderr(err):
+            run_scheduler_tick(self.store, now=now)
+        self.assertFalse(stranded.exists())
+        self.assertIn("stale-temp sweep removed 1 file(s)", err.getvalue())
+
     # The tick.
 
     def test_a_tick_sweeps_before_its_run_starts(self):
