@@ -2987,16 +2987,28 @@ class TestBoundedWork(unittest.TestCase):
                                 stderr=subprocess.PIPE, text=True)
             detached_pid = None
             try:
-                deadline = time.monotonic() + 5
+                # Three nested interpreter starts can take seconds on a loaded
+                # Mac, and a longer wait only delays a real failure.
+                deadline = time.monotonic() + 15
                 while not pid_file.exists() and time.monotonic() < deadline:
                     time.sleep(.01)
                 self.assertTrue(pid_file.exists(), "detached fixture never became ready")
                 detached_pid = int(pid_file.read_text())
                 with self.assertRaises(subprocess.TimeoutExpired):
                     proc.communicate(timeout=.05)
+                # Retry as child_barrier does, since one ps snapshot can catch a
+                # SIGKILLed member before it is a zombie.  One attempt takes at
+                # most about 7 s (the 5 s leader wait and the 2 s ps), so retries
+                # start no later than 8 s and the bound is 15 s: far below the
+                # 60 s for which the escaped session holds the pipes.
                 started = time.monotonic()
-                self.assertTrue(budget.kill_group(proc))
-                self.assertLess(time.monotonic() - started, 2)
+                stopped = budget.kill_group(proc)
+                while not stopped and time.monotonic() - started < 8:
+                    time.sleep(.1)
+                    stopped = budget.kill_group(proc)
+                elapsed = time.monotonic() - started
+                self.assertTrue(stopped, "owned group was never proven stopped")
+                self.assertLess(elapsed, 15)
                 self.assertNotIn(proc.pid, budget._children)
                 self.assertTrue(proc.stdout.closed)
                 self.assertTrue(proc.stderr.closed)
@@ -3019,22 +3031,47 @@ class TestBoundedWork(unittest.TestCase):
         from vacuum import budget
         # Both descendants close inherited pipes; leader exit alone therefore
         # returns communicate() immediately while the descendants still run.
+        # The leader exits only once the grandchild runs, and the grandchild
+        # writes its marker only after the test releases it, once run_process
+        # has returned.  A marker therefore means group cleanup left the
+        # grandchild running, however long ps took to answer.  The waits
+        # are long but bounded: a grandchild that stops waiting writes no
+        # marker and would hide a leak, and one run on a Mac at a load average
+        # near 950 took 47 s.
         with tempfile.TemporaryDirectory() as td:
-            marker = str(Path(td) / "unexpected")
-            grandchild = "import time,pathlib; time.sleep(.4); pathlib.Path(%r).write_text('leaked')" % marker
-            child = "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',%r],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); time.sleep(5)" % grandchild
-            leader = "import subprocess,sys; subprocess.Popen([sys.executable,'-c',%r],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)" % child
+            ready = str(Path(td) / "ready")
+            release = str(Path(td) / "release")
+            marker = Path(td) / "unexpected"
+            grandchild = ("import pathlib,time\n"
+                          "pathlib.Path(%r).write_text('ready')\n"
+                          "release = pathlib.Path(%r)\n"
+                          "deadline = time.monotonic() + 60\n"
+                          "while not release.exists() and time.monotonic() < deadline:\n"
+                          "    time.sleep(.02)\n"
+                          "if release.exists():\n"
+                          "    pathlib.Path(%r).write_text('leaked')\n" % (ready, release, str(marker)))
+            child = "import subprocess,sys,time; subprocess.Popen([sys.executable,'-c',%r],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); time.sleep(30)" % grandchild
+            leader = ("import pathlib,subprocess,sys,time\n"
+                      "subprocess.Popen([sys.executable,'-c',%r],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n"
+                      "ready = pathlib.Path(%r)\n"
+                      "deadline = time.monotonic() + 30\n"
+                      "while not ready.exists() and time.monotonic() < deadline:\n"
+                      "    time.sleep(.02)\n" % (child, ready))
             try:
-                budget.run_process([sys.executable, "-c", leader], capture_output=True, text=True, timeout=3)
-            except ChildProcessError:
-                # A zombie group still visible to kill(0) is fail-closed; it
-                # cannot be mistaken for proven shutdown and release a lock.
-                pass
-            time.sleep(.6)
-            self.assertFalse(Path(marker).exists())
-            budget.terminate_all()
-            # This test's watchdog simulation must not poison other tests.
-            budget._shutdown = False
+                try:
+                    budget.run_process([sys.executable, "-c", leader], capture_output=True, text=True, timeout=40)
+                except ChildProcessError:
+                    # A zombie group still visible to kill(0) is fail-closed; it
+                    # cannot be mistaken for proven shutdown and release a lock.
+                    pass
+                self.assertTrue(Path(ready).exists(), "grandchild never started")
+                Path(release).write_text("release")
+                time.sleep(1.5)
+                self.assertFalse(marker.exists(), "group cleanup left the grandchild running")
+            finally:
+                budget.terminate_all()
+                # This test's watchdog simulation must not poison other tests.
+                budget._shutdown = False
 
     # HH-258.  2026-12-03 an lsof stuck in the kernel on a dead FSKit mount kept
     # its group "alive", and the tick's watchdog held the lock 13 hours for it.

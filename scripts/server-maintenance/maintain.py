@@ -549,7 +549,7 @@ class Maintenance:
                 if not git_entry.is_symlink() and git_entry.is_dir(follow_symlinks=False):
                     git_dir = Path(git_entry.path)
                     try:
-                        gs = git_dir.stat(follow_symlinks=False)
+                        gs = git_dir.lstat()
                     except OSError:
                         gs = None
                     if gs is not None and gs.st_dev != intended:
@@ -570,7 +570,7 @@ class Maintenance:
                         self.check()
                         if pack_dir.is_symlink() or not pack_dir.is_dir() or self.protected(pack_dir):
                             continue
-                        ps = pack_dir.stat(follow_symlinks=False)
+                        ps = pack_dir.lstat()
                         if ps.st_dev != intended:
                             continue
                         try:
@@ -892,7 +892,7 @@ class Maintenance:
                 lane_path = Path(lane_entry.path)
                 git_marker = lane_path / ".git"
                 try:
-                    gs = git_marker.stat(follow_symlinks=False)
+                    gs = git_marker.lstat()
                 except OSError:
                     continue
                 # Only linked worktrees (regular .git file), never primary clones.
@@ -957,7 +957,7 @@ class Maintenance:
         for ancestor in target_path.parents:
             git_marker = ancestor / ".git"
             try:
-                if stat.S_ISREG(git_marker.stat(follow_symlinks=False).st_mode):
+                if stat.S_ISREG(git_marker.lstat().st_mode):
                     return ancestor
             except OSError:
                 continue
@@ -980,7 +980,7 @@ class Maintenance:
             if lane_root is None or self.lane_tree_blocked_by_git(lane_root, tree):
                 continue
             try:
-                after = tree.stat(follow_symlinks=False)
+                after = tree.lstat()
             except FileNotFoundError:
                 continue
             if (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns) != (
@@ -1429,7 +1429,7 @@ class Maintenance:
             if self.protected(tree):
                 raise ValueError("directory became protected")
             try:
-                after = tree.stat(follow_symlinks=False)
+                after = tree.lstat()
             except FileNotFoundError:
                 continue
             if (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns) != (

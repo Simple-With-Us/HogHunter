@@ -18,6 +18,10 @@ SPEC = importlib.util.spec_from_file_location('bounded_capture', SUPERVISOR)
 CAPTURE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CAPTURE)
 
+# Tests that reach the real wait_unreaped need what the supervisor itself
+# requires; the mocked ones still run on an older Python.
+requires_waitid = unittest.skipUnless(CAPTURE.supported(), CAPTURE.UNSUPPORTED_MESSAGE)
+
 
 class BoundedProcessTests(unittest.TestCase):
     def invoke(self, source, timeout=2):
@@ -27,12 +31,14 @@ class BoundedProcessTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=5)
         return result, time.monotonic() - started
 
+    @requires_waitid
     def test_quick_completion_does_not_wait_for_deadline(self):
         result, elapsed = self.invoke('raise SystemExit(7)', timeout=20)
         self.assertEqual(result.returncode, 7)
         self.assertLess(elapsed, 2)
         self.assertIn('exit status: 7', result.stderr)
 
+    @requires_waitid
     def test_leader_remains_unreaped_until_group_cleanup(self):
         original_signal = CAPTURE.signal_group
         observed = []
@@ -109,6 +115,7 @@ class BoundedProcessTests(unittest.TestCase):
                     mock.call.group_signal(999999, signal.SIGKILL),
                     mock.call.kill(), mock.call.wait(timeout=5)])
 
+    @requires_waitid
     def test_cleanup_timeout_preserves_cancellation(self):
         process = mock.Mock(pid=999999, args=['synthetic'])
         process.wait.side_effect = subprocess.TimeoutExpired('synthetic', 5)
@@ -180,6 +187,7 @@ class BoundedProcessTests(unittest.TestCase):
                 for signum, handler in previous.items():
                     self.assertEqual(signal.getsignal(signum), handler)
 
+    @requires_waitid
     def test_deadline_then_cancellation_during_failed_cleanup_reports_cancellation(self):
         process = mock.Mock(pid=999999, args=['synthetic'])
         process.wait.side_effect = subprocess.TimeoutExpired('synthetic', 5)
@@ -204,11 +212,13 @@ class BoundedProcessTests(unittest.TestCase):
         self.assertIn('cancelled by signal 15', messages)
         self.assertIn('exit status: 143', messages)
 
+    @requires_waitid
     def test_timeout_kills_term_resistant_process(self):
         result, elapsed = self.invoke('import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)', timeout=0.2)
         self.assertEqual(result.returncode, 124)
         self.assertLess(elapsed, 2)
 
+    @requires_waitid
     def test_sigterm_reports_128_plus_signal_and_cleans_up(self):
         # The Actions runner cancels a step by signalling the process group, so
         # the supervisor must report 128+signum rather than dying on a traceback.
@@ -310,6 +320,7 @@ class BoundedProcessTests(unittest.TestCase):
                 if ready_marker in pending:
                     return
 
+    @requires_waitid
     def test_successful_parent_does_not_leave_orphan_holding_output(self):
         with tempfile.TemporaryDirectory() as directory:
             pidfile = Path(directory) / 'child.pid'
