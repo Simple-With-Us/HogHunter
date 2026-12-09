@@ -1,6 +1,10 @@
 #!/bin/bash
 # Install Hog Hunter Robotic Vacuum launchd agent and retire com.jay.* cleanup jobs.
 # Does NOT run cleaning — only installs scheduling.  Review before running on a Mac.
+# This is the one-time move off the legacy jobs.  To change which checkout an
+# installed job runs from, use scripts/robotic-vacuum-retarget.py (HH-276):
+# this script overwrites the active plist without a backup, and its rollback
+# removes the Hog Hunter job.
 set -euo pipefail
 
 HOME_DIR="${HOME}"
