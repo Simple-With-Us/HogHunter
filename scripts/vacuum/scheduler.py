@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -274,7 +275,13 @@ def run_scheduler_tick(
     # to any time.  It never raises itself, and the guard keeps a stand-in
     # store that lacks it, or a sweep that breaks, from stopping the tick.
     try:
-        store.prune_stale_temps()
+        swept = store.prune_stale_temps()
+        if swept:
+            # The sweep's count is the tick's signal that stranded files are
+            # being cleared; a sweep that fails reports its own reason to
+            # stderr inside `prune_stale_temps`.
+            sys.stderr.write(f"[hoghunter] stale-temp sweep removed {swept} file(s)\n")
+            sys.stderr.flush()
     except Exception:  # noqa: BLE001 -- housekeeping must never stop the tick
         pass
 
