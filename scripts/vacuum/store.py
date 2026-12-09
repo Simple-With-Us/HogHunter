@@ -4,6 +4,7 @@ import json
 import os
 import re
 import stat
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -170,7 +171,11 @@ class VacuumStore:
 
     def publish_status(self, payload: dict[str, Any]) -> None:
         payload["updated_at"] = time.time()
-        self._atomic_write(self.status_path, payload)
+        # Under the store lock, like every other write, so the stale-temp
+        # sweep (which holds the lock) can never remove this write's
+        # temporary file between its write and its rename.
+        with self._store_lock():
+            self._atomic_write(self.status_path, payload)
 
     def load_status(self) -> dict[str, Any]:
         if not self.status_path.is_file():
@@ -189,7 +194,10 @@ class VacuumStore:
             return {}
 
     def save_alert_state(self, state: dict[str, Any]) -> None:
-        self._atomic_write(self.alert_state_path, state)
+        # Under the store lock, for the same reason as `publish_status`:
+        # the alert thread writes this concurrently with a tick's sweep.
+        with self._store_lock():
+            self._atomic_write(self.alert_state_path, state)
 
     def save_step_toggles(self, steps: dict[str, bool]) -> None:
         cfg_path = self.config_path
@@ -246,14 +254,19 @@ class VacuumStore:
         `max_age_seconds`.  The age is read from `now`, the real clock by
         default, since it is compared with the files' own times.
 
-        It holds the store lock while it looks and removes, so no locked write
-        can be between its temporary file and its rename.  `publish_status`
-        and `save_alert_state` write without the lock, and the age keeps them
-        safe: a write takes milliseconds.  A lock that stays busy means no
-        sweep this time, and the next tick tries again.  It never raises,
-        because housekeeping must never stop a tick, and it logs nothing.
+        It holds the store lock while it looks and removes, and every write
+        of the store — `publish_status` and `save_alert_state` included —
+        takes the same lock, so no write can be between its temporary file
+        and its rename while the sweep looks.  A lock that stays busy means
+        no sweep this time, and the next tick tries again.  It never raises,
+        because housekeeping must never stop a tick, but a failure is not
+        silent: the first failure reason goes to stderr, the way
+        `maintain._wedge_banner` records its outcome, so a sweep that has
+        stopped working is diagnosable instead of invisible.  The caller
+        logs how many were removed.
         """
         removed = 0
+        failure: str | None = None
         try:
             cutoff = now() - float(max_age_seconds)
             with self._store_lock():
@@ -266,10 +279,20 @@ class VacuumStore:
                         if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
                             os.unlink(path)
                             removed += 1
-                    except OSError:
+                    except OSError as exc:
+                        if failure is None:
+                            failure = f"{type(exc).__name__}: {exc}"
                         continue
-        except Exception:  # noqa: BLE001 -- a failed sweep must never stop the tick
-            pass
+        except Exception as exc:  # noqa: BLE001 -- a failed sweep must never stop the tick
+            failure = f"{type(exc).__name__}: {exc}"
+        if failure is not None:
+            try:
+                sys.stderr.write(
+                    f"[hoghunter] stale-temp sweep removed {removed} file(s) before failing: {failure}\n"
+                )
+                sys.stderr.flush()
+            except Exception:  # noqa: BLE001 -- reporting must never stop the tick either
+                pass
         return removed
 
     @contextmanager
