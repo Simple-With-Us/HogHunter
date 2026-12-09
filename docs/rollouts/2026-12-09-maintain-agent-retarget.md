@@ -35,10 +35,86 @@ This changes a background job on the owner's Mac, so nothing here has run there.
 
 **A. Managed checkout (HH-276).**
 
-1. Create a checkout that stays on `main`, outside the owner's integration tree, such as `~/apps/lanes/_managed/hoghunter/maintain-runtime`, detached at `origin/main`.  Settle how it is kept current before relying on it.  The AFC runtime under `~/apps/lanes/_managed/fleet/` is the model.
-2. From that checkout: `python3 scripts/robotic-vacuum-retarget.py --repo <checkout> --dry-run`, then the same command without `--dry-run`.  Keep the backup path it prints.
+1. From the exact reviewed main revision containing the updater, use
+   `python3 scripts/maintain-runtime.py --stage <full-reviewed-main-sha>`.
+   It stages a separate runtime at `~/apps/lanes/_managed/hoghunter/maintain-runtime` and prints the launcher path.  Verify the staged commit; this command neither edits the integration checkout nor loads a job.
+2. From the same reviewed source, run
+   `python3 scripts/robotic-vacuum-retarget.py --repo "$HOME/apps/lanes/_managed/hoghunter/maintain-runtime" --dry-run`.
+   Compare the old and new paths before running without `--dry-run`.  Keep the backup path it prints.
 3. The shims in `scripts/shims/` find the repository through `HOGHUNTER_REPO`, or `~/Code/HogHunter` when it is unset.  Check whether anything still calls them, and set the variable where it does.
-4. Proof: after the bootstrap tick, wait for the next interval tick.  It counts when `launchctl print` names the managed path, the log shows that tick finished with exit 0, the checkout is at the `main` commit, and the HH-274 sweep of stale temp files (`prune_stale_temps`) has run, so the leftover `partial-run.json.*.tmp` files are gone.
+4. Proof: after the bootstrap tick, wait for the next interval tick.  It counts when `launchctl print` names the managed path, the log shows that tick finished with exit 0, the managed `current.json` receipt and activation log name the expected `main` commit, and the HH-274 sweep of stale temp files (`prune_stale_temps`) has run, so the leftover `partial-run.json.*.tmp` files are gone.
 5. Rollback: `python3 scripts/robotic-vacuum-retarget.py --rollback <backup dir>`.
 
 **B. Switch the integration tree.**  `git -C ~/Code/HogHunter switch main`.  code-main-keeper then keeps it current.  This needs no script, but it breaks again whenever someone leaves the tree on a branch.
+
+
+### Automatic updates
+
+The existing 300-second LaunchAgent runs the managed launcher instead of
+the integration checkout.  Each tick reads the public Hog Hunter
+`refs/heads/main` with a bounded unauthenticated fetch.  The first stage
+requires an exact expected main SHA.  Subsequent ticks accept only commits
+that descend from the active revision.  The managed bare Git store is private,
+and no credentials, hooks, user Git configuration, working branches, or
+second LaunchAgent are needed.
+
+The launcher stages a content-addressed snapshot of `scripts/` and `config/`.
+It rejects bad archive paths and links, requires the scheduler and policy
+files, checks Python syntax, and probes the scheduler’s `--help` and the
+updater payload with an isolated home before changing the pointer.  These
+probes return before the Maintain store opens; they are not scheduler ticks. 
+The atomically replaced pointer affects only
+the next exec: a running tick keeps the same physical script and helper files.
+If the network, ancestry, staging, or preflight fails, the last known good
+revision still runs on that tick.  No update rewrites a working checkout, and
+no tick is retried after exec as the first attempt may already have done work.
+
+The installed launcher conducts one bounded fetch and retains sole
+authority to activate a validated receipt and dispatch cleanup.  If main
+moved, it starts the active revision’s updateable `maintain-runtime.py` as a
+bounded planner for that exact fetched commit; that planner uses the same
+local Git objects without another fetch.  The planner cannot start
+cleanup or activate a revision through its protocol; it reports a staged
+candidate, which the stable launcher checks against fetched main and then
+activates.  Startup probes require a versioned response to a fresh challenge;
+an empty module, no-op, or bare success is not a passing probe.  The
+launcher accepts at most 1 KiB of protocol stdout, with a fixed deadline
+and no stderr forwarding.  A flood, hang or bad response is not
+activated; the child process group is stopped and the leader is reaped.
+
+A missing, broken, or malformed planner cannot stop maintenance or strand
+future fixes.  The stable launcher stages the verified tip itself after
+a failed plan, an explicit deferral, or a stale response.  It does not
+repeat the fetch.  If the stable path also fails before dispatch, the
+verified baseline still gets one run.  Best-effort launcher diagnostics
+include what advanced or why staging was deferred; a full log disk
+cannot prevent scheduler dispatch.  Cleanup is exec’d exactly once, outside
+the fallback; a scheduler failure after activation is never interpreted as
+permission to repeat cleanup or automatically reverse the active release.
+The installed bootstrap is a reviewed deployment artifact.  If that stable
+code itself needs replacing, stage a fresh managed root from reviewed main
+and use the same retarget procedure and backup to switch it; never rewrite a
+running launcher in place.  Changes to the planner ABI must keep the installed
+bootstrap’s challenge and planner protocol compatible until that switch;
+an incompatible planner is not activated.
+
+The source accepted here is the repository’s protected main tip, not a second
+independent review channel.  The required macOS CI job runs the updater and
+retarget fixtures as well as the separate release-safety job.
+
+A merge that leaves both source trees unchanged advances the main receipt
+without staging another copy or rerunning probes.  New archives are limited
+to 12 MiB and staging will not deliberately consume the final 256 MiB of
+free disk space; the deferred update log names the candidate and reason. 
+The updater does not delete older trees, because existing script references
+or recovery work may still use them.  This is a free-space guard, not a fixed
+release count that stops future updates on a healthy disk.  An ordinary tick
+after rollout is the runtime receipt; a green fixture or activation message
+alone is not.
+
+Rollback of the **retarget** means a failed switch can restore the previous
+plist and loaded job instead of silently leaving cleanup disabled.  It does
+not revert `main` or change the working checkout.  For a failed code release,
+land its fix or revert on `main` so the next validated descendant advances
+normally; use the documented retarget rollback if the scheduler itself needs
+to return to the prior job before then.
