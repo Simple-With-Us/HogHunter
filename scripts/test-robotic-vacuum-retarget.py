@@ -314,6 +314,27 @@ class RetargetTests(unittest.TestCase):
         self.assert_old_job_running()
         self.assertIn("bootstrap", self.verbs())
 
+    def test_persistent_write_failure_reloads_the_intact_plist_without_writing(self):
+        writes = []
+
+        def always_fails(path, payload):
+            writes.append(path)
+            raise OSError(28, "No space left on device")
+
+        real_open = open
+
+        def no_plain_writes(path, mode="r", *args, **kwargs):
+            if path == self.dest and "w" in mode:
+                raise AssertionError("the live plist must never be opened for a plain write")
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch.object(retarget, "write_atomically", always_fails), mock.patch(
+            "builtins.open", no_plain_writes
+        ):
+            self.assertEqual(self.run_main("--repo", self.new_repo), 3)
+        self.assertEqual(len(writes), 1)
+        self.assert_old_job_running()
+
     def test_bootstrap_timeout_before_loading_restores_the_old_job(self):
         def rule(real, args):
             if args[0] == "bootstrap" and self.dest_names_new():

@@ -230,19 +230,20 @@ def put_back(raw, script, loaded):
     """
     try:
         state, _, output = query()
-        if on_disk() == raw:
+        intact = on_disk() == raw
+        if intact:
             if loaded and state == LOADED and script in output:
                 return "The previous job is in place, unchanged."
             if not loaded and state == NOT_LOADED:
                 return "The previous plist is in place and, as before, not loaded."
         if state != NOT_LOADED:
             run_launchctl("bootout", service())
-        try:
-            write_atomically(plist_dest(), raw)
-        except Exception:
+        if not intact:
+            # Only ever an atomic replace:  a plain write that fails partway
+            # would truncate the live plist.  When the prior bytes are
+            # already on disk nothing is written at all.
             try:
-                with open(plist_dest(), "wb") as handle:
-                    handle.write(raw)
+                write_atomically(plist_dest(), raw)
             except Exception as exc:
                 return "Could not write the previous plist back (%s); the copy in the backup is intact." % (
                     exc.__class__.__name__,
