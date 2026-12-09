@@ -35,10 +35,49 @@ This changes a background job on the owner's Mac, so nothing here has run there.
 
 **A. Managed checkout (HH-276).**
 
-1. Create a checkout that stays on `main`, outside the owner's integration tree, such as `~/apps/lanes/_managed/hoghunter/maintain-runtime`, detached at `origin/main`.  Settle how it is kept current before relying on it.  The AFC runtime under `~/apps/lanes/_managed/fleet/` is the model.
-2. From that checkout: `python3 scripts/robotic-vacuum-retarget.py --repo <checkout> --dry-run`, then the same command without `--dry-run`.  Keep the backup path it prints.
+1. From the exact reviewed main revision containing the updater, use
+   `python3 scripts/maintain-runtime.py --stage <full-reviewed-main-sha>`.
+   It stages a separate runtime at `~/apps/lanes/_managed/hoghunter/maintain-runtime` and prints the launcher path.  Verify the staged commit; this command neither edits the integration checkout nor loads a job.
+2. From the same reviewed source, run
+   `python3 scripts/robotic-vacuum-retarget.py --repo "$HOME/apps/lanes/_managed/hoghunter/maintain-runtime" --dry-run`.
+   Compare the old and new paths before running without `--dry-run`.  Keep the backup path it prints.
 3. The shims in `scripts/shims/` find the repository through `HOGHUNTER_REPO`, or `~/Code/HogHunter` when it is unset.  Check whether anything still calls them, and set the variable where it does.
-4. Proof: after the bootstrap tick, wait for the next interval tick.  It counts when `launchctl print` names the managed path, the log shows that tick finished with exit 0, the checkout is at the `main` commit, and the HH-274 sweep of stale temp files (`prune_stale_temps`) has run, so the leftover `partial-run.json.*.tmp` files are gone.
+4. Proof: after the bootstrap tick, wait for the next interval tick.  It counts when `launchctl print` names the managed path, the log shows that tick finished with exit 0, the managed `current` symlink and activation log name the expected `main` commit, and the HH-274 sweep of stale temp files (`prune_stale_temps`) has run, so the leftover `partial-run.json.*.tmp` files are gone.
 5. Rollback: `python3 scripts/robotic-vacuum-retarget.py --rollback <backup dir>`.
 
 **B. Switch the integration tree.**  `git -C ~/Code/HogHunter switch main`.  code-main-keeper then keeps it current.  This needs no script, but it breaks again whenever someone leaves the tree on a branch.
+
+
+### Automatic updates
+
+The existing 300-second LaunchAgent runs the managed launcher instead of
+the integration checkout.  Each tick reads the public Hog Hunter
+`refs/heads/main` with a bounded unauthenticated fetch.  The first stage
+requires an exact expected main SHA.  Subsequent ticks accept only commits
+that descend from the active revision.  The managed bare Git store is private,
+and no credentials, hooks, user Git configuration, working branches, or
+second LaunchAgent are needed.
+
+The launcher stages `scripts/` and `config/` under the candidate commit.
+It rejects bad archive paths and links, requires the scheduler and policy
+files, checks Python syntax, and probes `--help` with an isolated home before
+changing the pointer.  That probe returns before the Maintain store opens;
+it is not a scheduler tick.  The atomically replaced pointer affects only
+the next exec: a running tick keeps the same physical script and helper files.
+If the network, ancestry, staging, or preflight fails, the last known good
+revision still runs on that tick.  No update rewrites a working checkout, and
+no tick is retried after exec as the first attempt may already have done work.
+
+The launcher is the stable, reviewed bootstrap, separate from the app and
+its automatically refreshed maintenance scripts.  Updating the bootstrap
+itself is a separate approved deployment, not a self-modifying download.
+Older revisions are retained for review or recovery and are not deleted by
+this updater.  An ordinary scheduler tick after rollout is the runtime
+receipt; a green fixture or an activation message alone is not.
+
+Rollback of the **retarget** means a failed switch can restore the previous
+plist and loaded job instead of silently leaving cleanup disabled.  It does
+not revert `main` or change the working checkout.  For a failed code release,
+land its fix or revert on `main` so the next validated descendant advances
+normally; use the documented retarget rollback if the scheduler itself needs
+to return to the prior job before then.

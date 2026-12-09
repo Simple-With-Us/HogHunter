@@ -52,6 +52,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-hoghunter-clean.py
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-robotic-vacuum.py
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-robotic-vacuum-retarget.py
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-maintain-runtime.py
 
       - name: Server status Python tests
         run: |
