@@ -2,9 +2,25 @@
 
 # Hog Hunter
 
-A Mac menu bar utility that names the processes and apps eating CPU and memory right now, over the past hour, and over the past 24 hours.  Quit a hog from the list after a confirm.  It also shows what is using your disk and your network, and it can clean reclaimable disk clutter.
+Hog Hunter names the processes and apps using CPU, memory, and disk on your Mac.  Compare current activity with captured history, review reclaimable storage before cleaning, and check a configured server or use the iPhone companion.
 
 The Mac app is a direct download: grab the latest signed, notarized build (DMG or ZIP) from [GitHub Releases](https://github.com/Simple-With-Us/HogHunter/releases).  Installed copies keep themselves current - a release is published on every merge to `main`, and the app checks hourly and installs the update while it is idle (Sparkle 2; see `docs/AUTO-UPDATE.md`).  The iPhone companion has TestFlight builds.  Neither is on the App Store.
+
+## Screenshots
+
+[HogHunter product page](https://simplewithus.com/hoghunter/) for platform availability and more context.
+
+<img src="https://raw.githubusercontent.com/Simple-With-Us/Simple-With-Us/80606665506490320bd66b50dd3ef053a13632b2/assets/screenshots/hoghunter/overview-ios.webp" width="250" alt="HogHunter iPhone Overview with sample Mac usage and server status">
+
+Overview brings Mac activity and configured server alerts together.
+
+<img src="https://raw.githubusercontent.com/Simple-With-Us/Simple-With-Us/80606665506490320bd66b50dd3ef053a13632b2/assets/screenshots/hoghunter/server-activity-ios.webp" width="250" alt="HogHunter iPhone Server Activity page with CPU, memory, and swap charts">
+
+Inspect CPU, memory, and swap on a configured server.
+
+<img src="https://raw.githubusercontent.com/Simple-With-Us/Simple-With-Us/80606665506490320bd66b50dd3ef053a13632b2/assets/screenshots/hoghunter/upkeep-ios.webp" width="250" alt="HogHunter iPhone Upkeep page with sample disk cleaner results">
+
+Review reclaimable Mac clutter and cleanup options from iPhone.
 
 ## What it shows
 
