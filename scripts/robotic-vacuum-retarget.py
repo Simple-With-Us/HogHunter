@@ -20,9 +20,11 @@ What a retarget does:
   about the loaded job and a manifest, before it touches anything;
 - waits until no tick is running, so a bootout never stops a tick halfway;
 - boots the old job out, writes the new plist atomically, and boots it in;
-- if the bootstrap fails, or the loaded job does not name the new script,
-  puts the backed-up plist back and boots it in again, so the old path keeps
-  running;
+- if anything after the bootout fails, an error launchctl returns or an
+  exception (a failed write, a launchctl timeout), it reads the job's real
+  state and puts the backed-up plist back, loaded as it was, so the old path
+  keeps running.  An ambiguous launchctl outcome is settled by reading the
+  state back, never by its exit code alone;
 - never touches the legacy `com.jay.*` labels, any other job, or any setting.
 
 A rollback puts the backed-up plist back byte for byte under the same label
@@ -111,25 +113,38 @@ def launchctl(*args):
     )
 
 
-def loaded_state():
-    """(loaded, running, print output) for the job."""
-    result = launchctl("print", service())
+def run_launchctl(*args):
+    """The exit code, or None when the outcome is unknown (timeout, OS error)."""
+    try:
+        return launchctl(*args).returncode
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+LOADED, NOT_LOADED, UNKNOWN = "loaded", "not loaded", "unknown"
+
+
+def query():
+    """(state, running, print output).  A print that times out is UNKNOWN."""
+    try:
+        result = launchctl("print", service())
+    except (subprocess.TimeoutExpired, OSError):
+        return UNKNOWN, False, ""
     if result.returncode != 0:
-        return False, False, ""
-    running = False
-    for line in result.stdout.splitlines():
-        if line.strip() == "state = running":
-            running = True
-            break
-    return True, running, result.stdout
+        return NOT_LOADED, False, ""
+    running = any(line.strip() == "state = running" for line in result.stdout.splitlines())
+    return LOADED, running, result.stdout
 
 
 def wait_until_idle(wait_seconds):
+    """Whether the job is loaded, once no tick is running.  Changes nothing."""
     deadline = time.monotonic() + wait_seconds
     while True:
-        loaded, running, _ = loaded_state()
+        state, running, _ = query()
+        if state == UNKNOWN:
+            raise RetargetError("launchctl print did not answer; nothing was changed.")
         if not running:
-            return loaded
+            return state == LOADED
         if time.monotonic() >= deadline:
             raise RetargetError(
                 "A tick is still running after %d seconds; nothing was changed.  "
@@ -183,25 +198,104 @@ def write_atomically(path, payload):
         raise
 
 
+def on_disk():
+    try:
+        with open(plist_dest(), "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
 def bootstrap_and_check(script):
-    """Load the plist at its destination and confirm the job names `script`."""
-    result = launchctl("bootstrap", domain(), plist_dest())
-    if result.returncode != 0:
-        return "bootstrap exited %d" % result.returncode
-    loaded, _, output = loaded_state()
-    if not loaded:
-        return "the job is not loaded after bootstrap"
-    if script not in output:
-        return "the loaded job does not name %s" % script
-    return None
+    """Load the plist at its destination; None when the loaded job names `script`.
+
+    The bootstrap's exit code is not trusted either way:  the job's real
+    state is read back after it, so a bootstrap that timed out after loading
+    the job counts, and one that claimed success without loading does not.
+    """
+    code = run_launchctl("bootstrap", domain(), plist_dest())
+    state, _, output = query()
+    if state == LOADED and script in output:
+        return None
+    how = "timed out" if code is None else "exited %d" % code
+    if state == LOADED:
+        return "bootstrap %s and the loaded job does not name %s" % (how, script)
+    return "bootstrap %s and the job is %s" % (how, state)
 
 
-def bootout_if_loaded(loaded):
-    if not loaded:
-        return
-    result = launchctl("bootout", service())
-    if result.returncode != 0:
-        raise RetargetError("bootout exited %d; nothing was changed." % result.returncode)
+def put_back(raw, script, loaded):
+    """Return the job to `raw` on disk and `loaded`, checking the real state first.
+
+    Returns a sentence saying where things ended up.  Never raises.
+    """
+    try:
+        state, _, output = query()
+        if on_disk() == raw:
+            if loaded and state == LOADED and script in output:
+                return "The previous job is in place, unchanged."
+            if not loaded and state == NOT_LOADED:
+                return "The previous plist is in place and, as before, not loaded."
+        if state != NOT_LOADED:
+            run_launchctl("bootout", service())
+        try:
+            write_atomically(plist_dest(), raw)
+        except Exception:
+            try:
+                with open(plist_dest(), "wb") as handle:
+                    handle.write(raw)
+            except Exception as exc:
+                return "Could not write the previous plist back (%s); the copy in the backup is intact." % (
+                    exc.__class__.__name__,
+                )
+        if not loaded:
+            return "The previous plist is back and, as before, not loaded."
+        problem = bootstrap_and_check(script)
+        if problem is None:
+            return "The previous plist is back and loaded."
+        return "The previous plist is back on disk but did not load (%s).  Load it with: launchctl bootstrap %s %s" % (
+            problem,
+            domain(),
+            plist_dest(),
+        )
+    except BaseException as exc:  # the report must still reach the person
+        return "Putting the previous job back stopped (%s); the copy in the backup is intact." % (
+            exc.__class__.__name__,
+        )
+
+
+def describe(exc):
+    if isinstance(exc, RetargetError):
+        return str(exc)
+    text = str(exc)
+    return exc.__class__.__name__ + (": " + text if text else "")
+
+
+def switch(target_raw, target_script, prior_raw, prior_script, loaded):
+    """Move the job from the prior plist to the target one, or put the prior back.
+
+    Everything after the first change runs inside one guard:  any failure,
+    an error a call returns or an exception it raises, ends in put_back()
+    to the prior bytes and loaded state, which reads the real state first.
+    """
+    try:
+        if loaded:
+            code = run_launchctl("bootout", service())
+            if code != 0:
+                state, _, _ = query()
+                if state != NOT_LOADED:
+                    raise RetargetError(
+                        "bootout %s and the job is %s"
+                        % ("timed out" if code is None else "exited %d" % code, state)
+                    )
+        write_atomically(plist_dest(), target_raw)
+        if not loaded:
+            return None
+        problem = bootstrap_and_check(target_script)
+        if problem is not None:
+            raise RetargetError(problem)
+        return None
+    except BaseException as exc:
+        return "%s.  %s" % (describe(exc), put_back(prior_raw, prior_script, loaded))
 
 
 def make_backup_dir():
@@ -239,18 +333,20 @@ def retarget(repo, dry_run, wait_seconds):
         print("Dry run: nothing changed.")
         return 0
 
-    loaded_before, _, print_before = loaded_state()
+    state_before, _, print_before = query()
+    if state_before == UNKNOWN:
+        raise RetargetError("launchctl print did not answer; nothing was changed.")
     backup = make_backup_dir()
     with open(os.path.join(backup, "active.plist"), "wb") as handle:
         handle.write(raw)
     with open(os.path.join(backup, "loaded.txt"), "w") as handle:
-        handle.write(print_before if loaded_before else "not loaded\n")
+        handle.write(print_before if state_before == LOADED else "not loaded\n")
     manifest = {
         "label": LABEL,
         "dest": plist_dest(),
         "old_script": old_script,
         "new_script": new_script,
-        "was_loaded": loaded_before,
+        "was_loaded": state_before == LOADED,
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
     }
     with open(os.path.join(backup, "manifest.json"), "w") as handle:
@@ -259,36 +355,15 @@ def retarget(repo, dry_run, wait_seconds):
     print("Backup:     %s" % backup)
 
     loaded = wait_until_idle(wait_seconds)
-    bootout_if_loaded(loaded)
-    write_atomically(plist_dest(), new_raw)
-    if not loaded:
-        # A job someone unloaded stays unloaded; the plist names the new
-        # checkout for whenever it is loaded again.
-        print("Retargeted the plist.  The job was not loaded, so it is still not loaded.")
-        print("Rollback:   %s --rollback %s" % (sys.argv[0], backup))
-        return 0
-    problem = bootstrap_and_check(new_script)
-    if problem is None:
+    failure = switch(new_raw, new_script, raw, old_script, loaded)
+    if failure is not None:
+        raise RetargetError("The retarget did not complete: %s  Backup kept in %s." % (failure, backup))
+    if loaded:
         print("Retargeted.  The bootstrap starts one ordinary scheduler tick now (RunAtLoad).")
-        print("Rollback:   %s --rollback %s" % (sys.argv[0], backup))
-        return 0
-
-    # Put the old job back exactly as it was.  The bootout only matters when
-    # the new job loaded but named the wrong script; it fails harmlessly when
-    # nothing is loaded.
-    launchctl("bootout", service())
-    write_atomically(plist_dest(), raw)
-    restored = bootstrap_and_check(old_script)
-    if restored is None:
-        raise RetargetError(
-            "The new job did not load (%s).  The old plist is back and loaded; backup kept in %s."
-            % (problem, backup)
-        )
-    raise RetargetError(
-        "The new job did not load (%s), and reloading the old plist failed too (%s).  "
-        "The old plist is back on disk; load it with: launchctl bootstrap %s %s"
-        % (problem, restored, domain(), plist_dest())
-    )
+    else:
+        print("Retargeted the plist.  The job was not loaded, so it is still not loaded.")
+    print("Rollback:   %s --rollback %s" % (sys.argv[0], backup))
+    return 0
 
 
 def rollback(backup, dry_run, wait_seconds):
@@ -301,26 +376,44 @@ def rollback(backup, dry_run, wait_seconds):
     if manifest.get("label") != LABEL:
         raise RetargetError("%s belongs to another job." % backup)
     with open(saved_path, "rb") as handle:
-        raw = handle.read()
+        saved = handle.read()
     old_script = manifest["old_script"]
+    current_raw, current = read_active()
+    current_script = current["ProgramArguments"][1]
     print("Job:        %s" % LABEL)
     print("Restore:    %s" % old_script)
     if dry_run:
         print("Dry run: nothing changed.")
         return 0
     loaded = wait_until_idle(wait_seconds)
-    bootout_if_loaded(loaded)
-    write_atomically(plist_dest(), raw)
-    if not manifest.get("was_loaded"):
-        print("Restored the plist; it was not loaded before, so it is not loaded now.")
-        return 0
-    problem = bootstrap_and_check(old_script)
-    if problem is not None:
+    want_loaded = bool(manifest.get("was_loaded"))
+    if loaded and not want_loaded:
         raise RetargetError(
-            "The restored plist is in place but did not load (%s).  Load it with: launchctl bootstrap %s %s"
-            % (problem, domain(), plist_dest())
+            "The job was not loaded when the backup was taken but is loaded now; nothing was changed.  "
+            "Unload it first if that is what you want."
         )
-    print("Rolled back.  The bootstrap starts one ordinary scheduler tick now (RunAtLoad).")
+    if want_loaded and not loaded:
+        # Load the restored plist even though the current one is not loaded:
+        # the backup says the job ran.  A failure leaves the current plist
+        # back on disk, unloaded, as it was.
+        try:
+            write_atomically(plist_dest(), saved)
+            problem = bootstrap_and_check(old_script)
+            if problem is not None:
+                raise RetargetError(problem)
+        except BaseException as exc:
+            raise RetargetError(
+                "The rollback did not complete: %s.  %s"
+                % (describe(exc), put_back(current_raw, current_script, False))
+            )
+    else:
+        failure = switch(saved, old_script, current_raw, current_script, loaded)
+        if failure is not None:
+            raise RetargetError("The rollback did not complete: %s" % failure)
+    if want_loaded:
+        print("Rolled back.  The bootstrap starts one ordinary scheduler tick now (RunAtLoad).")
+    else:
+        print("Restored the plist; it was not loaded before, so it is not loaded now.")
     return 0
 
 

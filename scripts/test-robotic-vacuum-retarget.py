@@ -277,6 +277,128 @@ class RetargetTests(unittest.TestCase):
         self.assertEqual(self.verbs(), [])
         self.assertFalse(os.path.exists(self.backups))
 
+    # Failures after the bootout (Jet's review of #465 at f1c1679a).
+
+    def fault(self, rule):
+        """Route launchctl through `rule(real, args)` to inject a failure."""
+        real = retarget.launchctl
+
+        def wrapped(*args):
+            return rule(real, args)
+
+        return mock.patch.object(retarget, "launchctl", wrapped)
+
+    def dest_names_new(self):
+        with open(self.dest, "rb") as f:
+            return "maintain-runtime" in plistlib.load(f)["ProgramArguments"][1]
+
+    def assert_old_job_running(self):
+        with open(self.dest, "rb") as f:
+            self.assertEqual(f.read(), self.original)
+        loaded = self.state()["loaded"]
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded["args"][1], self.old_script)
+
+    def test_write_failure_after_bootout_reloads_the_old_job(self):
+        real_write = retarget.write_atomically
+        calls = []
+
+        def failing_once(path, payload):
+            calls.append(path)
+            if len(calls) == 1:
+                raise OSError(28, "No space left on device")
+            return real_write(path, payload)
+
+        with mock.patch.object(retarget, "write_atomically", failing_once):
+            self.assertEqual(self.run_main("--repo", self.new_repo), 3)
+        self.assert_old_job_running()
+        self.assertIn("bootstrap", self.verbs())
+
+    def test_bootstrap_timeout_before_loading_restores_the_old_job(self):
+        def rule(real, args):
+            if args[0] == "bootstrap" and self.dest_names_new():
+                raise retarget.subprocess.TimeoutExpired("launchctl", 60)
+            return real(*args)
+
+        with self.fault(rule):
+            self.assertEqual(self.run_main("--repo", self.new_repo), 3)
+        self.assert_old_job_running()
+
+    def test_bootstrap_timeout_after_loading_is_read_back_as_success(self):
+        def rule(real, args):
+            result = real(*args)
+            if args[0] == "bootstrap":
+                raise retarget.subprocess.TimeoutExpired("launchctl", 60)
+            return result
+
+        with self.fault(rule):
+            self.assertEqual(self.run_main("--repo", self.new_repo), 0)
+        self.assertEqual(self.state()["loaded"]["args"][1], self.new_script)
+
+    def test_verification_timeout_restores_the_old_job(self):
+        seen = {"bootstrapped_new": False, "timed_out": False}
+
+        def rule(real, args):
+            if args[0] == "bootstrap" and self.dest_names_new():
+                seen["bootstrapped_new"] = True
+            if args[0] == "print" and seen["bootstrapped_new"] and not seen["timed_out"]:
+                seen["timed_out"] = True
+                raise retarget.subprocess.TimeoutExpired("launchctl", 60)
+            return real(*args)
+
+        with self.fault(rule):
+            self.assertEqual(self.run_main("--repo", self.new_repo), 3)
+        self.assertTrue(seen["timed_out"])
+        self.assert_old_job_running()
+
+    def test_bootout_timeout_that_did_unload_is_read_back_and_continues(self):
+        def rule(real, args):
+            result = real(*args)
+            if args[0] == "bootout":
+                raise retarget.subprocess.TimeoutExpired("launchctl", 60)
+            return result
+
+        with self.fault(rule):
+            self.assertEqual(self.run_main("--repo", self.new_repo), 0)
+        self.assertEqual(self.state()["loaded"]["args"][1], self.new_script)
+
+    def test_rollback_write_failure_keeps_the_retargeted_job(self):
+        self.assertEqual(self.run_main("--repo", self.new_repo), 0)
+        with open(self.dest, "rb") as f:
+            retargeted = f.read()
+        backup = self.only_backup()
+        real_write = retarget.write_atomically
+        calls = []
+
+        def failing_once(path, payload):
+            calls.append(path)
+            if len(calls) == 1:
+                raise OSError(5, "Input/output error")
+            return real_write(path, payload)
+
+        with mock.patch.object(retarget, "write_atomically", failing_once):
+            self.assertEqual(self.run_main("--rollback", backup), 3)
+        with open(self.dest, "rb") as f:
+            self.assertEqual(f.read(), retargeted)
+        self.assertEqual(self.state()["loaded"]["args"][1], self.new_script)
+
+    def test_rollback_bootstrap_timeout_keeps_the_retargeted_job(self):
+        self.assertEqual(self.run_main("--repo", self.new_repo), 0)
+        with open(self.dest, "rb") as f:
+            retargeted = f.read()
+        backup = self.only_backup()
+
+        def rule(real, args):
+            if args[0] == "bootstrap" and not self.dest_names_new():
+                raise retarget.subprocess.TimeoutExpired("launchctl", 60)
+            return real(*args)
+
+        with self.fault(rule):
+            self.assertEqual(self.run_main("--rollback", backup), 3)
+        with open(self.dest, "rb") as f:
+            self.assertEqual(f.read(), retargeted)
+        self.assertEqual(self.state()["loaded"]["args"][1], self.new_script)
+
     def test_an_unloaded_job_stays_unloaded(self):
         self.write_state(loaded=None)
         self.assertEqual(self.run_main("--repo", self.new_repo), 0)
