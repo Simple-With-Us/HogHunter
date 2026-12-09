@@ -25,6 +25,10 @@ The Mac's Maintain LaunchAgent, `com.simplewithus.hoghunter.robotic-vacuum`, run
 
 The plist keeps `RunAtLoad`, so the bootstrap starts one scheduler tick at once.  That tick is the same one launchd starts every 300 seconds: it runs at most one cadence, and only one that is already due (`scripts/vacuum/scheduler.py`).  It changes nothing that the next ordinary tick would not.  Turning `RunAtLoad` off would change the steady state after every reboot, so it stays.  Proof that the new checkout runs comes from the interval tick after it.
 
+### The housekeeper lock
+
+Checking that no tick is running and booting the job out are two separate `launchctl` calls, so an interval tick could start between them (Kody on #465).  The script therefore holds the same housekeeper lock the ticks take (`~/.claude-disk-janitor/.housekeeper.lock`, through `scripts/vacuum/lock.py`) from before the idle check until the switch ends, rollback included.  A tick that starts in that window finds the lock held and steps aside instead of cleaning, records no run and tries again at the next interval.  So the bootout can only stop a tick that is not cleaning.  The bootstrap's `RunAtLoad` tick steps aside the same way when it starts before the lock is released.  If a cleaning run holds the lock for longer than `--wait-seconds`, nothing changes.
+
 ## Running it (waits for the owner)
 
 This changes a background job on the owner's Mac, so nothing here has run there.  The owner chooses one route:

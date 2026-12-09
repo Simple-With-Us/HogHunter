@@ -117,8 +117,10 @@ class RetargetTests(unittest.TestCase):
                 "HH_RETARGET_BACKUP_ROOT": self.backups,
                 "HH_RETARGET_UID": "501",
                 "FAKE_LAUNCHCTL_STATE": self.state_path,
+                "HH_RETARGET_LOCK": os.path.join(self.tmp, "janitor", ".housekeeper.lock"),
             },
         )
+        self.lock_path = os.path.join(self.tmp, "janitor", ".housekeeper.lock")
         self.env.start()
         self.poll = mock.patch.object(retarget, "POLL_SECONDS", 0)
         self.poll.start()
@@ -419,6 +421,54 @@ class RetargetTests(unittest.TestCase):
         with open(self.dest, "rb") as f:
             self.assertEqual(f.read(), retargeted)
         self.assertEqual(self.state()["loaded"]["args"][1], self.new_script)
+
+    # The housekeeper lock (Kody on #465):  a tick that starts between the
+    # idle check and the bootout must find the lock held and step aside.
+
+    def test_the_lock_is_held_across_the_bootout_and_released_after(self):
+        held_at = {}
+
+        def rule(real, args):
+            held_at.setdefault(args[0], os.path.isdir(self.lock_path))
+            return real(*args)
+
+        with self.fault(rule):
+            self.assertEqual(self.run_main("--repo", self.new_repo), 0)
+        self.assertTrue(held_at["bootout"])
+        self.assertTrue(held_at["bootstrap"])
+        self.assertFalse(os.path.exists(self.lock_path))
+
+    def test_rollback_holds_the_lock_too(self):
+        self.assertEqual(self.run_main("--repo", self.new_repo), 0)
+        backup = self.only_backup()
+        held = []
+
+        def rule(real, args):
+            if args[0] == "bootout":
+                held.append(os.path.isdir(self.lock_path))
+            return real(*args)
+
+        with self.fault(rule):
+            self.assertEqual(self.run_main("--rollback", backup), 0)
+        self.assertEqual(held, [True])
+        self.assertFalse(os.path.exists(self.lock_path))
+
+    def test_a_held_lock_changes_nothing(self):
+        sys.path.insert(0, HERE)
+        from vacuum.lock import HousekeeperLock
+
+        peer = HousekeeperLock(retarget.Path(self.lock_path))
+        peer.__enter__()
+        try:
+            # The peer's re-entrancy marker would let this process walk in.
+            os.environ.pop("HOUSEKEEPER_LOCK_OWNER", None)
+            self.assertEqual(self.run_main("--repo", self.new_repo, "--wait-seconds", "0"), 3)
+        finally:
+            os.environ["HOUSEKEEPER_LOCK_OWNER"] = "1"
+            peer.__exit__(None, None, None)
+        with open(self.dest, "rb") as f:
+            self.assertEqual(f.read(), self.original)
+        self.assertNotIn("bootout", self.verbs())
 
     def test_an_unloaded_job_stays_unloaded(self):
         self.write_state(loaded=None)

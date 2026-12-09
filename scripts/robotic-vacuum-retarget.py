@@ -46,6 +46,7 @@ from a test.
 """
 
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -55,6 +56,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 LABEL = "com.simplewithus.hoghunter.robotic-vacuum"
 SCRIPT_TAIL = os.path.join("scripts", "robotic-vacuum.py")
@@ -134,6 +136,45 @@ def query():
         return NOT_LOADED, False, ""
     running = any(line.strip() == "state = running" for line in result.stdout.splitlines())
     return LOADED, running, result.stdout
+
+
+DEFAULT_LOCK = "~/.claude-disk-janitor/.housekeeper.lock"
+
+
+@contextlib.contextmanager
+def housekeeper_lock(wait_seconds):
+    """Hold the housekeeper lock the ticks take, for the whole switch.
+
+    Checking that no tick is running and booting the job out are two
+    separate calls, so an interval tick can start between them (Kody on
+    #465).  With the lock held, such a tick steps aside instead of cleaning,
+    records no run and tries again at the next interval, so the bootout can
+    only stop a tick that is not cleaning.  The bootstrap's RunAtLoad tick
+    steps aside the same way when it starts before the lock is released.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from vacuum.lock import HousekeeperLock, LockHeld
+
+    path = Path(os.path.expanduser(os.environ.get("HH_RETARGET_LOCK", DEFAULT_LOCK)))
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        lock = HousekeeperLock(path)
+        try:
+            lock.__enter__()
+            break
+        except (LockHeld, TimeoutError):
+            if time.monotonic() >= deadline:
+                raise RetargetError(
+                    "The housekeeper lock stayed held for %d seconds; nothing was changed.  "
+                    "Run again once the cleaning run ends." % wait_seconds
+                )
+            time.sleep(POLL_SECONDS)
+    try:
+        yield
+    finally:
+        lock.__exit__(None, None, None)
 
 
 def wait_until_idle(wait_seconds):
@@ -355,8 +396,9 @@ def retarget(repo, dry_run, wait_seconds):
         handle.write("\n")
     print("Backup:     %s" % backup)
 
-    loaded = wait_until_idle(wait_seconds)
-    failure = switch(new_raw, new_script, raw, old_script, loaded)
+    with housekeeper_lock(wait_seconds):
+        loaded = wait_until_idle(wait_seconds)
+        failure = switch(new_raw, new_script, raw, old_script, loaded)
     if failure is not None:
         raise RetargetError("The retarget did not complete: %s  Backup kept in %s." % (failure, backup))
     if loaded:
@@ -386,31 +428,32 @@ def rollback(backup, dry_run, wait_seconds):
     if dry_run:
         print("Dry run: nothing changed.")
         return 0
-    loaded = wait_until_idle(wait_seconds)
-    want_loaded = bool(manifest.get("was_loaded"))
-    if loaded and not want_loaded:
-        raise RetargetError(
-            "The job was not loaded when the backup was taken but is loaded now; nothing was changed.  "
-            "Unload it first if that is what you want."
-        )
-    if want_loaded and not loaded:
-        # Load the restored plist even though the current one is not loaded:
-        # the backup says the job ran.  A failure leaves the current plist
-        # back on disk, unloaded, as it was.
-        try:
-            write_atomically(plist_dest(), saved)
-            problem = bootstrap_and_check(old_script)
-            if problem is not None:
-                raise RetargetError(problem)
-        except BaseException as exc:
+    with housekeeper_lock(wait_seconds):
+        loaded = wait_until_idle(wait_seconds)
+        want_loaded = bool(manifest.get("was_loaded"))
+        if loaded and not want_loaded:
             raise RetargetError(
-                "The rollback did not complete: %s.  %s"
-                % (describe(exc), put_back(current_raw, current_script, False))
+                "The job was not loaded when the backup was taken but is loaded now; nothing was changed.  "
+                "Unload it first if that is what you want."
             )
-    else:
-        failure = switch(saved, old_script, current_raw, current_script, loaded)
-        if failure is not None:
-            raise RetargetError("The rollback did not complete: %s" % failure)
+        if want_loaded and not loaded:
+            # Load the restored plist even though the current one is not loaded:
+            # the backup says the job ran.  A failure leaves the current plist
+            # back on disk, unloaded, as it was.
+            try:
+                write_atomically(plist_dest(), saved)
+                problem = bootstrap_and_check(old_script)
+                if problem is not None:
+                    raise RetargetError(problem)
+            except BaseException as exc:
+                raise RetargetError(
+                    "The rollback did not complete: %s.  %s"
+                    % (describe(exc), put_back(current_raw, current_script, False))
+                )
+        else:
+            failure = switch(saved, old_script, current_raw, current_script, loaded)
+            if failure is not None:
+                raise RetargetError("The rollback did not complete: %s" % failure)
     if want_loaded:
         print("Rolled back.  The bootstrap starts one ordinary scheduler tick now (RunAtLoad).")
     else:
