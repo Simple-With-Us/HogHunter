@@ -26,7 +26,7 @@ PAYLOAD = Path("scripts/maintain-runtime.py")
 MARKER = b"Hog Hunter managed Maintain runtime v1\n"
 MAX_ARCHIVE = 12 * 1024 * 1024
 MIN_FREE_BYTES = 256 * 1024 * 1024
-ABI_VERSION = 1
+ABI_VERSION = 2
 REVISION = re.compile(r"[0-9a-f]{40}\Z")
 REQUIRED = (
     LAUNCHER, PAYLOAD, Path("scripts/maintain.py"), Path("scripts/vacuum/scheduler.py"),
@@ -43,12 +43,22 @@ class UpdateDeferred(MaintainRuntimeError):
     """The payload ran correctly but could not fetch/stage safely."""
 
 
+def report(message, *, error=False):
+    # A full/unwritable launchd log must never change the scheduler outcome.
+    # Keep protocol stdout separate: an unwritable reply is a bad plan.
+    try:
+        print(message, file=sys.stderr if error else sys.stdout, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def git(args, *, timeout=15):
     # The job needs no Git credentials, personal config, hooks or location overrides.
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
-    return subprocess.run(["/usr/bin/git", "--no-replace-objects", "-c", "credential.helper=", *map(str, args)],
+    return subprocess.run(["/usr/bin/git", "--no-replace-objects", "-c", "credential.helper=",
+                           "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=10", *map(str, args)],
                           env=env, timeout=timeout, check=True, stdout=subprocess.PIPE)
 
 
@@ -184,21 +194,45 @@ def promote(root, candidate):
     atomic_bytes(root / "current.json", (json.dumps(payload) + "\n").encode())
 
 
-def update(root, *, expected=None, activate=True):
+def ensure_runtime(root):
     marker = root / "runtime-v1"
     if marker.is_symlink() or marker.read_bytes() != MARKER:
         raise MaintainRuntimeError("not a managed Maintain runtime")
     private_dir(root / "revisions")
-    with locked(root):
-        previous = active(root)
-        repo = root / "objects.git"
-        if not repo.exists():
-            git(["init", "--bare", "--template=", repo])
-        private_dir(repo)
-        prefix = ["--git-dir", repo]
+
+
+def git_dir(root):
+    repo = root / "objects.git"
+    # git init inherits launchd's umask; create the root ourselves rather
+    # than leaving it group-writable under a permissive umask.
+    private_dir(repo, create=True)
+    if not (repo / "HEAD").is_file():
+        git(["init", "--bare", "--template=", repo])
+    return ["--git-dir", repo]
+
+
+def fetched_tip(prefix, *, fetch=False):
+    if fetch:
         git([*prefix, "fetch", "--no-tags", "--no-recurse-submodules",
              UPSTREAM, "+refs/heads/main:refs/remotes/origin/main"])
-        sha = git([*prefix, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]).stdout.decode().strip()
+    return git([*prefix, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]).stdout.decode().strip()
+
+
+def refresh_main(root):
+    ensure_runtime(root)
+    with locked(root):
+        sha = fetched_tip(git_dir(root), fetch=True)
+    if not REVISION.fullmatch(sha):
+        raise MaintainRuntimeError("origin/main has no valid revision")
+    return sha
+
+
+def update(root, *, expected=None, activate=True, refreshed=False):
+    ensure_runtime(root)
+    with locked(root):
+        previous = active(root)
+        prefix = git_dir(root)
+        sha = fetched_tip(prefix, fetch=not refreshed)
         if not REVISION.fullmatch(sha) or (expected is not None and sha != expected):
             raise MaintainRuntimeError("origin/main did not match the requested reviewed revision")
         if previous is not None:
@@ -224,7 +258,7 @@ def update(root, *, expected=None, activate=True):
                 SyntaxError, ValueError, tarfile.TarError) as error:
             raise MaintainRuntimeError(f"main {sha} was not activated: {error}") from error
         if activate:
-            print("Maintain runtime activated " + sha, flush=True)
+            report("Maintain runtime activated " + sha)
         return candidate
 
 
@@ -245,7 +279,7 @@ def install(root, expected):
         raise MaintainRuntimeError("managed launcher already exists with different contents")
     update(root, expected=expected)
     atomic_bytes(dest, wrapper)
-    print("Staged launcher at " + str(dest) + "; launchd was not changed.", flush=True)
+    report("Staged launcher at " + str(dest) + "; launchd was not changed.")
 
 
 def decode_reply(raw, nonce):
@@ -257,26 +291,26 @@ def decode_reply(raw, nonce):
     return value
 
 
-def payload_reply(nonce, *, root=None):
+def payload_reply(nonce, *, root=None, expected=None):
     # Both the inert probe and actual planning use the same framed protocol.
     # The updateable payload may fetch and stage; it never promotes or runs
     # the current scheduler. Stable code owns both of those operations.
     reply = {"abi": ABI_VERSION, "nonce": nonce, "status": "probe"}
     if root is not None:
         try:
-            candidate = update(root, activate=False)
+            candidate = update(root, expected=expected, activate=False, refreshed=True)
         except (OSError, subprocess.SubprocessError, MaintainRuntimeError) as error:
-            print("Maintain payload deferred: " + str(error), file=sys.stderr, flush=True)
+            report("Maintain payload deferred: " + str(error), error=True)
             reply["status"] = "deferred"
         else:
             reply.update(status="prepared", commit=candidate.commit, tree=candidate.path.name)
     return reply
 
 
-def prepare_from_payload(root, baseline):
+def prepare_from_payload(root, baseline, tip):
     nonce = secrets.token_hex(16)
     child = subprocess.run([sys.executable, "-I", "-B", str(baseline.path / PAYLOAD),
-                            "--plan-managed", str(root), nonce],
+                            "--plan-managed", str(root), tip, nonce],
                            check=True, timeout=70, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     reply = decode_reply(child.stdout, nonce)
     if reply.get("status") == "deferred":
@@ -288,16 +322,15 @@ def prepare_from_payload(root, baseline):
             or not isinstance(tree, str) or not re.fullmatch(r"[0-9a-f]{80}", tree)):
         raise MaintainRuntimeError("updater proposed invalid revision")
     candidate = ActiveRevision(commit, root / "revisions" / tree)
-    if candidate == baseline:
-        return baseline
+    if commit != tip:
+        raise MaintainRuntimeError(f"updater proposed {commit}, but checked main is {tip}")
     with locked(root):
         if active(root) != baseline:
             raise UpdateDeferred("managed receipt changed while staging")
         repo = root / "objects.git"
         private_dir(repo)
         prefix = ["--git-dir", repo]
-        resolved = git([*prefix, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"]).stdout.decode().strip()
-        if resolved != commit:
+        if fetched_tip(prefix) != commit:
             raise MaintainRuntimeError("prepared revision is not fetched origin/main")
         git([*prefix, "merge-base", "--is-ancestor", baseline.commit, commit])
         parts = git([*prefix, "rev-parse", f"{commit}:scripts", f"{commit}:config"]).stdout.decode().split()
@@ -307,7 +340,7 @@ def prepare_from_payload(root, baseline):
             check_revision(candidate.path)
             smoke_start(candidate.path)
         promote(root, candidate)
-        print("Maintain runtime activated " + commit, flush=True)
+        report("Maintain runtime activated " + commit)
         return candidate
 
 
@@ -315,8 +348,7 @@ def still_active(root, baseline):
     try:
         return active(root) or baseline
     except Exception as error:
-        print("Maintain receipt reread failed before dispatch: " + repr(error),
-              file=sys.stderr, flush=True)
+        report("Maintain receipt reread failed before dispatch: " + repr(error), error=True)
         return baseline
 
 
@@ -325,23 +357,28 @@ def run_tick(root, argv):
     baseline = active(root)
     if baseline is None:
         raise MaintainRuntimeError("no staged scheduler to run")
+    candidate = baseline
     try:
-        candidate = prepare_from_payload(root, baseline)
-    except UpdateDeferred as error:
-        candidate = still_active(root, baseline)
-        print("Maintain update deferred: " + str(error) + "; keeping " + candidate.commit,
-              file=sys.stderr, flush=True)
+        # The stable dispatcher establishes the actual main revision. The
+        # payload cannot keep the app stale by saying "same" or "deferred".
+        # Unchanged ticks take only one fetch and no planner subprocess.
+        tip = refresh_main(root)
     except Exception as error:
-        # An ordinary preparation error, including malformed updater output
-        # or a broken updater implementation, must never prevent dispatch.
-        print("Maintain updater failed before dispatch: " + repr(error) + "; trying stable update path",
-              file=sys.stderr, flush=True)
-        try:
-            candidate = update(root)
-        except Exception as fallback_error:
-            candidate = still_active(root, baseline)
-            print("Maintain stable update deferred: " + repr(fallback_error) + "; keeping " + candidate.commit,
-                  file=sys.stderr, flush=True)
+        report("Maintain main check deferred: " + repr(error) + "; keeping " + baseline.commit,
+               error=True)
+    else:
+        if tip != baseline.commit:
+            try:
+                candidate = prepare_from_payload(root, baseline, tip)
+            except Exception as error:
+                report("Maintain updater could not stage main " + tip + ": " + repr(error)
+                       + "; trying stable staging without another fetch", error=True)
+                try:
+                    candidate = update(root, expected=tip, refreshed=True)
+                except Exception as fallback_error:
+                    candidate = still_active(root, baseline)
+                    report("Maintain stable update deferred: " + repr(fallback_error)
+                           + "; keeping " + candidate.commit, error=True)
     # The only scheduler dispatch. It is intentionally outside all retries.
     script = candidate.path / LAUNCHER
     os.execv(sys.executable, [sys.executable, "-B", str(script), *argv])
@@ -357,12 +394,14 @@ def main(argv=None):
         if len(argv) == 2 and argv[0] == "--probe-managed":
             print(json.dumps(payload_reply(argv[1])))
             return 0
-        if len(argv) == 3 and argv[0] == "--plan-managed":
+        if len(argv) == 4 and argv[0] == "--plan-managed":
             root = Path(argv[1]).resolve()
             if (source.parent.parent.parent != root / "revisions"
                     or not re.fullmatch(r"[0-9a-f]{80}", source.parent.parent.name)):
                 raise MaintainRuntimeError("wrong managed payload path")
-            print(json.dumps(payload_reply(argv[2], root=root)))
+            if not REVISION.fullmatch(argv[2]):
+                raise MaintainRuntimeError("invalid checked main revision")
+            print(json.dumps(payload_reply(argv[3], root=root, expected=argv[2])))
             return 0
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--stage", required=True, metavar="REVIEWED_MAIN_SHA")
@@ -373,7 +412,7 @@ def main(argv=None):
         install(args.root.expanduser(), args.stage)
         return 0
     except Exception as error:
-        print("Maintain runtime: " + repr(error), file=sys.stderr)
+        report("Maintain runtime: " + repr(error), error=True)
         return 1
 
 

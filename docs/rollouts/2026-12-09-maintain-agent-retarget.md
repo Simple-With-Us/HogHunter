@@ -69,25 +69,31 @@ If the network, ancestry, staging, or preflight fails, the last known good
 revision still runs on that tick.  No update rewrites a working checkout, and
 no tick is retried after exec as the first attempt may already have done work.
 
-The installed launcher retains sole authority to activate a validated
-receipt and dispatch cleanup.  It starts the active revision’s updateable
-`maintain-runtime.py` only as a bounded planner.  The planner cannot start
+The installed launcher conducts one bounded fetch and retains sole
+authority to activate a validated receipt and dispatch cleanup.  If main
+moved, it starts the active revision’s updateable `maintain-runtime.py` as a
+bounded planner for that exact fetched commit; that planner uses the same
+local Git objects without another fetch.  The planner cannot start
 cleanup or activate a revision through its protocol; it reports a staged
 candidate, which the stable launcher checks against fetched main and then
 activates.  Startup probes require a versioned response to a fresh challenge;
 an empty module, no-op, or bare success is not a passing probe.
 
 A missing, broken, or malformed planner cannot stop maintenance or strand
-future fixes.  The stable launcher logs the failure and can fetch and stage a
-main fix itself.  If the stable path also fails before dispatch, the verified
-baseline still gets one run.  A routine update deferral logs its reason and
-does not repeat a network attempt.  Cleanup is exec’d exactly once, outside
+future fixes.  The stable launcher stages the verified tip itself after
+a failed plan, an explicit deferral, or a stale response.  It does not
+repeat the fetch.  If the stable path also fails before dispatch, the
+verified baseline still gets one run.  Best-effort launcher diagnostics
+include what advanced or why staging was deferred; a full log disk
+cannot prevent scheduler dispatch.  Cleanup is exec’d exactly once, outside
 the fallback; a scheduler failure after activation is never interpreted as
 permission to repeat cleanup or automatically reverse the active release.
 The installed bootstrap is a reviewed deployment artifact.  If that stable
 code itself needs replacing, stage a fresh managed root from reviewed main
 and use the same retarget procedure and backup to switch it; never rewrite a
-running launcher in place.
+running launcher in place.  Changes to the planner ABI must keep the installed
+bootstrap’s challenge and planner protocol compatible until that switch;
+an incompatible planner is not activated.
 
 The source accepted here is the repository’s protected main tip, not a second
 independent review channel.  The required macOS CI job runs the updater and

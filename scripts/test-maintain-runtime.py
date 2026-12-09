@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Maintain rollout fixtures.  Never run a scheduler or a real launchd job."""
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -17,7 +18,7 @@ spec = importlib.util.spec_from_file_location("maintain_runtime", HERE / "mainta
 runtime = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = runtime
 spec.loader.exec_module(runtime)
-A, B = "a" * 40, "b" * 40
+A, B, C = "a" * 40, "b" * 40, "c" * 40
 PAYLOAD_SOURCE = (HERE / "maintain-runtime.py").read_bytes()
 
 
@@ -49,7 +50,8 @@ class MaintainRuntimeTests(unittest.TestCase):
                 self.assertIn(runtime.UPSTREAM, args)
                 self.assertIn("+refs/heads/main:refs/remotes/origin/main", args)
             if "merge-base" in args:
-                self.assertEqual(args[-3:], ["--is-ancestor", A, sha])
+                self.assertEqual(args[-3], "--is-ancestor")
+                self.assertEqual(args[-1], sha)
             if failure in args:
                 raise subprocess.CalledProcessError(1, args)
             if "rev-parse" in args:
@@ -155,12 +157,13 @@ class MaintainRuntimeTests(unittest.TestCase):
         with self.mock_git(A):
             previous = runtime.update(self.root)
         with self.mock_git(B):
-            proposal = runtime.payload_reply("unit", root=self.root)
+            proposal = runtime.payload_reply("unit", root=self.root, expected=B)
         self.assertEqual(proposal["status"], "prepared")
         self.assertEqual(runtime.active(self.root), previous)
 
         def child(args, **kwargs):
-            self.assertEqual(args[-3], "--plan-managed")
+            self.assertEqual(args[-4], "--plan-managed")
+            self.assertEqual(args[-2], B)
             reply = {**proposal, "nonce": args[-1]}
             return subprocess.CompletedProcess(args, 0, json.dumps(reply).encode())
 
@@ -196,7 +199,8 @@ class MaintainRuntimeTests(unittest.TestCase):
     def test_unexpected_update_errors_dispatch_old_scheduler_exactly_once(self):
         with self.mock_git(A):
             previous = runtime.update(self.root)
-        with patch.object(runtime, "prepare_from_payload", side_effect=RecursionError("bad payload")), \
+        with patch.object(runtime, "refresh_main", return_value=B), \
+                patch.object(runtime, "prepare_from_payload", side_effect=RecursionError("bad payload")), \
                 patch.object(runtime, "update", side_effect=TypeError("bad stable candidate")), \
                 patch.object(runtime.os, "execv") as execute:
             runtime.run_tick(self.root, ["--tick", "scheduler"])
@@ -209,12 +213,14 @@ class MaintainRuntimeTests(unittest.TestCase):
             previous = runtime.update(self.root)
         with self.mock_git(B):
             candidate = runtime.update(self.root)
-        with patch.object(runtime, "prepare_from_payload", return_value=candidate), \
+        with patch.object(runtime, "refresh_main", return_value=B), \
+                patch.object(runtime, "prepare_from_payload") as plan, \
                 patch.object(runtime, "update") as rescue, \
                 patch.object(runtime.os, "execv", side_effect=OSError("sentinel")) as execute, \
                 self.assertRaisesRegex(OSError, "sentinel"):
             runtime.run_tick(self.root, ["--tick", "scheduler"])
         execute.assert_called_once()
+        plan.assert_not_called()
         rescue.assert_not_called()
         self.assertEqual(runtime.active(self.root), candidate)
         self.assertNotEqual(candidate, previous)
@@ -225,19 +231,60 @@ class MaintainRuntimeTests(unittest.TestCase):
                 runtime.run_tick(self.root, ["--tick", "scheduler"])
         execute.assert_not_called()
 
-    def test_installed_entry_consumes_payload_and_executes_scheduler_stub(self):
-        # Real isolated child protocol and OS exec, but no network, store,
-        # destructive work, or launchd. The payload explicitly defers.
-        fixture = archive({
-            str(runtime.PAYLOAD): b"import json, sys\nprint(json.dumps({'abi': 1, 'nonce': sys.argv[-1], 'status': 'probe' if sys.argv[1] == '--probe-managed' else 'deferred'}))\n",
-            str(runtime.LAUNCHER): b"import sys\nprint('scheduler fixture', *sys.argv[1:])\n",
-        })
-        with self.mock_git(A, data=fixture):
-            runtime.install(self.root, A)
-        run = subprocess.run([sys.executable, str(self.root / runtime.LAUNCHER), "--tick", "scheduler"],
+    def test_installed_entry_still_dispatches_when_main_has_not_moved(self):
+        # Real OS exec, with a local Git fixture; no store or launchd.
+        origin = self.root / "git-fixture"
+        subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main", str(origin)], check=True)
+        subprocess.run(["/usr/bin/git", "-C", str(origin), "-c", "user.name=Test",
+                        "-c", "user.email=test@example.invalid", "commit", "-q",
+                        "--allow-empty", "-m", "fixture"], check=True)
+        sha = subprocess.check_output(["/usr/bin/git", "-C", str(origin), "rev-parse", "HEAD"], text=True).strip()
+        fixture = archive({str(runtime.LAUNCHER): b"import sys\nprint('scheduler fixture', *sys.argv[1:])\n"})
+        with self.mock_git(sha, data=fixture):
+            runtime.install(self.root, sha)
+        wrapper = self.root / runtime.LAUNCHER
+        wrapper.write_text(wrapper.read_text().replace(runtime.UPSTREAM, str(origin)))
+        run = subprocess.run([sys.executable, str(wrapper), "--tick", "scheduler"],
                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
         self.assertEqual(run.stdout.strip(), "scheduler fixture --tick scheduler")
-        self.assertIn("Maintain update deferred", run.stderr)
+        self.assertNotIn("Maintain main check deferred", run.stderr)
+
+    def test_polite_stale_planner_cannot_hide_repeated_main_advances(self):
+        with self.mock_git(A):
+            before = runtime.update(self.root)
+        for sha, status in ((B, "deferred"), (C, "prepared")):
+            baseline = runtime.active(self.root)
+
+            def child(args, **kwargs):
+                self.assertEqual(args[-2], sha)
+                reply = {"abi": runtime.ABI_VERSION, "nonce": args[-1], "status": status,
+                         "commit": baseline.commit, "tree": baseline.path.name}
+                return subprocess.CompletedProcess(args, 0, json.dumps(reply).encode())
+
+            with self.mock_git(sha) as git, patch.object(runtime.subprocess, "run", side_effect=child), \
+                    patch.object(runtime, "smoke_start"), patch.object(runtime.os, "execv") as execute:
+                runtime.run_tick(self.root, ["--tick", "scheduler"])
+            self.assertEqual(sum("fetch" in args.args[0] for args in git.call_args_list), 1)
+            execute.assert_called_once()
+            self.assertEqual(runtime.active(self.root).commit, sha)
+            self.assertEqual(execute.call_args.args[1][2], str(runtime.active(self.root).path / runtime.LAUNCHER))
+        self.assertEqual((before.path / runtime.LAUNCHER).read_bytes(), b"pass\n")
+
+    def test_logs_enospc_do_not_block_dispatch_on_deferred_or_successful_update(self):
+        with self.mock_git(A):
+            baseline = runtime.update(self.root)
+        error = OSError(errno.ENOSPC, "log volume full")
+        with self.mock_git(B, failure="fetch"), patch("builtins.print", side_effect=error), \
+                patch.object(runtime.os, "execv") as execute:
+            runtime.run_tick(self.root, ["--tick", "scheduler"])
+        execute.assert_called_once()
+        self.assertEqual(runtime.active(self.root), baseline)
+        with self.mock_git(B), patch("builtins.print", side_effect=error), \
+                patch.object(runtime, "prepare_from_payload", side_effect=RecursionError("bad payload")), \
+                patch.object(runtime.os, "execv") as execute:
+            runtime.run_tick(self.root, ["--tick", "scheduler"])
+        execute.assert_called_once()
+        self.assertEqual(runtime.active(self.root).commit, B)
 
 
 if __name__ == "__main__":
