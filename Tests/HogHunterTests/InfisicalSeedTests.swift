@@ -69,9 +69,9 @@ private final class SeedGate<Value> {
     }
 }
 
-/// HH-271:  Push seeds what Infisical is missing, overwrites only the three
-/// settings a Settings window edit cannot write through, and holds no copy of
-/// a setting that has its own writer.
+/// HH-271, HH-272:  Push seeds what Infisical is missing, never overwrites a
+/// value Infisical holds, and holds no copy of a setting that has its own
+/// writer.
 @MainActor
 final class InfisicalSeedTests: XCTestCase {
     private struct Fixture {
@@ -148,10 +148,9 @@ final class InfisicalSeedTests: XCTestCase {
         return (store, defaults)
     }
 
-    private func push(_ f: Fixture, currentValues: [String: String] = [:], localFallbacks: [String: String] = [:]) async throws -> InfisicalSeed.Result {
+    private func push(_ f: Fixture, localFallbacks: [String: String] = [:]) async throws -> InfisicalSeed.Result {
         try await InfisicalSeed.push(
             infisical: f.infisical,
-            currentValues: currentValues,
             owners: f.maintain.infisicalSeedOwners(),
             localFallbacks: { localFallbacks },
             expectedGeneration: f.infisical.connectionGeneration
@@ -256,7 +255,7 @@ final class InfisicalSeedTests: XCTestCase {
         }
         XCTAssertFalse(f.client.written.contains { held[$0.key] != nil })
         XCTAssertEqual(result.leftAlone, held.count)
-        XCTAssertEqual(result.sent + result.handedOff + result.seeded + result.leftAlone, InfisicalKey.allNonSecret.count)
+        XCTAssertEqual(result.handedOff + result.seeded + result.leftAlone, InfisicalKey.allNonSecret.count)
     }
 
     /// A project missing everything.  The retention arrives once, as this
@@ -275,7 +274,6 @@ final class InfisicalSeedTests: XCTestCase {
         XCTAssertEqual(f.client.secrets[retention], "4")
         XCTAssertEqual(result.handedOff, 8)  // six steps, the SSH host and the retention
         XCTAssertEqual(result.seeded, 28)
-        XCTAssertEqual(result.sent, 0)
         XCTAssertEqual(result.leftAlone, 0)
         let launchedSteps = Set(f.launches.value.filter { $0.first == "--set-step" }.compactMap { $0.dropFirst().first })
         XCTAssertEqual(launchedSteps, ownedSteps)
@@ -287,61 +285,47 @@ final class InfisicalSeedTests: XCTestCase {
         }
     }
 
-    /// A Settings window edit of a step 1 setting does not write through, so
-    /// Push sends it, before its own refresh could reset it.  The other two
-    /// match Infisical (`300.0` against `300`, and a fractional `2.5` that must
-    /// not be rounded) and stay unsent.
-    func testTheStepOneSettingsSendThisMacsValueOnlyWhenItDiffers() async throws {
+    /// Active Refresh, CPU Above and the alert's minutes have their own writer
+    /// since HH-272, so Push hands one to it only when Infisical is missing it
+    /// and leaves the others alone, a fractional `2.5` included.
+    func testPushHandsAMissingGeneralSettingToItsWriterAndLeavesHeldOnesAlone() async throws {
         let f = try await makeFixture(secrets: [
             InfisicalKey.refreshInterval: "2.5",
-            InfisicalKey.alertThresholdPercent: "300",
             InfisicalKey.alertSustainedMinutes: "5",
         ])
-        let (store, defaults) = try makeStore(f)
+        let store = try makeStore(f).store
         XCTAssertEqual(store.refreshInterval, 2.5)
-        XCTAssertEqual(store.alertSustainedMinutes, 5)
-
-        // The Settings window's path:  `@AppStorage` writes the defaults, and
-        // `defaultsChanged` copies the value into the store without writing through.
-        defaults.set(9, forKey: HogStore.Key.alertSustainedMinutes)
-        for _ in 0..<200 where store.alertSustainedMinutes != 9 {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertEqual(store.alertSustainedMinutes, 9)
-        try await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertTrue(f.client.written.isEmpty)
+        XCTAssertEqual(store.alertThresholdPercent, 300)
 
         let result = try await store.pushToInfisical(expectedGeneration: f.infisical.connectionGeneration, regimen: { CleanRegimen() })
         try await waitForRetentionSave(f)
         try await waitForHandedOffSaves(f, steps: ownedSteps.count)
+        for _ in 0..<300 where written(f, InfisicalKey.alertThresholdPercent).isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
 
-        let stepOne: Set = [InfisicalKey.refreshInterval, InfisicalKey.alertThresholdPercent, InfisicalKey.alertSustainedMinutes]
-        XCTAssertEqual(f.client.written.filter { stepOne.contains($0.key) }.map { "\($0.key)=\($0.value)" },
-                       ["\(InfisicalKey.alertSustainedMinutes)=9"])
-        XCTAssertEqual(f.client.secrets[InfisicalKey.alertSustainedMinutes], "9")
-        XCTAssertEqual(store.alertSustainedMinutes, 9)
+        XCTAssertEqual(written(f, InfisicalKey.alertThresholdPercent), ["300"])
+        XCTAssertEqual(written(f, InfisicalKey.refreshInterval), [])
+        XCTAssertEqual(written(f, InfisicalKey.alertSustainedMinutes), [])
         XCTAssertEqual(store.refreshInterval, 2.5)
-        XCTAssertEqual(result.sent, 1)
+        XCTAssertEqual(result.handedOff, 9)  // the threshold, six steps, the SSH host and the retention
+        XCTAssertEqual(result.leftAlone, 2)
+        XCTAssertEqual(result.seeded, InfisicalKey.allNonSecret.count - 11)
     }
 
-    /// Before a first fetch this Mac's values are not edits, so Push does not
-    /// send a step 1 setting over one Infisical holds.  It still seeds one
-    /// Infisical is missing, after the read.
-    func testAnUnfetchedCacheSendsNothingOverAValueInfisicalHolds() async throws {
+    /// Before a first fetch the cache proves nothing, so Push reads first and
+    /// then leaves a value Infisical holds alone.
+    func testAnUnfetchedCacheIsReadBeforeAnythingIsSeeded() async throws {
         let f = try await makeFixture(secrets: [InfisicalKey.alertSustainedMinutes: "10"], refreshed: false)
         XCTAssertNil(f.infisical.lastRefresh)
 
-        let result = try await push(f, currentValues: [
-            InfisicalKey.alertSustainedMinutes: "5",
-            InfisicalKey.refreshInterval: "5",
-        ])
+        let result = try await push(f)
         try await waitForRetentionSave(f)
         try await waitForHandedOffSaves(f, steps: ownedSteps.count)
 
         XCTAssertEqual(written(f, InfisicalKey.alertSustainedMinutes), [])
         XCTAssertEqual(f.client.secrets[InfisicalKey.alertSustainedMinutes], "10")
-        XCTAssertEqual(written(f, InfisicalKey.refreshInterval), ["5"])
-        XCTAssertEqual(result.sent, 1)
+        XCTAssertEqual(result.leftAlone, 1)
     }
 
     /// With no proof that Push read Infisical, a setting Infisical holds could
@@ -353,30 +337,13 @@ final class InfisicalSeedTests: XCTestCase {
             _ = try await push(f)
             XCTFail("An unread Infisical must not be seeded")
         } catch let error as InfisicalSeedError {
-            XCTAssertEqual(error, .couldNotRead(sentCurrentValues: 0))
+            XCTAssertEqual(error, .couldNotRead)
         }
         try await Task.sleep(nanoseconds: 500_000_000)
         XCTAssertTrue(f.client.written.isEmpty)
         XCTAssertTrue(f.launches.value.isEmpty)
-        XCTAssertEqual(InfisicalSeed.failureMessage(for: InfisicalSeedError.couldNotRead(sentCurrentValues: 0)),
+        XCTAssertEqual(InfisicalSeed.failureMessage(for: InfisicalSeedError.couldNotRead),
                        "Push failed: Infisical could not be read, so nothing was pushed.")
-    }
-
-    /// A step 1 value goes out before the read, so a failed read says how many
-    /// went out and still seeds nothing else.
-    func testAFailedReadAfterSendingAStepOneValueSaysWhatWentOut() async throws {
-        let f = try await makeFixture(secrets: [InfisicalKey.alertSustainedMinutes: "5"])
-        f.client.failFetch = true
-        do {
-            _ = try await push(f, currentValues: [InfisicalKey.alertSustainedMinutes: "9"])
-            XCTFail("An unread Infisical must not be seeded")
-        } catch let error as InfisicalSeedError {
-            XCTAssertEqual(error, .couldNotRead(sentCurrentValues: 1))
-            XCTAssertTrue(InfisicalSeed.failureMessage(for: error).hasPrefix("Sent this Mac's value for 1 setting"))
-        }
-        try await Task.sleep(nanoseconds: 500_000_000)
-        XCTAssertEqual(f.client.written.map { "\($0.key)=\($0.value)" }, ["\(InfisicalKey.alertSustainedMinutes)=9"])
-        XCTAssertTrue(f.launches.value.isEmpty)
     }
 
     /// A write that fails partway reports what already went out.
@@ -548,14 +515,11 @@ final class InfisicalSeedTests: XCTestCase {
     }
 
     func testTheSummaryUsesNonBreakingSentenceGaps() {
-        let summary = InfisicalSeed.Result(sent: 1, handedOff: 2, seeded: 3, leftAlone: 4).summary
+        let summary = InfisicalSeed.Result(handedOff: 2, seeded: 3, leftAlone: 4).summary
         XCTAssertTrue(summary.contains(".\u{00A0} "))
         XCTAssertFalse(summary.contains(".  "))
         XCTAssertEqual(InfisicalSeed.Result(leftAlone: 36).summary,
                        "Infisical already holds every setting, so nothing was pushed.")
-        XCTAssertTrue(InfisicalSeed.sameValue("300", "300.0"))
-        XCTAssertFalse(InfisicalSeed.sameValue("300", "301"))
-        XCTAssertFalse(InfisicalSeed.sameValue("true", "false"))
         XCTAssertEqual(HogStore.infisicalNumber(5), "5")
         XCTAssertEqual(HogStore.infisicalNumber(2.5), "2.5")
     }
