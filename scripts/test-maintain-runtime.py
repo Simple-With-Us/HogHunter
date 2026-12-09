@@ -5,6 +5,7 @@ import errno
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -165,9 +166,9 @@ class MaintainRuntimeTests(unittest.TestCase):
             self.assertEqual(args[-4], "--plan-managed")
             self.assertEqual(args[-2], B)
             reply = {**proposal, "nonce": args[-1]}
-            return subprocess.CompletedProcess(args, 0, json.dumps(reply).encode())
+            return json.dumps(reply).encode()
 
-        with self.mock_git(B), patch.object(runtime.subprocess, "run", side_effect=child), \
+        with self.mock_git(B), patch.object(runtime, "protocol_stdout", side_effect=child), \
                 patch.object(runtime, "smoke_start"), patch.object(runtime.os, "execv") as execute:
             runtime.run_tick(self.root, ["--tick", "scheduler"])
         execute.assert_called_once()
@@ -259,9 +260,9 @@ class MaintainRuntimeTests(unittest.TestCase):
                 self.assertEqual(args[-2], sha)
                 reply = {"abi": runtime.ABI_VERSION, "nonce": args[-1], "status": status,
                          "commit": baseline.commit, "tree": baseline.path.name}
-                return subprocess.CompletedProcess(args, 0, json.dumps(reply).encode())
+                return json.dumps(reply).encode()
 
-            with self.mock_git(sha) as git, patch.object(runtime.subprocess, "run", side_effect=child), \
+            with self.mock_git(sha) as git, patch.object(runtime, "protocol_stdout", side_effect=child), \
                     patch.object(runtime, "smoke_start"), patch.object(runtime.os, "execv") as execute:
                 runtime.run_tick(self.root, ["--tick", "scheduler"])
             self.assertEqual(sum("fetch" in args.args[0] for args in git.call_args_list), 1)
@@ -269,6 +270,62 @@ class MaintainRuntimeTests(unittest.TestCase):
             self.assertEqual(runtime.active(self.root).commit, sha)
             self.assertEqual(execute.call_args.args[1][2], str(runtime.active(self.root).path / runtime.LAUNCHER))
         self.assertEqual((before.path / runtime.LAUNCHER).read_bytes(), b"pass\n")
+
+    def test_protocol_output_is_capped_and_excess_output_never_leaks(self):
+        with patch.object(runtime.subprocess, "Popen", wraps=subprocess.Popen) as spawn:
+            with self.assertRaisesRegex(runtime.MaintainRuntimeError, "^oversized updater reply$"):
+                runtime.protocol_stdout(
+                    [sys.executable, "-c", "import os, time; os.write(1, b'HIDDEN' * 25000); time.sleep(20)"],
+                    timeout=3)
+            spawn.assert_called_once()
+        # Exactly 1 KiB is valid (the JSON decoder may reject the content).
+        got = runtime.protocol_stdout([sys.executable, "-c", "print('a' * 1024, end='')"], timeout=3)
+        self.assertEqual(got, b"a" * 1024)
+
+    def test_protocol_timeout_reaps_child_even_when_it_closes_stdout_first(self):
+        for source in ("import time; time.sleep(20)", "import os, time; os.close(1); time.sleep(20)"):
+            procs = []
+            real_popen = subprocess.Popen
+
+            def launch(*args, **kwargs):
+                proc = real_popen(*args, **kwargs)
+                procs.append(proc)
+                return proc
+
+            with patch.object(runtime.subprocess, "Popen", side_effect=launch):
+                with self.assertRaisesRegex(runtime.MaintainRuntimeError, "timed out"):
+                    runtime.protocol_stdout([sys.executable, "-c", source], timeout=0.3)
+            self.assertIsNotNone(procs[0].returncode)
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(procs[0].pid, os.WNOHANG)
+
+    def test_protocol_nonzero_exit_does_not_signal_an_already_reaped_pid(self):
+        with patch.object(runtime.os, "killpg") as kill:
+            with self.assertRaisesRegex(runtime.MaintainRuntimeError, "child exited 7"):
+                runtime.protocol_stdout([sys.executable, "-c", "raise SystemExit(7)"], timeout=3)
+        kill.assert_not_called()
+
+    def test_oversize_candidate_probe_is_rejected_before_activation(self):
+        with self.mock_git(A):
+            baseline = runtime.update(self.root)
+        oversized = archive({str(runtime.PAYLOAD): b"print('hidden-probe-output' * 3000)\n"})
+        with self.mock_git(B, data=oversized), self.assertRaisesRegex(runtime.MaintainRuntimeError,
+                                                                     "oversized updater reply"):
+            runtime.update(self.root)
+        self.assertEqual(runtime.active(self.root), baseline)
+
+    def test_oversize_active_planner_uses_stable_path_and_runs_scheduler_once(self):
+        with self.mock_git(A):
+            previous = runtime.update(self.root)
+        (previous.path / runtime.PAYLOAD).write_text("print('hidden-planner-output' * 3000)\n")
+        output = io.StringIO()
+        with self.mock_git(B), patch.object(runtime.os, "execv") as execute, \
+                contextlib.redirect_stderr(output):
+            runtime.run_tick(self.root, ["--tick", "scheduler"])
+        self.assertIn("oversized updater reply", output.getvalue())
+        self.assertNotIn("hidden-planner-output", output.getvalue())
+        self.assertEqual(runtime.active(self.root).commit, B)
+        execute.assert_called_once()
 
     def test_logs_enospc_do_not_block_dispatch_on_deferred_or_successful_update(self):
         with self.mock_git(A):

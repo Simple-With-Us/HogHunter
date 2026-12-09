@@ -77,7 +77,10 @@ local Git objects without another fetch.  The planner cannot start
 cleanup or activate a revision through its protocol; it reports a staged
 candidate, which the stable launcher checks against fetched main and then
 activates.  Startup probes require a versioned response to a fresh challenge;
-an empty module, no-op, or bare success is not a passing probe.
+an empty module, no-op, or bare success is not a passing probe.  The
+launcher accepts at most 1 KiB of protocol stdout, with a fixed deadline
+and no stderr forwarding.  A flood, hang or bad response is not
+activated; the child process group is stopped and the leader is reaped.
 
 A missing, broken, or malformed planner cannot stop maintenance or strand
 future fixes.  The stable launcher stages the verified tip itself after

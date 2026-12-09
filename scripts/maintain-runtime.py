@@ -12,12 +12,15 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
 import secrets
+import selectors
+import signal
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 UPSTREAM = "https://github.com/Simple-With-Us/HogHunter.git"
 DEFAULT_ROOT = Path.home() / "apps/lanes/_managed/hoghunter/maintain-runtime"
@@ -27,6 +30,7 @@ MARKER = b"Hog Hunter managed Maintain runtime v1\n"
 MAX_ARCHIVE = 12 * 1024 * 1024
 MIN_FREE_BYTES = 256 * 1024 * 1024
 ABI_VERSION = 2
+MAX_REPLY_BYTES = 1024
 REVISION = re.compile(r"[0-9a-f]{40}\Z")
 REQUIRED = (
     LAUNCHER, PAYLOAD, Path("scripts/maintain.py"), Path("scripts/vacuum/scheduler.py"),
@@ -128,6 +132,62 @@ def active(root):
     return ActiveRevision(commit, path)
 
 
+def protocol_stdout(argv, *, timeout, env=None, cwd=None):
+    """Read one small reply without buffering arbitrary child output."""
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(argv, env=env, cwd=cwd, start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL)
+    pipe = proc.stdout
+    assert pipe is not None
+    reply = bytearray()
+    reaped = False
+
+    def remaining():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise MaintainRuntimeError("updater protocol timed out")
+        return left
+
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(pipe, selectors.EVENT_READ)
+            while True:
+                if not selector.select(remaining()):
+                    raise MaintainRuntimeError("updater protocol timed out")
+                # Read at most one byte over the cap to detect flooding.
+                # We never call communicate() or accumulate any other output.
+                part = os.read(pipe.fileno(), MAX_REPLY_BYTES + 1 - len(reply))
+                if not part:
+                    break
+                reply.extend(part)
+                if len(reply) > MAX_REPLY_BYTES:
+                    raise MaintainRuntimeError("oversized updater reply")
+        try:
+            result = proc.wait(timeout=remaining())
+            reaped = True
+        except subprocess.TimeoutExpired as error:
+            raise MaintainRuntimeError("updater protocol timed out") from error
+        if result:
+            raise MaintainRuntimeError(f"updater protocol child exited {result}")
+        return bytes(reply)
+    except BaseException:
+        # Kill the whole new process group: a descendant inheriting stdout
+        # must not keep the pipe or the planner alive after the deadline.
+        if not reaped:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                report("Maintain protocol child did not exit after SIGKILL", error=True)
+        raise
+    finally:
+        pipe.close()
+
+
 def smoke_start(path):
     # --help exits in argparse before opening the Maintain store.  Isolate the
     # home and prevent imports from placing bytecode in the staged revision.
@@ -137,11 +197,10 @@ def smoke_start(path):
                        env=env, cwd=path, check=True, timeout=8,
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         nonce = secrets.token_hex(16)
-        reply = subprocess.run([sys.executable, "-I", "-B", str(path / PAYLOAD),
-                                "--probe-managed", nonce],
-                               env=env, cwd=path, check=True, timeout=8,
-                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-        if decode_reply(reply.stdout, nonce) != {"abi": ABI_VERSION, "nonce": nonce, "status": "probe"}:
+        reply = protocol_stdout([sys.executable, "-I", "-B", str(path / PAYLOAD),
+                                 "--probe-managed", nonce],
+                                env=env, cwd=path, timeout=8)
+        if decode_reply(reply, nonce) != {"abi": ABI_VERSION, "nonce": nonce, "status": "probe"}:
             raise MaintainRuntimeError("candidate updater did not implement the managed protocol")
 
 
@@ -283,7 +342,7 @@ def install(root, expected):
 
 
 def decode_reply(raw, nonce):
-    if len(raw) > 1024:
+    if len(raw) > MAX_REPLY_BYTES:
         raise MaintainRuntimeError("oversized updater reply")
     value = json.loads(raw)
     if not isinstance(value, dict) or value.get("abi") != ABI_VERSION or value.get("nonce") != nonce:
@@ -309,10 +368,9 @@ def payload_reply(nonce, *, root=None, expected=None):
 
 def prepare_from_payload(root, baseline, tip):
     nonce = secrets.token_hex(16)
-    child = subprocess.run([sys.executable, "-I", "-B", str(baseline.path / PAYLOAD),
-                            "--plan-managed", str(root), tip, nonce],
-                           check=True, timeout=70, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-    reply = decode_reply(child.stdout, nonce)
+    raw = protocol_stdout([sys.executable, "-I", "-B", str(baseline.path / PAYLOAD),
+                           "--plan-managed", str(root), tip, nonce], timeout=70)
+    reply = decode_reply(raw, nonce)
     if reply.get("status") == "deferred":
         raise UpdateDeferred("payload could not stage its update")
     if reply.get("status") != "prepared":
