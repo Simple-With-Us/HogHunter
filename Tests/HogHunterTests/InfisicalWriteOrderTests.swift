@@ -255,8 +255,8 @@ final class InfisicalWriteOrderTests: XCTestCase {
         XCTAssertEqual(store.alertThresholdPercent, 300)
 
         defaults.set(400.0, forKey: HogStore.Key.alertThresholdPercent)
-        // Yield rather than sleep, so the 450 edit is queued before the 400's
-        // 300 ms wait can end, however slow the runner.
+        // Yield rather than sleep, so the 450 edit is queued right after the
+        // 400 is picked up, well inside the 400's 300 ms wait.
         let pickup = Date().addingTimeInterval(5)
         while store.alertThresholdPercent != 400, Date() < pickup { await Task.yield() }
         XCTAssertEqual(store.alertThresholdPercent, 400)
@@ -354,5 +354,15 @@ final class InfisicalWriteOrderTests: XCTestCase {
         XCTAssertEqual(f.client.secrets[retention], "6")
         XCTAssertEqual(f.maintain.worktreeRetireMinDays, 6)
         XCTAssertEqual(try configRetireDays(f), 6)
+    }
+
+    /// A value Infisical holds that is not a finite number is ignored, not
+    /// applied (it used to trap converting to `Int`).
+    func testANonFiniteValueFromInfisicalIsIgnored() async throws {
+        let f = try await makeFixture(secrets: [interval: "inf", threshold: "inf"])
+        let store = try makeStore(f).store
+        XCTAssertEqual(store.refreshInterval, 5)
+        XCTAssertEqual(store.alertThresholdPercent, 300)
+        XCTAssertTrue(f.client.written.isEmpty)
     }
 }

@@ -503,6 +503,29 @@ final class InfisicalStore: @unchecked Sendable {
         self.values = values
     }
 
+    /// Replaces the cache with a fetch, except that each key in `keys` keeps
+    /// the value the cache holds now:  a save that landed while the fetch was
+    /// out is newer than what the fetch read (HH-273).  Keeps a value only
+    /// when the target is unchanged, and returns the keys it kept.  Every other
+    /// key is replaced, so a key deleted in Infisical still disappears.
+    @discardableResult
+    func replace(_ values: [String: String], projectId: String, keepingCurrent keys: Set<String>) -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        var merged = values
+        var kept: Set<String> = []
+        if self.projectId == projectId {
+            for key in keys {
+                if let current = self.values[key] {
+                    merged[key] = current
+                    kept.insert(key)
+                }
+            }
+        }
+        self.projectId = projectId
+        self.values = merged
+        return kept
+    }
+
     init(initial: [String: String] = [:]) {
         self.values = initial
     }
@@ -617,6 +640,12 @@ final class InfisicalSettings: ObservableObject {
     private let legacyMigration: InfisicalLegacyCredentialMigration
     private var generation = UUID()
     private var activeSave: UUID?
+    /// Counts writes that landed, and the count at each key's latest one, so
+    /// a refresh can tell which saves are newer than its fetch (HH-273).  The
+    /// counter only grows, so a refresh under a new connection never keeps a
+    /// key an older connection wrote.
+    private var writeSequence: UInt64 = 0
+    private var keyWriteSequence: [String: UInt64] = [:]
 
     /// Capture before scheduling work, so an old UI edit cannot target a newer connection.
     var connectionGeneration: UUID { generation }
@@ -703,13 +732,21 @@ final class InfisicalSettings: ObservableObject {
         isConfigured = true
         isRefreshing = true
         let requestGeneration = generation
+        // Taken before the first await:  a save that lands during the login or
+        // token check can lose to the fetch just as one during the read can.
+        let fetchStart = writeSequence
         defer { if generation == requestGeneration { isRefreshing = false } }
         do {
             let result = try await fetchConfiguration(credential, expectedGeneration: requestGeneration)
             let secrets = result.values
             guard generation == requestGeneration else { return }
-            store.replace(secrets, projectId: credential.cacheTargetId)
-            keyPaths = result.paths
+            // A save that landed while the fetch was out is newer than what
+            // the fetch read, so the cache keeps it, with its folder (HH-273).
+            let newer = Set(keyWriteSequence.compactMap { $0.value > fetchStart ? $0.key : nil })
+            let kept = store.replace(secrets, projectId: credential.cacheTargetId, keepingCurrent: newer)
+            var paths = result.paths
+            for key in kept { if let path = keyPaths[key] { paths[key] = path } }
+            keyPaths = paths
             hasLoadedRoutes = true
             lastRefresh = Date()
             lastError = nil
@@ -751,6 +788,10 @@ final class InfisicalSettings: ObservableObject {
                 projectId: credential.effectiveProjectId, secretPath: path
             )
             guard generation == requestGeneration else { throw InfisicalError.configurationChanged }
+            // Counted only once the write has landed for this connection, so a
+            // failed or stale write never pins an older value in a refresh.
+            writeSequence &+= 1
+            keyWriteSequence[key] = writeSequence
             store.set(value, forKey: key)
             keyPaths[key] = path
         } catch {

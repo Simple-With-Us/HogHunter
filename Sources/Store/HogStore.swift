@@ -104,7 +104,7 @@ final class HogStore: ObservableObject {
         didSet {
             persist()
             restartTimer()
-            writeThroughInfisical(key: InfisicalKey.refreshInterval, value: String(Int(refreshInterval)))
+            writeThroughInfisical(key: InfisicalKey.refreshInterval)
         }
     }
     @Published var backgroundRefreshInterval: TimeInterval = 10 {
@@ -132,13 +132,13 @@ final class HogStore: ObservableObject {
     @Published var alertThresholdPercent: Double = 300 {
         didSet {
             persist()
-            writeThroughInfisical(key: InfisicalKey.alertThresholdPercent, value: String(alertThresholdPercent))
+            writeThroughInfisical(key: InfisicalKey.alertThresholdPercent)
         }
     }
     @Published var alertSustainedMinutes: Int = 5 {
         didSet {
             persist()
-            writeThroughInfisical(key: InfisicalKey.alertSustainedMinutes, value: String(alertSustainedMinutes))
+            writeThroughInfisical(key: InfisicalKey.alertSustainedMinutes)
         }
     }
     @Published var alertWebhookURL: String = "" {
@@ -146,7 +146,7 @@ final class HogStore: ObservableObject {
             persist()
             webhookConfiguredMirror.value = !alertWebhookURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             alerts.webhookURL = alertWebhookURL
-            writeThroughInfisical(key: InfisicalKey.alertWebhookURL, value: alertWebhookURL)
+            writeThroughInfisical(key: InfisicalKey.alertWebhookURL)
         }
     }
     /// Light when no preference is stored: the current owner ruling
@@ -1557,9 +1557,9 @@ final class HogStore: ObservableObject {
 
     private func loadMigratedSettings() {
         let interval = defaults.double(forKey: Key.refreshInterval)
-        if interval >= 1 { refreshInterval = interval }
+        if interval.isFinite, interval >= 1 { refreshInterval = interval }
         let threshold = defaults.double(forKey: Key.alertThresholdPercent)
-        if threshold >= 100 { alertThresholdPercent = threshold }
+        if threshold.isFinite, threshold >= 100 { alertThresholdPercent = threshold }
         let sustained = defaults.integer(forKey: Key.alertSustainedMinutes)
         if sustained >= 1 { alertSustainedMinutes = sustained }
         if let webhook = defaults.string(forKey: Key.alertWebhookURL) { alertWebhookURL = webhook }
@@ -1572,8 +1572,16 @@ final class HogStore: ObservableObject {
         guard let projectId = snapshot.projectId else { return }
         // Unscoped settings are local; never infer a remote project for them.
         let previous = defaults.string(forKey: Key.infisicalProjectId) ?? InfisicalStore.localProjectId
+        let sameTarget = previous == projectId
+        // A Settings window edit whose `defaultsChanged` has not run yet would
+        // otherwise be overwritten by the `persist()` below with no write.
+        if sameTarget, appliedInfisicalProjectId != nil { adoptSettingsWindowEdits() }
+        // On the same target, a knob with a write still going out keeps this
+        // Mac's newer value:  the refresh may have read Infisical before that
+        // write landed (HH-273).  A target switch resets everything.
+        let pending = sameTarget ? pendingKnobWrites : []
         applyingInfisical = true
-        if previous != projectId {
+        if !sameTarget {
             refreshInterval = 5
             alertThresholdPercent = 300
             alertSustainedMinutes = 5
@@ -1583,18 +1591,22 @@ final class HogStore: ObservableObject {
             loadMigratedSettings()
         }
         let values = snapshot.values
-        if let raw = values[InfisicalKey.refreshInterval], let interval = Double(raw), interval >= 1 {
+        if !pending.contains(InfisicalKey.refreshInterval),
+           let raw = values[InfisicalKey.refreshInterval], let interval = Double(raw), interval.isFinite, interval >= 1 {
             refreshInterval = interval
         }
-        if let raw = values[InfisicalKey.alertThresholdPercent], let threshold = Double(raw), threshold >= 100 {
+        if !pending.contains(InfisicalKey.alertThresholdPercent),
+           let raw = values[InfisicalKey.alertThresholdPercent], let threshold = Double(raw), threshold.isFinite, threshold >= 100 {
             alertThresholdPercent = threshold
         }
-        if let raw = values[InfisicalKey.alertSustainedMinutes], let sustained = Int(raw), sustained >= 1 {
+        if !pending.contains(InfisicalKey.alertSustainedMinutes),
+           let raw = values[InfisicalKey.alertSustainedMinutes], let sustained = Int(raw), sustained >= 1 {
             alertSustainedMinutes = sustained
         }
         // Empty/absent webhooks preserve same-target fallback only.  A project
         // switch has already discarded the previous target's webhook above.
-        if let webhook = values[InfisicalKey.alertWebhookURL], !webhook.isEmpty {
+        if !pending.contains(InfisicalKey.alertWebhookURL),
+           let webhook = values[InfisicalKey.alertWebhookURL], !webhook.isEmpty {
             alertWebhookURL = webhook
         }
         appliedInfisicalProjectId = projectId
@@ -1610,44 +1622,131 @@ final class HogStore: ObservableObject {
         applyInfisicalOverrides()
     }
 
-    /// Write-through for a migrated knob the admin just changed.  The PATCH
-    /// to Infisical happens first inside `InfisicalSettings.set`; the local
-    /// cache updates only after it succeeds.  A failed write keeps the local
-    /// value (the app stays usable offline) and surfaces on
-    /// `InfisicalSettings.lastError` for the Advanced tab -- never silent --
-    /// and the next successful refresh re-asserts the Infisical value.
-    private func writeThroughInfisical(key: String, value: String) {
+    /// Write-through for a migrated knob changed in code or by the phone.
+    /// Loading and Infisical applies never write; see `sendKnobToInfisical`.
+    private func writeThroughInfisical(key: String) {
         guard !loadingSettings, !applyingInfisical else { return }
-        let expectedGeneration = infisical.connectionGeneration
-        let infisical = infisical
-        Task { @MainActor [weak self] in
-            guard self != nil else { return }
-            try? await infisical.set(value, forKey: key, expectedGeneration: expectedGeneration)
+        sendKnobToInfisical(key)
+    }
+
+    /// The Settings window edits Active Refresh, CPU Above and the alert's
+    /// minutes through `@AppStorage`, so an edit reaches the store as a
+    /// difference between the defaults and the store.  It is adopted here and
+    /// written through to Infisical like any other admin save (HH-272).  Only
+    /// a value that differs counts, so `persist()` and an Infisical apply,
+    /// which leave the two equal, write nothing.  The webhook is a secret and
+    /// is not written from the Settings window.
+    private func adoptSettingsWindowEdits() {
+        guard migratedSettingsReady else { return }
+        let wasLoading = loadingSettings
+        loadingSettings = true
+        defer { loadingSettings = wasLoading }
+        let interval = defaults.double(forKey: Key.refreshInterval)
+        if interval.isFinite, interval >= 1, interval != refreshInterval {
+            refreshInterval = interval
+            sendKnobToInfisical(InfisicalKey.refreshInterval)
+        }
+        let threshold = defaults.double(forKey: Key.alertThresholdPercent)
+        if threshold.isFinite, threshold >= 100, threshold != alertThresholdPercent {
+            alertThresholdPercent = threshold
+            sendKnobToInfisical(InfisicalKey.alertThresholdPercent)
+        }
+        let sustained = defaults.integer(forKey: Key.alertSustainedMinutes)
+        if sustained >= 1, sustained != alertSustainedMinutes {
+            alertSustainedMinutes = sustained
+            sendKnobToInfisical(InfisicalKey.alertSustainedMinutes)
+        }
+        // The webhook is a secret and is not written to Infisical from the
+        // Settings window; only the phone's checked https address is.  It is
+        // still adopted here, so an apply's `persist()` cannot drop the edit.
+        if let webhook = defaults.string(forKey: Key.alertWebhookURL), webhook != alertWebhookURL {
+            alertWebhookURL = webhook
         }
     }
 
+    /// The newest write of each knob, so the next one waits for it.
+    private var knobWriteTasks: [String: Task<Void, Never>] = [:]
+    /// Knobs with a write not yet finished.  A same-target refresh does not
+    /// apply over them, because it may have read Infisical before the write
+    /// landed (HH-273).
+    private(set) var pendingKnobWrites: Set<String> = []
+    /// How long a knob write waits for further edits, so a slider drag or a
+    /// held stepper sends one value.
+    nonisolated static let knobWriteDebounceNanoseconds: UInt64 = 300_000_000
+
+    /// Sends a knob's current value to Infisical on that knob's own chain
+    /// (HH-272).  A newer edit cancels an older write that has not started and
+    /// waits for one that has, so the latest value always lands last.  The
+    /// value is read when the write goes out, and the connection is the one
+    /// current at the edit, so a queued edit never follows a switch to another
+    /// project.  A started write runs to the end:  the server may already have
+    /// taken it.  A failed write keeps the local value (the app stays usable
+    /// offline), surfaces on `InfisicalSettings.lastError` for the Advanced
+    /// tab, and the next successful refresh re-asserts the Infisical value.
+    /// Nothing is sent while Infisical is not configured.
+    private func sendKnobToInfisical(_ key: String) {
+        guard infisical.isConfigured else { return }
+        let expectedGeneration = infisical.connectionGeneration
+        let infisical = infisical
+        let previous = knobWriteTasks[key]
+        previous?.cancel()
+        pendingKnobWrites.insert(key)
+        knobWriteTasks[key] = Task { [weak self] in
+            // A newer edit can cancel this write during its wait.  It still
+            // waits for the older write before it ends, so the next write,
+            // which waits for this one, never overtakes a write still going out.
+            let debounced = (try? await Task.sleep(nanoseconds: Self.knobWriteDebounceNanoseconds)) != nil
+            _ = await previous?.value
+            guard debounced, !Task.isCancelled, let self else { return }
+            guard let value = self.infisicalValue(forKnob: key) else {
+                self.pendingKnobWrites.remove(key)
+                return
+            }
+            _ = try? await Task {
+                try await infisical.set(value, forKey: key, expectedGeneration: expectedGeneration)
+            }.value
+            if Task.isCancelled { return }
+            self.pendingKnobWrites.remove(key)
+        }
+    }
+
+    /// A knob's current value in the form Infisical holds it.
+    private func infisicalValue(forKnob key: String) -> String? {
+        switch key {
+        case InfisicalKey.refreshInterval: return Self.infisicalNumber(refreshInterval)
+        case InfisicalKey.alertThresholdPercent: return Self.infisicalNumber(alertThresholdPercent)
+        case InfisicalKey.alertSustainedMinutes: return String(alertSustainedMinutes)
+        case InfisicalKey.alertWebhookURL: return alertWebhookURL
+        default: return nil
+        }
+    }
+
+    /// The settings the app writes to Infisical itself, for Push:  the
+    /// Maintain store's, and Active Refresh, CPU Above and the alert's minutes
+    /// on their own chains.  Push hands one over only when Infisical is
+    /// missing it.
+    func infisicalSeedOwners() -> [String: InfisicalSeedOwner] {
+        var owners = maintain.infisicalSeedOwners()
+        for key in [InfisicalKey.refreshInterval, InfisicalKey.alertThresholdPercent, InfisicalKey.alertSustainedMinutes] {
+            owners[key] = InfisicalSeedOwner(save: { [weak self] in self?.sendKnobToInfisical(key) })
+        }
+        return owners
+    }
+
     /// The Advanced tab's Push Current Values (HH-271; `InfisicalSeed` has the
-    /// rules).  Active Refresh, CPU Above and the alert's minutes are read
-    /// here, all at once, before Push awaits anything:  a Settings window edit
-    /// of them arrives in `defaultsChanged` and does not write through (HH-272),
-    /// so Push is how it reaches Infisical, and a refresh during an await would
-    /// reset it first.  The cleaning regimen's local values seed a regimen
-    /// setting Infisical is missing; they are read when Push reaches it, so a
-    /// Cleanup Frequency edit made during Push is the one seeded.
+    /// rules).  Every setting the app writes itself, Active Refresh, CPU Above
+    /// and the alert's minutes included since HH-272, goes to its own writer.
+    /// The cleaning regimen's local values seed a regimen setting Infisical is
+    /// missing; they are read when Push reaches it, so a Cleanup Frequency
+    /// edit made during Push is the one seeded.
     /// - Parameter regimen:  the local regimen, injectable for tests.
     func pushToInfisical(
         expectedGeneration: UUID,
         regimen: () -> CleanRegimen = { CleanRegimen.load() }
     ) async throws -> InfisicalSeed.Result {
-        let currentValues = [
-            InfisicalKey.refreshInterval: Self.infisicalNumber(refreshInterval),
-            InfisicalKey.alertThresholdPercent: String(alertThresholdPercent),
-            InfisicalKey.alertSustainedMinutes: String(alertSustainedMinutes),
-        ]
-        return try await InfisicalSeed.push(
+        try await InfisicalSeed.push(
             infisical: infisical,
-            currentValues: currentValues,
-            owners: maintain.infisicalSeedOwners(),
+            owners: infisicalSeedOwners(),
             localFallbacks: { Self.regimenSeedValues(regimen().sanitized()) },
             expectedGeneration: expectedGeneration
         )
@@ -1666,9 +1765,9 @@ final class HogStore: ObservableObject {
         ]
     }
 
-    /// A whole number without a fraction ("5", as `writeThroughInfisical`
-    /// sends the refresh interval), else the full value ("2.5"), so a
-    /// fractional value Infisical holds is not rounded and sent back.
+    /// A whole number without a fraction ("5"), else the full value ("2.5"),
+    /// so a fractional value is never rounded.  Never traps:  a value that is
+    /// not finite or too large for `Int` keeps its `Double` text.
     nonisolated static func infisicalNumber(_ value: Double) -> String {
         guard value.isFinite, value == value.rounded(), abs(value) < 1e15 else { return String(value) }
         return String(Int(value))
@@ -1798,10 +1897,9 @@ final class HogStore: ObservableObject {
                let value = AppearanceChoice(rawValue: raw), value != self.appearance {
                 self.appearance = value
             }
-            let interval = self.defaults.double(forKey: Key.refreshInterval)
-            if self.migratedSettingsReady, interval >= 1, interval != self.refreshInterval {
-                self.refreshInterval = interval
-            }
+            // Active Refresh, CPU Above and the alert's minutes:  adopted and
+            // written through to Infisical (HH-272).
+            self.adoptSettingsWindowEdits()
             let bgInterval = self.defaults.double(forKey: Key.backgroundRefreshInterval)
             if bgInterval >= 1, bgInterval != self.backgroundRefreshInterval {
                 self.backgroundRefreshInterval = bgInterval
@@ -1810,18 +1908,6 @@ final class HogStore: ObservableObject {
             if enabled != self.alertsEnabled {
                 self.alertsEnabled = enabled
                 if enabled { self.alerts.requestAuthorization() }
-            }
-            let threshold = self.defaults.double(forKey: Key.alertThresholdPercent)
-            if self.migratedSettingsReady, threshold >= 100, threshold != self.alertThresholdPercent {
-                self.alertThresholdPercent = threshold
-            }
-            let sustained = self.defaults.integer(forKey: Key.alertSustainedMinutes)
-            if self.migratedSettingsReady, sustained >= 1, sustained != self.alertSustainedMinutes {
-                self.alertSustainedMinutes = sustained
-            }
-            if self.migratedSettingsReady, let webhook = self.defaults.string(forKey: Key.alertWebhookURL), webhook != self.alertWebhookURL {
-                self.alertWebhookURL = webhook
-                self.alerts.webhookURL = webhook
             }
             let sharing = self.defaults.object(forKey: Key.shareWithIPhone) as? Bool ?? false
             if sharing != self.shareWithIPhone {

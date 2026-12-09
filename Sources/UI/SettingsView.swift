@@ -1404,7 +1404,7 @@ private struct AdvancedSettingsTab: View {
             }
 
             Section("Seed") {
-                Text("Seeds the settings Infisical is missing, with this Mac's value where it keeps one and the shipped default otherwise.\u{00A0} Push also sends this Mac's Active Refresh, CPU Above and alert minutes when Infisical holds other values.\u{00A0} Nothing else Infisical already holds changes.\u{00A0} Secrets are never pushed from here; fill those in the Infisical dashboard.")
+                Text("Seeds the settings Infisical is missing, with this Mac's value where it keeps one and the shipped default otherwise.\u{00A0} Nothing Infisical already holds changes.\u{00A0} Secrets are never pushed from here; fill those in the Infisical dashboard.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1482,7 +1482,7 @@ private struct AdvancedSettingsTab: View {
         Task { @MainActor in
             defer { isWorking = false }
             do {
-                // A seed that overwrites only three settings (HH-271):  see `InfisicalSeed`.
+                // A seed that never overwrites (HH-271, HH-272):  see `InfisicalSeed`.
                 // alertWebhookURL is a secret and is never pushed from here.
                 notice = try await store.pushToInfisical(expectedGeneration: expectedGeneration).summary
             } catch {

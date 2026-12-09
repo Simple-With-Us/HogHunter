@@ -276,20 +276,25 @@ final class MaintainStore: ObservableObject {
         previous?.cancel()
         worktreeRetireTask = Task { [weak self] in
             // Coalesce rapid stepper input before starting a network write.
-            do {
-                try await Task.sleep(nanoseconds: 300_000_000)
-            } catch {
-                return
-            }
+            // A newer save can cancel this one during the wait.  It still
+            // waits for the older save before it ends, so the next save, which
+            // waits for this one, never overtakes a save still going out.
+            let debounced = (try? await Task.sleep(nanoseconds: 300_000_000)) != nil
             _ = await previous?.value
-            guard !Task.isCancelled, let self else { return }
+            guard debounced, !Task.isCancelled, let self else { return }
             if infisical.isConfigured {
+                let expectedGeneration = infisical.connectionGeneration
                 do {
-                    try await infisical.set(
-                        String(value),
-                        forKey: InfisicalKey.maintainJanitorRetireMinDays,
-                        expectedGeneration: infisical.connectionGeneration
-                    )
+                    // A started write runs to the end in a task the cancel
+                    // cannot reach:  the server may already have taken it, and
+                    // cutting the request off would only report a false error.
+                    try await Task {
+                        try await infisical.set(
+                            String(value),
+                            forKey: InfisicalKey.maintainJanitorRetireMinDays,
+                            expectedGeneration: expectedGeneration
+                        )
+                    }.value
                 } catch {
                     guard !Task.isCancelled else { return }
                     self.lastError = Self.infisicalSaveFailure("the merged worktree retention", error: error)
