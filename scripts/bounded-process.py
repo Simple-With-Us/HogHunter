@@ -111,6 +111,14 @@ def run(command, timeout, grace=2):
     return result
 
 
+UNSUPPORTED_MESSAGE = 'This supervisor requires waitid with WNOWAIT support (Python 3.13+ on macOS).'
+
+
+def supported():
+    """True when os has waitid and WNOWAIT, which wait_unreaped needs: every Python 3 on Linux, 3.13 and later on macOS."""
+    return all(hasattr(os, name) for name in ('waitid', 'WNOWAIT'))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timeout', type=float, required=True)
@@ -120,8 +128,8 @@ def main():
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     if not command or not math.isfinite(args.timeout) or not math.isfinite(args.grace) or args.timeout <= 0 or args.grace < 0:
         parser.error('A command, positive timeout and nonnegative grace are required.')
-    if not all(hasattr(os, name) for name in ('waitid', 'WNOWAIT')):
-        parser.error('This supervisor requires waitid with WNOWAIT support (Python 3.13+ on macOS).')
+    if not supported():
+        parser.error(UNSUPPORTED_MESSAGE)
     try:
         result = run(command, args.timeout, args.grace)
     except subprocess.TimeoutExpired:

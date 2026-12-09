@@ -8,6 +8,8 @@ docs/rollouts/2026-11-04-tcc-prompts-and-code-identity.md.
 
 Requires macOS: it calls PlistBuddy and, in one test, the real codesign.
 """
+from __future__ import annotations
+
 import os
 import plistlib
 import shutil
