@@ -42,7 +42,7 @@ This changes a background job on the owner's Mac, so nothing here has run there.
    `python3 scripts/robotic-vacuum-retarget.py --repo "$HOME/apps/lanes/_managed/hoghunter/maintain-runtime" --dry-run`.
    Compare the old and new paths before running without `--dry-run`.  Keep the backup path it prints.
 3. The shims in `scripts/shims/` find the repository through `HOGHUNTER_REPO`, or `~/Code/HogHunter` when it is unset.  Check whether anything still calls them, and set the variable where it does.
-4. Proof: after the bootstrap tick, wait for the next interval tick.  It counts when `launchctl print` names the managed path, the log shows that tick finished with exit 0, the managed `current` symlink and activation log name the expected `main` commit, and the HH-274 sweep of stale temp files (`prune_stale_temps`) has run, so the leftover `partial-run.json.*.tmp` files are gone.
+4. Proof: after the bootstrap tick, wait for the next interval tick.  It counts when `launchctl print` names the managed path, the log shows that tick finished with exit 0, the managed `current.json` receipt and activation log name the expected `main` commit, and the HH-274 sweep of stale temp files (`prune_stale_temps`) has run, so the leftover `partial-run.json.*.tmp` files are gone.
 5. Rollback: `python3 scripts/robotic-vacuum-retarget.py --rollback <backup dir>`.
 
 **B. Switch the integration tree.**  `git -C ~/Code/HogHunter switch main`.  code-main-keeper then keeps it current.  This needs no script, but it breaks again whenever someone leaves the tree on a branch.
@@ -58,22 +58,32 @@ that descend from the active revision.  The managed bare Git store is private,
 and no credentials, hooks, user Git configuration, working branches, or
 second LaunchAgent are needed.
 
-The launcher stages `scripts/` and `config/` under the candidate commit.
+The launcher stages a content-addressed snapshot of `scripts/` and `config/`.
 It rejects bad archive paths and links, requires the scheduler and policy
-files, checks Python syntax, and probes `--help` with an isolated home before
-changing the pointer.  That probe returns before the Maintain store opens;
-it is not a scheduler tick.  The atomically replaced pointer affects only
+files, checks Python syntax, and probes the scheduler’s `--help` and the
+updater payload with an isolated home before changing the pointer.  These
+probes return before the Maintain store opens; they are not scheduler ticks. 
+The atomically replaced pointer affects only
 the next exec: a running tick keeps the same physical script and helper files.
 If the network, ancestry, staging, or preflight fails, the last known good
 revision still runs on that tick.  No update rewrites a working checkout, and
 no tick is retried after exec as the first attempt may already have done work.
 
-The launcher is the stable, reviewed bootstrap, separate from the app and
-its automatically refreshed maintenance scripts.  Updating the bootstrap
-itself is a separate approved deployment, not a self-modifying download.
-Older revisions are retained for review or recovery and are not deleted by
-this updater.  An ordinary scheduler tick after rollout is the runtime
-receipt; a green fixture or an activation message alone is not.
+The installed launcher is deliberately a small stable dispatcher.  It
+reads the active receipt and starts that revision’s `maintain-runtime.py`.
+The updater itself therefore advances from main alongside the scheduler;
+its candidate probe must pass before the receipt is changed.  The dispatcher
+does not fetch, modify itself or contain update policy.
+
+A merge that leaves both source trees unchanged advances the main receipt
+without staging another copy or rerunning probes.  New archives are limited
+to 12 MiB and staging will not deliberately consume the final 256 MiB of
+free disk space; the deferred update log names the candidate and reason. 
+The updater does not delete older trees, because existing script references
+or recovery work may still use them.  This is a free-space guard, not a fixed
+release count that stops future updates on a healthy disk.  An ordinary tick
+after rollout is the runtime receipt; a green fixture or activation message
+alone is not.
 
 Rollback of the **retarget** means a failed switch can restore the previous
 plist and loaded job instead of silently leaving cleanup disabled.  It does
