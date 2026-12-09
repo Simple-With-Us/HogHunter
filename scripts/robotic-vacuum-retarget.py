@@ -158,6 +158,12 @@ def housekeeper_lock(wait_seconds):
     from vacuum.lock import HousekeeperLock, LockHeld
 
     path = Path(os.path.expanduser(os.environ.get("HH_RETARGET_LOCK", DEFAULT_LOCK)))
+    # HOUSEKEEPER_LOCK_OWNER=1 is the lock's re-entrancy marker for a process
+    # that already holds it.  This command is never that process, and an
+    # inherited marker would make HousekeeperLock skip acquiring altogether
+    # (Kody on #465), so it is cleared:  this command always takes the lock
+    # for itself.  If a parent really holds it, the take fails as held.
+    os.environ.pop("HOUSEKEEPER_LOCK_OWNER", None)
     deadline = time.monotonic() + wait_seconds
     while True:
         lock = HousekeeperLock(path)

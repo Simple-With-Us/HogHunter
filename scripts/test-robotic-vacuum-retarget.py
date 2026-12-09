@@ -460,8 +460,9 @@ class RetargetTests(unittest.TestCase):
         peer = HousekeeperLock(retarget.Path(self.lock_path))
         peer.__enter__()
         try:
-            # The peer's re-entrancy marker would let this process walk in.
-            os.environ.pop("HOUSEKEEPER_LOCK_OWNER", None)
+            # The peer's re-entrancy marker is still set, as an inherited one
+            # would be (Kody on #465):  the retarget must not walk in on it.
+            self.assertEqual(os.environ.get("HOUSEKEEPER_LOCK_OWNER"), "1")
             self.assertEqual(self.run_main("--repo", self.new_repo, "--wait-seconds", "0"), 3)
         finally:
             os.environ["HOUSEKEEPER_LOCK_OWNER"] = "1"
