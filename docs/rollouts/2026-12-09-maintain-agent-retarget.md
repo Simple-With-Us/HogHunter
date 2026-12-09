@@ -69,11 +69,29 @@ If the network, ancestry, staging, or preflight fails, the last known good
 revision still runs on that tick.  No update rewrites a working checkout, and
 no tick is retried after exec as the first attempt may already have done work.
 
-The installed launcher is deliberately a small stable dispatcher.  It
-reads the active receipt and starts that revision’s `maintain-runtime.py`.
-The updater itself therefore advances from main alongside the scheduler;
-its candidate probe must pass before the receipt is changed.  The dispatcher
-does not fetch, modify itself or contain update policy.
+The installed launcher retains sole authority to activate a validated
+receipt and dispatch cleanup.  It starts the active revision’s updateable
+`maintain-runtime.py` only as a bounded planner.  The planner cannot start
+cleanup or activate a revision through its protocol; it reports a staged
+candidate, which the stable launcher checks against fetched main and then
+activates.  Startup probes require a versioned response to a fresh challenge;
+an empty module, no-op, or bare success is not a passing probe.
+
+A missing, broken, or malformed planner cannot stop maintenance or strand
+future fixes.  The stable launcher logs the failure and can fetch and stage a
+main fix itself.  If the stable path also fails before dispatch, the verified
+baseline still gets one run.  A routine update deferral logs its reason and
+does not repeat a network attempt.  Cleanup is exec’d exactly once, outside
+the fallback; a scheduler failure after activation is never interpreted as
+permission to repeat cleanup or automatically reverse the active release.
+The installed bootstrap is a reviewed deployment artifact.  If that stable
+code itself needs replacing, stage a fresh managed root from reviewed main
+and use the same retarget procedure and backup to switch it; never rewrite a
+running launcher in place.
+
+The source accepted here is the repository’s protected main tip, not a second
+independent review channel.  The required macOS CI job runs the updater and
+retarget fixtures as well as the separate release-safety job.
 
 A merge that leaves both source trees unchanged advances the main receipt
 without staging another copy or rerunning probes.  New archives are limited
