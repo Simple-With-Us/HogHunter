@@ -1415,13 +1415,24 @@ private struct ServerCleanupSchedule: View {
 
     private static func detail(_ run: CompanionServerMaintenanceRun) -> String {
         var parts = [run.outcomeTitle]
-        if let delta = run.observedFreeDeltaBytes {
+        if let fleetDelta = run.fleetExtraObservedFreeDeltaBytes {
+            if let rootDelta = run.observedFreeDeltaBytes {
+                parts.append(deltaDetail("Root", delta: rootDelta))
+            }
+            parts.append(deltaDetail("Fleet", delta: fleetDelta))
+        } else if let delta = run.observedFreeDeltaBytes {
             if delta > 0 { parts.append("\(bytes(delta)) more available") }
             else if delta < 0 { parts.append("\(bytes(Int64(clamping: delta.magnitude))) less available") }
         }
         if let removed = run.removedCount, removed > 0 { parts.append("\(removed) removed") }
         else if let candidates = run.candidateCount, candidates > 0 { parts.append("\(candidates) eligible") }
         return parts.joined(separator: " · ")
+    }
+
+    private static func deltaDetail(_ label: String, delta: Int64) -> String {
+        if delta > 0 { return "\(label) \(bytes(delta)) more available" }
+        if delta < 0 { return "\(label) \(bytes(Int64(clamping: delta.magnitude))) less available" }
+        return "\(label) unchanged"
     }
 }
 

@@ -787,6 +787,22 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(all(not f.exists() for f in uv_files + pip_files))
         self.assertTrue(all(f.exists() for f in npm_a + npm_b))
 
+    def test_walk_files_caches_protected_per_directory(self):
+        for i in range(10):
+            self.make_file(f"root/.npm/_cacache/bucket/{i}.dat", b"x")
+        calls = []
+        real_protected = self.tool.protected
+
+        def counted_protected(path):
+            calls.append(path)
+            return real_protected(path)
+
+        with patch.object(self.tool, "protected", side_effect=counted_protected):
+            candidates = self.tool.walk_files("node-package-cache")
+        self.assertEqual(len(candidates), 10)
+        bucket = self.tool.path("/root/.npm/_cacache/bucket")
+        self.assertEqual(calls.count(bucket), 1)
+
     def test_fleet_lane_deps_bounds_aggregate_visits_and_marks_incomplete_when_truncated(self):
         lane1 = self.root / "mnt/fleet-extra/apps/lanes/App/a-first"
         lane1.mkdir(parents=True)

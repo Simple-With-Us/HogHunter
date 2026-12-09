@@ -81,7 +81,9 @@ WALK_SPECS = {
                           r"[A-Za-z0-9_.+%~-]+", 7 * 86400, 8),
     "journal-archived": (("/var/log/journal",), r"[A-Za-z0-9@_.-]+\.journal~", 30 * 86400, 2),
 }
-WALK_LIMIT = 200000
+# Real /mnt/fleet-extra pnpm/npm caches hold 200k+ entries across roots; keep
+# aggregate accounting while giving headroom alongside per-directory protected() caching.
+WALK_LIMIT = 400000
 SCRATCH_ROOTS = ("/mnt/fleet-extra/apps/scratch", "/mnt/fleet-extra/agent-cache/tmp", "/mnt/fleet-extra/scratch")
 SCRATCH_AGE = 3 * 86400
 LANE_DEPS_ROOT = "/mnt/fleet-extra/apps/lanes"
@@ -639,11 +641,18 @@ class Maintenance:
             return candidates
         candidates = []
         visited = 0
+        protected_cache = {}
         for root_path in roots:
             if strategy == "fleet-agent-cache":
                 visited = 0
             root = self.path(root_path)
-            if not root.exists() or root.is_symlink() or self.protected(root):
+            if not root.exists() or root.is_symlink():
+                continue
+            dir_protected = protected_cache.get(root)
+            if dir_protected is None:
+                dir_protected = self.protected(root)
+                protected_cache[root] = dir_protected
+            if dir_protected:
                 continue
             intended = self.intended_device(root_path)
             real = self.device_of(root)
@@ -665,6 +674,7 @@ class Maintenance:
                         listing = list(entries)
                 except OSError:
                     continue
+                dir_protected = None
                 for entry in listing:
                     self.check()
                     visited += 1
@@ -696,7 +706,12 @@ class Maintenance:
                         continue
                     if self.clock() - max(s.st_mtime, s.st_ctime) < age:
                         continue
-                    if self.protected(directory):
+                    if dir_protected is None:
+                        dir_protected = protected_cache.get(directory)
+                        if dir_protected is None:
+                            dir_protected = self.protected(directory)
+                            protected_cache[directory] = dir_protected
+                    if dir_protected:
                         continue
                     candidates.append((entry.path, s))
         candidates.sort(key=lambda item: item[0])
@@ -705,10 +720,17 @@ class Maintenance:
     def scratch_candidates(self):
         """Idle regular files (>= SCRATCH_AGE) under SCRATCH_ROOTS, skipping .git and node_modules."""
         candidates = []
+        protected_cache = {}
         for root_path in SCRATCH_ROOTS:
             visited = 0
             root = self.path(root_path)
-            if not root.exists() or root.is_symlink() or self.protected(root):
+            if not root.exists() or root.is_symlink():
+                continue
+            dir_protected = protected_cache.get(root)
+            if dir_protected is None:
+                dir_protected = self.protected(root)
+                protected_cache[root] = dir_protected
+            if dir_protected:
                 continue
             intended = self.intended_device(root_path)
             real = self.device_of(root)
@@ -731,6 +753,7 @@ class Maintenance:
                     # Any directory holding a .git file or directory is a checkout/worktree:
                     # never strip files or descend inside it.
                     continue
+                dir_protected = None
                 for entry in listing:
                     self.check()
                     visited += 1
@@ -758,7 +781,12 @@ class Maintenance:
                         continue
                     if self.clock() - max(s.st_mtime, s.st_ctime) < SCRATCH_AGE:
                         continue
-                    if self.protected(directory):
+                    if dir_protected is None:
+                        dir_protected = protected_cache.get(directory)
+                        if dir_protected is None:
+                            dir_protected = self.protected(directory)
+                            protected_cache[directory] = dir_protected
+                    if dir_protected:
                         continue
                     candidates.append((entry.path, s))
         candidates.sort(key=lambda item: item[0])

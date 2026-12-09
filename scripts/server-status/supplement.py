@@ -974,6 +974,7 @@ def maintenance_history(path=MAINTENANCE_AUDIT, limit=MAINTENANCE_HISTORY_LIMIT)
             if isinstance(item.get('candidate_count'), int) and not isinstance(item.get('candidate_count'), bool):
                 candidates += item['candidate_count']
         delta = record.get('observed_free_delta_bytes')
+        fleet_delta = record.get('fleet_extra_observed_free_delta_bytes')
         mode = record.get('mode')
         status = record.get('status')
         finished = record.get('finished_at')
@@ -983,6 +984,9 @@ def maintenance_history(path=MAINTENANCE_AUDIT, limit=MAINTENANCE_HISTORY_LIMIT)
             'status': status if isinstance(status, str) and len(status) <= 24 else None,
             'observed_free_delta_bytes': (int(delta) if isinstance(delta, int)
                                          and not isinstance(delta, bool) else None),
+            'fleet_extra_observed_free_delta_bytes': (
+                int(fleet_delta) if isinstance(fleet_delta, int)
+                and not isinstance(fleet_delta, bool) else None),
             'removed_count': removed,
             'candidate_count': candidates,
             'strategy_count': len([s for s in strategies if isinstance(s, dict)]),

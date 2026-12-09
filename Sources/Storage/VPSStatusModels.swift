@@ -660,6 +660,9 @@ struct VPSMaintenance: Codable, Equatable, Sendable {
         /// Signed: the measured change in the volume's free space while the
         /// run happened, which other activity can make negative.
         let observedFreeDeltaBytes: Int64?
+        /// Signed: the measured change in the fleet volume's free space while
+        /// the run happened, or nil on hosts without a fleet volume.
+        let fleetExtraObservedFreeDeltaBytes: Int64?
         let removedCount: Int?
         let candidateCount: Int?
         let strategyCount: Int?
@@ -669,6 +672,7 @@ struct VPSMaintenance: Codable, Equatable, Sendable {
             case mode
             case status
             case observedFreeDeltaBytes = "observed_free_delta_bytes"
+            case fleetExtraObservedFreeDeltaBytes = "fleet_extra_observed_free_delta_bytes"
             case reclaimedBytes = "reclaimed_bytes"
             case removedCount = "removed_count"
             case candidateCount = "candidate_count"
@@ -685,6 +689,8 @@ struct VPSMaintenance: Codable, Equatable, Sendable {
             // still shows its freed bytes instead of a blank.
             observedFreeDeltaBytes = try container.decodeIfPresent(Int64.self, forKey: .observedFreeDeltaBytes)
                 ?? container.decodeIfPresent(Int64.self, forKey: .reclaimedBytes)
+            fleetExtraObservedFreeDeltaBytes = try container.decodeIfPresent(
+                Int64.self, forKey: .fleetExtraObservedFreeDeltaBytes)
             removedCount = try container.decodeIfPresent(Int.self, forKey: .removedCount)
             candidateCount = try container.decodeIfPresent(Int.self, forKey: .candidateCount)
             strategyCount = try container.decodeIfPresent(Int.self, forKey: .strategyCount)
@@ -696,18 +702,22 @@ struct VPSMaintenance: Codable, Equatable, Sendable {
             try container.encodeIfPresent(mode, forKey: .mode)
             try container.encodeIfPresent(status, forKey: .status)
             try container.encodeIfPresent(observedFreeDeltaBytes, forKey: .observedFreeDeltaBytes)
+            try container.encodeIfPresent(fleetExtraObservedFreeDeltaBytes, forKey: .fleetExtraObservedFreeDeltaBytes)
             try container.encodeIfPresent(removedCount, forKey: .removedCount)
             try container.encodeIfPresent(candidateCount, forKey: .candidateCount)
             try container.encodeIfPresent(strategyCount, forKey: .strategyCount)
         }
 
         init(finishedAt: String?, mode: String?, status: String?,
-             observedFreeDeltaBytes: Int64?, removedCount: Int?,
+             observedFreeDeltaBytes: Int64?,
+             fleetExtraObservedFreeDeltaBytes: Int64? = nil,
+             removedCount: Int?,
              candidateCount: Int?, strategyCount: Int?) {
             self.finishedAt = finishedAt
             self.mode = mode
             self.status = status
             self.observedFreeDeltaBytes = observedFreeDeltaBytes
+            self.fleetExtraObservedFreeDeltaBytes = fleetExtraObservedFreeDeltaBytes
             self.removedCount = removedCount
             self.candidateCount = candidateCount
             self.strategyCount = strategyCount

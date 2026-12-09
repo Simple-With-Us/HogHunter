@@ -116,6 +116,7 @@ enum CompanionServerStatusBuilder {
                     mode: run.mode,
                     status: run.status,
                     observedFreeDeltaBytes: run.observedFreeDeltaBytes,
+                    fleetExtraObservedFreeDeltaBytes: run.fleetExtraObservedFreeDeltaBytes,
                     removedCount: run.removedCount,
                     candidateCount: run.candidateCount
                 )
