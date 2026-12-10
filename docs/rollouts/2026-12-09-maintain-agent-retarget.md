@@ -29,23 +29,33 @@ The plist keeps `RunAtLoad`, so the bootstrap starts one scheduler tick at once.
 
 Checking that no tick is running and booting the job out are two separate `launchctl` calls, so an interval tick could start between them (Kody on #465).  The script therefore holds the same housekeeper lock the ticks take (`~/.claude-disk-janitor/.housekeeper.lock`, through `scripts/vacuum/lock.py`) from before the idle check until the switch ends, rollback included.  A tick that starts in that window finds the lock held and steps aside instead of cleaning, records no run and tries again at the next interval.  So the bootout can only stop a tick that is not cleaning.  The bootstrap's `RunAtLoad` tick steps aside the same way when it starts before the lock is released.  If a cleaning run holds the lock for longer than `--wait-seconds`, nothing changes.
 
-## Running it (waits for the owner)
+## Fleet-OPS owns the plist
 
-This changes a background job on the owner's Mac, so nothing here has run there.  The owner chooses one route:
+The Mac's plist is not the only copy.  Fleet-OPS keeps the canonical one at `automation/mac/launchagents/com.simplewithus.hoghunter.robotic-vacuum.plist`, and the Mac automation sync (`automation/mac/sync/mac-automation-sync.py`) compares every tracked plist with the live copy on each run.  When the bytes differ it writes the Fleet-OPS copy over the live one and reloads the job, whether or not that file changed in Fleet-OPS.  So a path change made only on the Mac, by this script or by hand, lasts until the next sync.  On December 9 a retarget made before Fleet-OPS changed was put back about five minutes later, which is how this was found (Jet, Zulip `HH-274 Maintain store temp files`).
+
+Three rules follow:
+
+- **Change Fleet-OPS first.**  Any change to this job's path, schedule or settings lands in the Fleet-OPS plist before anything changes on the Mac.  Fleet-OPS #398 (`84d8a96a`) points the canonical copy at the managed runtime.
+- **Switch after the merge, before the next sync.**  The sync's own reload does not take the housekeeper lock and does not wait for a running tick.  For a switch that does, run this script after the Fleet-OPS change merges and before the next sync, and check that it writes the same bytes as the Fleet-OPS blob.  The sync then finds the live copy already matching and only checks that the job is loaded.
+- **Roll back through Fleet-OPS.**  `--rollback` alone is undone at the next sync, because the sync puts the Fleet-OPS copy back.  A rollback reverts the Fleet-OPS change first, then switches the same way.
+
+## Running it
+
+This changes a background job on the owner's Mac.  Jet ran route A on December 9 after Fleet-OPS #398 merged, finishing at 6:22 PM with the live plist byte-identical to the Fleet-OPS blob (`c6d2636b`).  The runtime proof in step 4 was still pending then.  The routes:
 
 **A. Managed checkout (HH-276).**
 
 1. From the exact reviewed main revision containing the updater, use
    `python3 scripts/maintain-runtime.py --stage <full-reviewed-main-sha>`.
    It stages a separate runtime at `~/apps/lanes/_managed/hoghunter/maintain-runtime` and prints the launcher path.  Verify the staged commit; this command neither edits the integration checkout nor loads a job.
-2. From the same reviewed source, run
+2. Land the same path in the Fleet-OPS plist first (see Fleet-OPS owns the plist; done in Fleet-OPS #398).  Then, from the same reviewed source and before the next sync, run
    `python3 scripts/robotic-vacuum-retarget.py --repo "$HOME/apps/lanes/_managed/hoghunter/maintain-runtime" --dry-run`.
-   Compare the old and new paths before running without `--dry-run`.  Keep the backup path it prints.
+   Compare the old and new paths before running without `--dry-run`, and check the result is byte-identical to the Fleet-OPS blob.  Keep the backup path it prints.
 3. The shims in `scripts/shims/` find the repository through `HOGHUNTER_REPO`, or `~/Code/HogHunter` when it is unset.  Check whether anything still calls them, and set the variable where it does.
 4. Proof: after the bootstrap tick, wait for the next interval tick.  It counts when `launchctl print` names the managed path, the log shows that tick finished with exit 0, the managed `current.json` receipt and activation log name the expected `main` commit, and the HH-274 sweep of stale temp files (`prune_stale_temps`) has run, so the leftover `partial-run.json.*.tmp` files are gone.
-5. Rollback: `python3 scripts/robotic-vacuum-retarget.py --rollback <backup dir>`.
+5. Rollback: revert the Fleet-OPS change (#398), then, after that revert merges and before the next sync, run `python3 scripts/robotic-vacuum-retarget.py --rollback <backup dir>`.  Check the restored bytes match the reverted Fleet-OPS blob; if they do not, the next sync replaces them.  A `--rollback` with no Fleet-OPS revert is undone at the next sync.
 
-**B. Switch the integration tree.**  `git -C ~/Code/HogHunter switch main`.  code-main-keeper then keeps it current.  This needs no script, but it breaks again whenever someone leaves the tree on a branch.
+**B. Switch the integration tree.**  `git -C ~/Code/HogHunter switch main`.  code-main-keeper then keeps it current.  This needs no script, but it breaks again whenever someone leaves the tree on a branch.  Since #398 it also needs the Fleet-OPS plist to name `~/Code/HogHunter` again.
 
 
 ### Automatic updates
@@ -117,4 +127,5 @@ plist and loaded job instead of silently leaving cleanup disabled.  It does
 not revert `main` or change the working checkout.  For a failed code release,
 land its fix or revert on `main` so the next validated descendant advances
 normally; use the documented retarget rollback if the scheduler itself needs
-to return to the prior job before then.
+to return to the prior job before then.  That rollback starts with a revert of
+the Fleet-OPS plist, as route A step 5 says, or the next sync undoes it.
