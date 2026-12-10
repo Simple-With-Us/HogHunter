@@ -41,7 +41,15 @@ Three rules follow:
 
 ## Running it
 
-This changes a background job on the owner's Mac.  Jet ran route A on December 9 after Fleet-OPS #398 merged, finishing at 6:22 PM with the live plist byte-identical to the Fleet-OPS blob (`c6d2636b`).  The runtime proof in step 4 was still pending then.  The routes:
+This changes a background job on the owner's Mac.  Jet ran route A on December 9 after Fleet-OPS #398 merged, finishing at 6:22 PM with the live plist byte-identical to the Fleet-OPS blob (`c6d2636b`).
+
+Runtime proof, as Jet read it on the Mac over SSH with no manual tick, sync or further switch:
+
+- The first ordinary scheduled run from the managed runtime exited 0 at 6:27 PM.  The managed receipt named Hog Hunter `main` at `87fc4c4f`.
+- The next natural Fleet-OPS sync (run 56, logged at 7:04 PM) mirrored Fleet-OPS `84d8a96a` and installed 0 plists, with 0 drift.  The loaded path and the live plist (`c6d2636b`) were unchanged after it, with the 300-second interval and last exit 0.
+- The HH-274 sweep of stale temp files ran on the managed runtime's first run, before the 6:04 PM revert, and removed six files.
+
+The routes:
 
 **A. Managed checkout (HH-276).**
 
