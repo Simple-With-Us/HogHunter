@@ -1876,4 +1876,72 @@ final class ActivityFocusTests: XCTestCase {
             "the step was written to after a put-back that was in flight"
         )
     }
+
+    /// A fresh write of a step ends a put-back of that step that was
+    /// still in flight.
+    ///
+    /// The intent to put a step back can be left on the disk when the
+    /// journal could not be written after the setter failed, or when the
+    /// app died between the intent and the setter.  A later write of the
+    /// same step supersedes that put-back, so the record must not keep
+    /// the flag:  a restore that sees it refuses to put the value back,
+    /// and the process stays at the priority Focus gave it for good.
+    func testAFreshWriteEndsAPutBackThatWasInFlight() {
+        let machine = FakeMachine()
+        let helper = identity(119)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(119, name: "Helper")]
+        )
+        XCTAssertEqual(machine.states[helper]?.nice, 5, "the first change did not land")
+
+        // The put-back fails and the intent to take it back cannot be
+        // written, so the disk is left saying a put-back is in flight
+        // while the value still holds what Focus wrote.
+        let key = machine.writeKey(helper, .nice)
+        machine.failures[key] = (
+            after: machine.writeCounts[key] ?? 0,
+            error: .failed("the setter failed")
+        )
+        machine.saveFailsAfter = machine.savedJournals.count + 1
+        _ = controller.restoreAll()
+
+        let onDisk = machine.savedJournals.last
+        XCTAssertEqual(
+            onDisk?.entries.first?.steps.first { $0.step == .nice }?.restoring,
+            true,
+            "the intent was not left on the disk: \(onDisk?.entries ?? [])"
+        )
+        XCTAssertEqual(machine.states[helper]?.nice, 5, "the value did not hold what Focus wrote")
+
+        // The app is opened again and Focus writes the step once more.
+        machine.saveFailsAfter = nil
+        machine.failures.removeValue(forKey: key)
+        machine.journal = onDisk ?? machine.journal
+        let reopened = machine.controller()
+
+        _ = reopened.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(119, name: "Helper")]
+        )
+        XCTAssertEqual(machine.states[helper]?.nice, 10, "the fresh write did not land")
+
+        // The fresh write ends the put-back that was in flight, so the
+        // value can be put back the way it was found.
+        let outcomes = reopened.restoreAll()
+
+        XCTAssertEqual(machine.states[helper]?.nice, 0, "the value was not put back: \(machine.writes)")
+        XCTAssertTrue(
+            outcomes.contains { outcome in
+                guard case .restored = outcome else { return false }
+                return true
+            },
+            "the restore did not report the put-back: \(outcomes)"
+        )
+    }
 }

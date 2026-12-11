@@ -872,6 +872,14 @@ enum ActivityFocus {
                 let attempt = Attempt(from: liveValue, to: value, landed: false)
                 if let index = records.firstIndex(where: { $0.step == step }) {
                     records[index].attempts.append(attempt)
+                    // A fresh write of this step supersedes a put-back of
+                    // it that was still in flight.  The new write is what
+                    // the record is about now, so the older intent must
+                    // not keep the step from being put back:  a restore
+                    // that found the flag would refuse to put the value
+                    // back, and the process would stay at the priority
+                    // Focus gave it for good.
+                    records[index].restoring = false
                 } else {
                     records.append(
                         StepRecord(step: step, original: original, attempts: [attempt])

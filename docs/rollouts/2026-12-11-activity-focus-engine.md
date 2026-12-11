@@ -289,6 +289,34 @@ The doubles that carry these are `testAMismatchEndsTheOwnershipOfThatStep`,
 `testAFailedIntentSaveLeavesTheStepRetriable` and
 `testAPutBackInFlightIsNotOverwrittenAfterAManualChange`.
 
+## The Rule the Fifth Review Named
+
+A code review of the branch named one more defect, and it was in the same
+place as the one before it:  the engine knew something and did not write it
+down.
+
+**A fresh write of a step ends a put-back of that step that was still in
+flight.**  The mark that says a put-back is in flight is left behind when a
+save that carries it fails, or when the app dies between that save and the
+setter.  A later write of the same step appended a new attempt to the same
+record and left the mark on it, so the record said a put-back was still in
+flight when the value on the process was one Focus had just written.  Every
+restore and every recovery then read the mark, could not tell that put-back
+apart from a change somebody else had made, and refused to put the value
+back.  The process kept the priority Focus gave it for good, and no later
+restore could undo that, because the mark was never taken back.
+
+The new write supersedes the old put-back, so the mark is cleared when the
+new attempt is appended to the record.  The value on the process is then one
+Focus wrote, which is exactly what a put-back needs to see, and the step can
+be put back the way it was found.
+
+The double that carries this is `testAFreshWriteEndsAPutBackThatWasInFlight`.
+It puts a put-back in flight and leaves the mark on the disk, writes the step
+again, and asks for the value to be put back.  Before the fix it failed:  the
+value stayed at the priority Focus gave it and the restore reported that the
+journal said a put-back was in flight.
+
 ## How It Was Verified
 
 The pre-fix engine fails `testARecycledPidIsNeverRestored` with a fatal
@@ -299,7 +327,7 @@ the real test file and nothing else, so it exercises the same code CI
 compiles.  It needs no app bundle, and therefore raises no removable-volume
 permission prompt, which a local `xcodebuild` from a lane would.
 
-The suite is fifty-eight tests.  Each rule is proved by a mutation rather
+The suite is fifty-nine tests.  Each rule is proved by a mutation rather
 than by an assertion alone.  The engine is broken in exactly one way at a time and the
 one test that names that defect has to fail, with no fatal error and no
 build failure anywhere in the run:
@@ -368,6 +396,8 @@ build failure anywhere in the run:
   `testAPutBackInFlightIsNotOverwrittenAfterAManualChange` fail.
 - Accepting any value that ever appears in a step's record makes
   `testASecondStopWithoutAReopenLeavesTheManualValueAlone` fail.
+- Leaving a put-back that was in flight marked when a step is written again
+  makes `testAFreshWriteEndsAPutBackThatWasInFlight` fail.
 
 ## What Is Not Verified
 
