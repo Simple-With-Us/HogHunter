@@ -362,14 +362,24 @@ The iOS companion does not compile these files.  The `HogHunterIOS` target
 lists its sources one by one, and none of them is under `Sources/Storage`,
 so the engine is Mac-only until a later slice turns on the write path.
 
-One limitation a later review named is not fixed here, and it is named
-because the next slice has to carry it:  the restore setter still runs before
-the retirement is written down, so a retirement save that fails, or an app
-that dies between the two, can leave the previous record looking owned on
-reopen.  The double that proves a retirement reached the disk when the
-save after it failed is a different case, and it does not close this one.  Before the live writer turns on, a crash or a failed retirement save followed
-by a manual change has to fail closed under doubles, and a backend that
-cannot tell the two apart must not overwrite that value automatically.  This slice has no live writer, so no value is at risk from it today.
+The limitation a later review named is closed here, and the way it is closed
+is worth stating plainly, because it is a refusal rather than a repair.  The intent to put a step back is written down before the setter runs, so a
+retirement save that fails, or an app that dies between the setter and the
+retirement, leaves a record that says a put-back of that step was in
+flight.  On the next start the engine cannot tell a setter that never ran from
+one that ran and was never written down, so it does not guess:  the value is
+left alone and the refusal is reported, because the backend cannot prove the
+change was Focus's.  That is what `testAPutBackInFlightIsNotOverwrittenAfterAManualChange`
+proves, and it is the fail-closed case the review asked for.
+
+What that leaves open is the other side of it.  The engine refuses to put a
+value back when it cannot prove the value is Focus's own work, so a crash in
+the middle of a put-back can leave a process lower than it was found until
+something else resolves it.  That is a cost of failing closed, and the next
+slice has to decide how it is settled:  either the backend can tell the two
+apart and the engine asks it, or the owner is told which value was left
+alone and why.  This slice has no live writer, so no value is at risk from it
+today.
 
 The journal is still scanned once per candidate and once per step, so the
 cost of an apply is the number of journal entries times the number of

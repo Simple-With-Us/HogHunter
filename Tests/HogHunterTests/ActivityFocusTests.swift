@@ -1379,19 +1379,27 @@ final class ActivityFocusTests: XCTestCase {
         )
         machine.states[helper] = ActivityFocus.State(nice: 3, darwinBackground: true)
 
-        // The save that carries the retirement lands, and the save after it
-        // does not, so the failure that has to be reported is the last one.
+        // The restore writes the journal four times:  the ownership of the
+        // step somebody else changed ends, the intent to put the other step
+        // back is written down, that step is put back and its retirement is
+        // written down, and the journal is written at the end.  The failure
+        // that has to be reported is the last of those four, so the earlier
+        // three have to land.
         let savesBefore = machine.saveAttempts
-        machine.saveFailsOnAttempt = savesBefore + 2
+        machine.saveFailsOnAttempt = savesBefore + 4
 
         let outcomes = controller.restoreAll()
 
+        // The failure that has to be reported is the one about the save at
+        // the end, and it says so.  A failure about any other save is a
+        // different thing, and a test that cannot tell them apart does not
+        // prove that the last one is reported.
         XCTAssertTrue(
             outcomes.contains { outcome in
                 guard case .failed(let reason) = outcome else { return false }
-                return reason.contains("journal")
+                return reason.contains("the record of what was put back is not on the disk")
             },
-            "the failed save was not reported: \(outcomes)"
+            "the failed final save was not reported: \(outcomes)"
         )
     }
 
