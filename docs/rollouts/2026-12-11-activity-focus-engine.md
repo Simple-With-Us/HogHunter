@@ -230,6 +230,53 @@ Both have doubles that fail when the rule is broken:
 `testARetirementThatReachedTheDiskSurvivesAFailedFinalSave` and
 `testAFailedFinalSaveIsReported`.
 
+## The Ownership Rules the Fourth Review Named
+
+The fourth review of the branch named one more gap in who owns a value, and
+it was the same shape as the gap before it:  the engine knew something and
+did not write it down.
+
+**A definite mismatch ends the ownership of that step, and the end of it
+reaches the disk.**  The restore flagged a live value that was neither the
+value the step was found at nor a value Focus wrote, and it called that a
+change somebody else made, but it left the step in the journal as Focus's
+work.  So a value that later happened to match an earlier write of Focus's
+was taken back up as Focus's own work and put back, overwriting a manual
+change.  A mismatch now ends the ownership of that step, and the end of it
+is written to the journal before the restore moves on, so a reopen reads it
+and a second Stop does not reclaim it.
+
+**Only that step is retired.**  The two steps of a candidate are judged on
+their own, so a step whose value was changed by something else ends there and
+the other step still goes through its own put-back.  The step that had the
+definite mismatch is the one whose ownership ends, and the step that was
+still Focus's own work is still put back.
+
+**An unknown read and a failed restore keep the step retriable.**  A read
+that could not be answered says nothing about the value, and a put-back that
+did not land leaves the value holding what Focus wrote, so in both cases the
+step is still Focus's work and can be tried again.  The intent to put a step
+back is therefore taken back when the put-back does not land, and an unknown
+read keeps the entry in the journal.
+
+**The intent to put a step back is on the disk before the setter runs.**
+That was the limitation the third review said the next slice had to carry,
+and this slice closes it.  The journal says a put-back of that step is in
+flight before the setter is called, so a restart can tell a setter that never
+ran from one that ran and was never written down.  When the two cannot be
+told apart, the value is left alone and the refusal is reported, because the
+backend cannot prove the change was Focus's.  A save that carries the intent
+and fails stops the put-back before the setter runs.
+
+The doubles that carry these are `testAMismatchEndsTheOwnershipOfThatStep`,
+`testTheOwnershipIsNotReclaimedAfterAReopen`,
+`testASecondStopWithoutAReopenLeavesTheManualValueAlone`,
+`testAnUnknownReadKeepsTheOwnershipRetriable`,
+`testAFailedRestoreOfAStillOwnedValueKeepsTheOwnershipRetriable`,
+`testTheIntentToPutABackIsOnTheDiskBeforeTheSetterRuns`,
+`testAFailedIntentSaveStopsThePutBack` and
+`testAPutBackInFlightIsNotOverwrittenAfterAManualChange`.
+
 ## How It Was Verified
 
 The pre-fix engine fails `testARecycledPidIsNeverRestored` with a fatal
@@ -240,7 +287,7 @@ the real test file and nothing else, so it exercises the same code CI
 compiles.  It needs no app bundle, and therefore raises no removable-volume
 permission prompt, which a local `xcodebuild` from a lane would.
 
-The suite is forty-eight tests.  Each rule is proved by a mutation rather
+The suite is fifty-six tests.  Each rule is proved by a mutation rather
 than by an assertion alone.  The engine is broken in exactly one way at a time and the
 one test that names that defect has to fail, with no fatal error and no
 build failure anywhere in the run:
@@ -282,6 +329,29 @@ build failure anywhere in the run:
   `testARetirementThatReachedTheDiskSurvivesAFailedFinalSave` fail.
 - Swallowing a failed final save instead of reporting it makes
   `testAFailedFinalSaveIsReported` fail.
+- Not ending the ownership of a step whose live value is a definite mismatch
+  makes `testAMismatchEndsTheOwnershipOfThatStep` fail.
+- Ending the ownership of every step when one of them has a definite mismatch
+  makes `testAMismatchEndsTheOwnershipOfThatStep` fail.
+- Keeping a retired step pending, so a later value that matches an earlier
+  write of Focus's can be reclaimed, makes
+  `testTheOwnershipIsNotReclaimedAfterAReopen` fail.
+- Dropping the entry when a read could not be answered makes
+  `testAnUnknownReadKeepsTheOwnershipRetriable` fail.
+- Retiring a step whose put-back failed instead of keeping it makes
+  `testAFailedRestoreOfAStillOwnedValueKeepsTheOwnershipRetriable` fail.
+- Not taking back the intent to put a step back when the put-back did not
+  land makes `testAFailedRestoreOfAStillOwnedValueKeepsTheOwnershipRetriable`
+  fail.
+- Not writing the intent to put a step back down makes
+  `testTheIntentToPutABackIsOnTheDiskBeforeTheSetterRuns` fail.
+- Swallowing a failed save of the intent makes
+  `testAFailedIntentSaveStopsThePutBack` fail.
+- Putting back a step whose put-back was in flight and whose value was
+  changed by hand makes
+  `testAPutBackInFlightIsNotOverwrittenAfterAManualChange` fail.
+- Accepting any value that ever appears in a step's record makes
+  `testASecondStopWithoutAReopenLeavesTheManualValueAlone` fail.
 
 ## What Is Not Verified
 
@@ -296,12 +366,10 @@ One limitation a later review named is not fixed here, and it is named
 because the next slice has to carry it:  the restore setter still runs before
 the retirement is written down, so a retirement save that fails, or an app
 that dies between the two, can leave the previous record looking owned on
-reopen." + NB + "The double that proves a retirement reached the disk when the
-save after it failed is a different case, and it does not close this one." + NB +
-"Before the live writer turns on, a crash or a failed retirement save followed
+reopen.  The double that proves a retirement reached the disk when the
+save after it failed is a different case, and it does not close this one.  Before the live writer turns on, a crash or a failed retirement save followed
 by a manual change has to fail closed under doubles, and a backend that
-cannot tell the two apart must not overwrite that value automatically." + NB +
-"This slice has no live writer, so no value is at risk from it today.
+cannot tell the two apart must not overwrite that value automatically.  This slice has no live writer, so no value is at risk from it today.
 
 The journal is still scanned once per candidate and once per step, so the
 cost of an apply is the number of journal entries times the number of

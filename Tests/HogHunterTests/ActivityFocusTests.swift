@@ -33,6 +33,11 @@ final class ActivityFocusTests: XCTestCase {
         var readAnswers: [ActivityFocus.Identity: (after: Int, answer: ActivityFocus.Reading)] = [:]
         /// Every write that landed, in order.
         var writes: [(identity: ActivityFocus.Identity, step: ActivityFocus.Step, value: Int)] = []
+        /// The journal as it stood when each write was attempted, in order.
+        ///
+        /// It is how a test says that a record was on the disk before the
+        /// setter ran.
+        var journalsAtWrite: [ActivityFocus.Journal] = []
         /// The journal as it stood when the last write was attempted.
         var journalAtLastWrite: ActivityFocus.Journal?
         /// Every journal the controller saved, in order.
@@ -82,6 +87,7 @@ final class ActivityFocusTests: XCTestCase {
                 },
                 write: { identity, step, value in
                     machine.journalAtLastWrite = machine.savedJournals.last
+                    machine.journalsAtWrite.append(machine.savedJournals.last ?? machine.journal)
                     let name = machine.writeKey(identity, step)
                     machine.writeCounts[name, default: 0] += 1
                     if let failure = machine.failures[name],
@@ -1173,9 +1179,17 @@ final class ActivityFocusTests: XCTestCase {
             true,
             "a step that was put back was put back a second time"
         )
-        guard case .failed = second[0] else {
-            return XCTFail("expected a refusal, got \(second[0])")
+        // The ownership of the step somebody else changed ended at the first
+        // Stop and was written down, so the second Stop has nothing left to
+        // put back and the step that was put back is not put back again.
+        guard case .skipped = second[0] else {
+            return XCTFail("expected nothing left to put back, got \(second[0])")
         }
+        XCTAssertEqual(
+            controller.journal.entries.count,
+            0,
+            "an entry with nothing left to put back was kept in the journal"
+        )
     }
 
     // MARK: - The gate is asked of each step on its own
@@ -1319,10 +1333,14 @@ final class ActivityFocusTests: XCTestCase {
         )
         machine.states[helper] = ActivityFocus.State(nice: 3, darwinBackground: true)
 
-        // The save that carries the retirement lands, and the save after it
-        // does not, so the disk has to carry the retirement on its own.
+        // The restore writes the journal four times:  the ownership of the
+        // step somebody else changed ends, the intent to put the other step
+        // back is written down, that step is put back and its retirement is
+        // written down, and the journal is written at the end.  The save
+        // that carries the retirement lands and the save after it does not,
+        // so the disk has to carry the retirement on its own.
         let savesBefore = machine.saveAttempts
-        machine.saveFailsOnAttempt = savesBefore + 2
+        machine.saveFailsOnAttempt = savesBefore + 4
 
         let outcomes = controller.restoreAll()
 
@@ -1474,5 +1492,287 @@ final class ActivityFocusTests: XCTestCase {
         }
         XCTAssertEqual(machine.states[identity(102)]?.nice, 4, "a manual change was overwritten")
         XCTAssertEqual(controller.journal.entries.count, 1, "the entry was dropped instead of reported")
+    }
+
+    // MARK: - The ownership of a step somebody else changed
+
+    func testAMismatchEndsTheOwnershipOfThatStep() {
+        let machine = FakeMachine()
+        let helper = identity(110)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(110, name: "Helper")]
+        )
+        XCTAssertEqual(machine.states[helper]?.nice, 5)
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(110, name: "Helper")]
+        )
+        XCTAssertEqual(machine.states[helper]?.nice, 10)
+
+        // Somebody puts the value back to the write before the last one.
+        // That is not the write Focus last made, so it is not Focus's work.
+        machine.states[helper] = ActivityFocus.State(nice: 5, darwinBackground: true)
+
+        let outcomes = controller.restoreAll()
+
+        XCTAssertEqual(machine.states[helper]?.nice, 5, "a manual change was overwritten")
+        XCTAssertEqual(
+            machine.states[helper]?.darwinBackground,
+            false,
+            "the step with no definite mismatch was not put back"
+        )
+        let record = machine.savedJournals.last?.entries.first?.steps.first { $0.step == .nice }
+        XCTAssertEqual(record?.retired, true, "the ownership of the step did not end on the disk")
+        XCTAssertTrue(
+            outcomes.contains { outcome in
+                guard case .failed(let reason) = outcome else { return false }
+                return reason.contains("something else")
+            },
+            "the mismatch was not reported: \(outcomes)"
+        )
+    }
+
+    func testTheOwnershipIsNotReclaimedAfterAReopen() {
+        let machine = FakeMachine()
+        let helper = identity(111)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(111, name: "Helper")]
+        )
+        _ = controller.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(111, name: "Helper")]
+        )
+        machine.states[helper] = ActivityFocus.State(nice: 5, darwinBackground: true)
+        _ = controller.restoreAll()
+
+        // The end of the ownership is on the disk, so a reopen reads it.
+        machine.journal = machine.savedJournals.last ?? machine.journal
+        let reopened = machine.controller()
+        machine.states[helper] = ActivityFocus.State(nice: 10, darwinBackground: false)
+        let writesBefore = machine.writes.count
+
+        _ = reopened.recover()
+
+        XCTAssertEqual(machine.states[helper]?.nice, 10, "a manual change was overwritten after a reopen")
+        XCTAssertEqual(machine.writes.count, writesBefore, "the step was written to after a reopen")
+    }
+
+    func testASecondStopWithoutAReopenLeavesTheManualValueAlone() {
+        let machine = FakeMachine()
+        let helper = identity(112)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(112, name: "Helper")]
+        )
+        _ = controller.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(112, name: "Helper")]
+        )
+        machine.states[helper] = ActivityFocus.State(nice: 5, darwinBackground: true)
+        _ = controller.restoreAll()
+
+        let writesBefore = machine.writes.count
+        _ = controller.restoreAll()
+
+        XCTAssertEqual(machine.states[helper]?.nice, 5, "the second Stop overwrote a manual change")
+        XCTAssertEqual(machine.writes.count, writesBefore, "the second Stop wrote to the process")
+    }
+
+    func testAnUnknownReadKeepsTheOwnershipRetriable() {
+        let machine = FakeMachine()
+        let helper = identity(113)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(113, name: "Helper")]
+        )
+
+        // The read cannot be answered, so nothing is known about the value.
+        machine.readAnswers[helper] = (after: 0, answer: .unknown)
+
+        _ = controller.restoreAll()
+
+        let record = machine.savedJournals.last?.entries.first?.steps.first { $0.step == .nice }
+        XCTAssertNotEqual(
+            record?.retired,
+            true,
+            "an unknown read ended the ownership of the step, so it cannot be tried again"
+        )
+        XCTAssertEqual(
+            controller.journal.entries.count,
+            1,
+            "the entry was dropped instead of kept for another try"
+        )
+    }
+
+    func testAFailedRestoreOfAStillOwnedValueKeepsTheOwnershipRetriable() {
+        let machine = FakeMachine()
+        let helper = identity(114)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(114, name: "Helper")]
+        )
+
+        // The permission to change the value is gone, so the step is not
+        // put back and the ownership of it has to stay.
+        machine.failures[machine.writeKey(helper, .nice)] =
+            (after: 0, error: .notPermitted("the permission is gone"))
+
+        _ = controller.restoreAll()
+
+        let record = machine.savedJournals.last?.entries.first?.steps.first { $0.step == .nice }
+        XCTAssertNotEqual(
+            record?.retired,
+            true,
+            "a failed restore ended the ownership of the step, so it cannot be tried again"
+        )
+        XCTAssertEqual(
+            controller.journal.entries.count,
+            1,
+            "the entry was dropped instead of kept for another try"
+        )
+
+        // The permission comes back, and the value is put back this time:
+        // the intent that says a put-back is in flight was taken back when
+        // the put-back did not land, so the step was still Focus's work.
+        machine.failures.removeValue(forKey: machine.writeKey(helper, .nice))
+        let retried = controller.restoreAll()
+
+        XCTAssertEqual(machine.states[helper]?.nice, 0, "the step was not put back on the retry")
+        XCTAssertTrue(
+            retried.contains { outcome in
+                guard case .restored = outcome else { return false }
+                return true
+            },
+            "the retry did not put the step back: \(retried)"
+        )
+    }
+
+    // MARK: - The intent of a put-back that is in flight
+
+    func testTheIntentToPutABackIsOnTheDiskBeforeTheSetterRuns() {
+        let machine = FakeMachine()
+        let helper = identity(115)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(115, name: "Helper")]
+        )
+        machine.writes.removeAll()
+        machine.journalsAtWrite.removeAll()
+
+        _ = controller.restoreAll()
+
+        var everyWriteHadItsIntentOnDisk = !machine.writes.isEmpty
+        for (index, write) in machine.writes.enumerated() {
+            let atWrite = machine.journalsAtWrite[index]
+            let record = atWrite.entries.first?.steps.first { $0.step == write.step }
+            if record?.restoring != true { everyWriteHadItsIntentOnDisk = false }
+        }
+        XCTAssertTrue(
+            everyWriteHadItsIntentOnDisk,
+            "the intent to put a step back was not on the disk before the setter ran"
+        )
+    }
+
+    func testAFailedIntentSaveStopsThePutBack() {
+        let machine = FakeMachine()
+        let helper = identity(116)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(116, name: "Helper")]
+        )
+        machine.writes.removeAll()
+
+        // The save that carries the intent does not reach the disk.
+        machine.saveFailsOnAttempt = machine.saveAttempts + 1
+
+        let outcomes = controller.restoreAll()
+
+        XCTAssertTrue(machine.writes.isEmpty, "the setter ran without the intent on the disk")
+        XCTAssertTrue(
+            outcomes.contains { outcome in
+                guard case .failed(let reason) = outcome else { return false }
+                return reason.contains("intent")
+            },
+            "the failed intent save was not reported: \(outcomes)"
+        )
+    }
+
+    func testAPutBackInFlightIsNotOverwrittenAfterAManualChange() {
+        let machine = FakeMachine()
+        let helper = identity(117)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(117, name: "Helper")]
+        )
+
+        // The setter runs and the retirement that follows it does not reach
+        // the disk, so the app dies with the intent on the disk and the
+        // value already put back.
+        machine.saveFailsAfter = machine.savedJournals.count + 1
+        _ = controller.restoreAll()
+
+        let onDisk = machine.savedJournals.last
+        let record = onDisk?.entries.first?.steps.first { $0.step == .nice }
+        XCTAssertEqual(record?.restoring, true, "the intent was not on the disk")
+        XCTAssertEqual(machine.states[helper]?.nice, 0, "the step was not put back")
+
+        // Somebody changes the value back to the one Focus wrote, and the
+        // app is opened again.
+        machine.saveFailsAfter = nil
+        machine.journal = onDisk ?? machine.journal
+        let reopened = machine.controller()
+        machine.states[helper] = ActivityFocus.State(nice: 5, darwinBackground: true)
+        let niceWritesBefore = machine.writes.filter { $0.identity == helper && $0.step == .nice }.count
+
+        _ = reopened.recover()
+
+        XCTAssertEqual(
+            machine.states[helper]?.nice,
+            5,
+            "a manual change was overwritten after a put-back that was in flight"
+        )
+        XCTAssertEqual(
+            machine.writes.filter { $0.identity == helper && $0.step == .nice }.count,
+            niceWritesBefore,
+            "the step was written to after a put-back that was in flight"
+        )
     }
 }
