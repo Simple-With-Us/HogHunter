@@ -1523,6 +1523,11 @@ final class ActivityFocusTests: XCTestCase {
         let outcomes = controller.restoreAll()
 
         XCTAssertEqual(machine.states[helper]?.nice, 5, "a manual change was overwritten")
+        XCTAssertEqual(
+            machine.states[helper]?.darwinBackground,
+            false,
+            "the step with no definite mismatch was not put back"
+        )
         let record = machine.savedJournals.last?.entries.first?.steps.first { $0.step == .nice }
         XCTAssertEqual(record?.retired, true, "the ownership of the step did not end on the disk")
         XCTAssertTrue(
