@@ -1340,6 +1340,24 @@ def proc_count_exact(name: str) -> int:
     return len([ln for ln in p.stdout.splitlines() if ln.strip()])
 
 
+def _counted_bytes(st: os.stat_result) -> int:
+    """What one file costs the disk, for sizing a candidate.
+
+    A sparse file's logical size is not its cost: Swift's compilation cache
+    preallocates data.v1 at 24 GiB logical over about 1 MiB allocated
+    (measured 2026-12-11), and a logical sum reported one 93 MiB build tree
+    as 39.7 GB of reclaimable space.  Where the filesystem reports allocated
+    blocks the counted size is the smaller of logical and allocated, which
+    leaves a plain file at its logical size (its allocated size rounds up)
+    and a sparse or compressed one at what deleting it returns.  No
+    allocated reading (st_blocks 0 or absent) is no evidence, so the logical
+    size stands, as it did before."""
+    allocated = getattr(st, "st_blocks", 0) * 512
+    if allocated > 0:
+        return min(st.st_size, allocated)
+    return st.st_size
+
+
 def dir_bytes(path: str, max_depth: int = 8, deadline_cap: float | None = None) -> int:
     """Bytes under a path, bounded by depth and time, without following symlinks.
 
@@ -1353,7 +1371,7 @@ def dir_bytes(path: str, max_depth: int = 8, deadline_cap: float | None = None) 
         return 0
     if p.is_file() and not p.is_symlink():
         try:
-            return p.stat().st_size
+            return _counted_bytes(p.stat())
         except OSError:
             return 0
     total = 0
@@ -1374,7 +1392,7 @@ def dir_bytes(path: str, max_depth: int = 8, deadline_cap: float | None = None) 
             if cur.is_symlink():
                 continue
             if cur.is_file():
-                total += cur.stat().st_size
+                total += _counted_bytes(cur.stat())
                 continue
             if not cur.is_dir():
                 continue
@@ -3288,7 +3306,7 @@ def _muse_next_refusal(wt: Path, next_dir: Path, idle_min: float) -> tuple[str |
                     if stat.S_ISDIR(st.st_mode):
                         stack.append(entry.path)
                     else:
-                        total_bytes += st.st_size
+                        total_bytes += _counted_bytes(st)
     except OSError:
         return "could not read cache tree", 0
     return None, total_bytes
@@ -3445,7 +3463,7 @@ def rule_agent_state() -> list[Candidate]:
                 if not idle_for(s, IDLE_MIN_TOOL_VERSION) or open_handles(s):
                     continue
                 try:
-                    size = entry.stat().st_size
+                    size = _counted_bytes(entry.stat())
                 except OSError:
                     continue
                 if size < MIN_CANDIDATE_BYTES:
@@ -4246,9 +4264,18 @@ def _xcode_scratch_roots() -> list[tuple[Path, str]]:
     as its DerivedDataCustomLocation, and a plain workspace build appends
     Xcode's own HogHunter-<hash> below that, so the DerivedData root sits two
     levels under the cache folder.  An explicit -derivedDataPath run (Release,
-    CI) pins the root where it is told and never lands in the cache."""
+    CI) pins the root where it is told and never lands in the cache.  The
+    seats' verify builds also stage DerivedData under ~/apps/mm-logs/dd,
+    outside every root above: 23 roots there held about 90 GiB of the
+    internal disk on 2026-12-11 while free space sat at 12 GiB and every
+    automatic reclaim step reported nothing to do, so that folder is swept
+    too.  Its mode is "staged", not "flat": the folder holds nothing but
+    throwaway verify builds, so a root kept only for the SwiftPM stores in
+    its own SourcePackages may still lose its Build/Intermediates.noindex
+    on the test cache's HH-261 terms, while the flat roots keep theirs."""
     return [(XCODE_SCRATCH_ROOT, "flat"),
             (HOME / ".clutch" / "derived-data", "flat"),
+            (HOME / "apps" / "mm-logs" / "dd", "staged"),
             (HOME / "Library" / "Caches" / "HogHunterDerivedData", "test-cache")]
 
 
@@ -4550,7 +4577,14 @@ def _test_cache_intermediates_refusal(output: Path) -> str | None:
     return tree_content_refusal(output, _derived_data_output_entry_refusal, owned_on_device=home_device)
 
 
-def _test_cache_intermediates_candidate(child: Path, tree: Path) -> Candidate | None:
+def _intermediates_candidate(tree: Path, scope_refusal) -> Candidate | None:
+    """The intermediates-only delete for a root kept for its SwiftPM stores.
+
+    `scope_refusal(output, identity)` is each root kind's own answer to
+    whether the tree the scan judged is still the tree on disk; every other
+    gate -- the HH-261 finding, the intermediates path and content gates,
+    the use probes, a running build -- is shared, and asked again in the
+    recheck."""
     output = tree / "Build" / "Intermediates.noindex"
     identity = path_identity(str(output))
     if identity is None or _build_running() or _test_cache_intermediates_refusal(output) is not None:
@@ -4562,11 +4596,9 @@ def _test_cache_intermediates_candidate(child: Path, tree: Path) -> Candidate | 
     def recheck() -> str | None:
         if _build_running():
             return "a build is running"
-        scope = _test_cache_scope(child)
-        if scope is None or scope[0] != tree or path_identity(str(output)) != identity:
-            return "the intermediates scope changed"
-        if scope[2] is not None:
-            return scope[2]
+        refusal = scope_refusal(output, identity)
+        if refusal is not None:
+            return refusal
         refusal, intermediates_only = _test_cache_scratch_finding(tree)
         if not intermediates_only:
             return refusal or "the repository finding changed"
@@ -4585,6 +4617,25 @@ def _test_cache_intermediates_candidate(child: Path, tree: Path) -> Candidate | 
                "in its SourcePackages",
         keep_verdict=MarkerVerdict(False, True), recheck=recheck,
     )
+
+
+def _test_cache_intermediates_candidate(child: Path, tree: Path) -> Candidate | None:
+    def scope_refusal(output: Path, identity) -> str | None:
+        scope = _test_cache_scope(child)
+        if scope is None or scope[0] != tree or path_identity(str(output)) != identity:
+            return "the intermediates scope changed"
+        return scope[2]
+
+    return _intermediates_candidate(tree, scope_refusal)
+
+
+def _staged_intermediates_candidate(tree: Path) -> Candidate | None:
+    def scope_refusal(output: Path, identity) -> str | None:
+        if _xcode_shape_refusal(tree) is not None or path_identity(str(output)) != identity:
+            return "the intermediates scope changed"
+        return None
+
+    return _intermediates_candidate(tree, scope_refusal)
 
 
 def _partial_xcode_scratch_reportable(tree: Path) -> bool:
@@ -5240,6 +5291,15 @@ def rule_xcode_scratch() -> list[Candidate]:
                 reason=f"Xcode derived data in {root} (report only; {refusal})",
                 tier="ask-first", op="report",
             ))
+            if mode == "staged":
+                # A staged root kept only for the SwiftPM stores in its own
+                # SourcePackages may still lose its intermediates, on the
+                # test cache's HH-261 terms; the flat roots keep theirs.
+                _, intermediates_only = _test_cache_scratch_finding(tree)
+                if intermediates_only:
+                    intermediates = _staged_intermediates_candidate(tree)
+                    if intermediates is not None:
+                        cands.append(intermediates)
     # HH-258: the caches agent verify folders keep inside themselves.  This
     # pass runs after every root's direct children, on the same clock, so a
     # slow walk of many verify folders never costs the rows the rule already
