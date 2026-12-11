@@ -322,18 +322,19 @@ journal said a put-back was in flight.
 The pre-fix engine fails `testARecycledPidIsNeverRestored` with a fatal
 index error, and the fixed engine passes the whole suite.
 
-**The command and its result.**   A review of the pull request asked for the
-command that proves the claim above and its result, so they are recorded here.   The
-files are the ones on `main`, fetched from the repository rather than copied by
-hand, so the result below is the result for the code that is on `main`:
+**The command and its result.**  A review of the pull request asked for the
+command that proves the claim above and its result, so they are recorded here.  The
+files are the ones at commit `93cd598ac38cdb1a2599386bfe1a7937b6cf0709`, fetched from the
+repository rather than copied by hand, and every request is pinned to that
+commit, so the result below is the result for that exact code:
 
 ```sh
 mkdir -p /tmp/hhverify-pkg/Sources/HogHunter /tmp/hhverify-pkg/Tests/HogHunterTests
-gh api "repos/Simple-With-Us/HogHunter/contents/Sources/Storage/ActivityFocus.swift?ref=main" --jq .content \
+gh api "repos/Simple-With-Us/HogHunter/contents/Sources/Storage/ActivityFocus.swift?ref=93cd598ac38cdb1a2599386bfe1a7937b6cf0709" --jq .content \
   | tr -d '\n' | base64 --decode > /tmp/hhverify-pkg/Sources/HogHunter/ActivityFocus.swift
-gh api "repos/Simple-With-Us/HogHunter/contents/Sources/Storage/ActivityFocusJournalStore.swift?ref=main" --jq .content \
+gh api "repos/Simple-With-Us/HogHunter/contents/Sources/Storage/ActivityFocusJournalStore.swift?ref=93cd598ac38cdb1a2599386bfe1a7937b6cf0709" --jq .content \
   | tr -d '\n' | base64 --decode > /tmp/hhverify-pkg/Sources/HogHunter/ActivityFocusJournalStore.swift
-gh api "repos/Simple-With-Us/HogHunter/contents/Tests/HogHunterTests/ActivityFocusTests.swift?ref=main" --jq .content \
+gh api "repos/Simple-With-Us/HogHunter/contents/Tests/HogHunterTests/ActivityFocusTests.swift?ref=93cd598ac38cdb1a2599386bfe1a7937b6cf0709" --jq .content \
   | tr -d '\n' | base64 --decode > /tmp/hhverify-pkg/Tests/HogHunterTests/ActivityFocusTests.swift
 cat > /tmp/hhverify-pkg/Package.swift <<'EOF'
 // swift-tools-version:5.9
@@ -349,12 +350,16 @@ EOF
 cd /tmp/hhverify-pkg && swift test
 ```
 
-The result on `main` at `93cd598ac38cdb1a2599386bfe1a7937b6cf0709`, with Swift
+Pinning the requests to the commit is what makes the record reproducible.  A
+later `main` would otherwise move under the command, so a rerun would test
+different code while appearing to reproduce the result.
+
+The result at commit `93cd598ac38cdb1a2599386bfe1a7937b6cf0709`, with Swift
 6.4.2 on macOS 27.2:
 
 ```
-Test Suite 'All tests' passed at 2026-12-11 11:46:27.663.
-     Executed 59 tests, with 0 failures (0 unexpected) in 0.041 (0.052) seconds
+Test Suite 'All tests' passed at 2026-12-11 11:58:17.167.
+     Executed 59 tests, with 0 failures (0 unexpected) in 0.058 (0.070) seconds
 ```
 
 The run is a scratch SwiftPM package on the Mac holding the real engine and
@@ -434,9 +439,9 @@ build failure anywhere in the run:
 - Leaving a put-back that was in flight marked when a step is written again
   makes `testAFreshWriteEndsAPutBackThatWasInFlight` fail.
 
-Two things about the mutation run are worth naming plainly.   The harness that
+Two things about the mutation run are worth naming plainly.  The harness that
 applies the mutations is a scratch script and is not in the repository, so the table
-above is the record of a run rather than a command a reader can repeat.   It reads the
+above is the record of a run rather than a command a reader can repeat.  It reads the
 engine from a checkout, breaks it in exactly one way at a time, and runs the one
 test that names that defect, so it is the same shape as the command above and it
 needs the same scratch package.
