@@ -434,6 +434,13 @@ build failure anywhere in the run:
 - Leaving a put-back that was in flight marked when a step is written again
   makes `testAFreshWriteEndsAPutBackThatWasInFlight` fail.
 
+Two things about the mutation run are worth naming plainly.   The harness that
+applies the mutations is a scratch script and is not in the repository, so the table
+above is the record of a run rather than a command a reader can repeat.   It reads the
+engine from a checkout, breaks it in exactly one way at a time, and runs the one
+test that names that defect, so it is the same shape as the command above and it
+needs the same scratch package.
+
 ## What Is Not Verified
 
 The engine has no production writer, so nothing here has touched a real
