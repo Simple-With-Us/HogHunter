@@ -435,6 +435,30 @@ final class ActivityFocusTests: XCTestCase {
         XCTAssertTrue(controller.journal.entries.isEmpty)
     }
 
+    func testRecoveryReportsAProcessThatIsGone() {
+        let machine = FakeMachine()
+        // The journal names a process that is no longer there.
+        machine.journal = ActivityFocus.Journal(
+            bootID: "boot-1",
+            entries: [ActivityFocus.Change(
+                identity: identity(103),
+                name: "Helper",
+                baseline: normalState(),
+                applied: normalState(nice: 5),
+                landed: [.nice]
+            )]
+        )
+        let controller = machine.controller()
+
+        let outcomes = controller.recover()
+
+        guard case .skipped = outcomes[0] else {
+            return XCTFail("expected a skip, got \(outcomes[0])")
+        }
+        XCTAssertTrue(machine.writes.isEmpty, "a process that was gone was written to")
+        XCTAssertTrue(controller.journal.entries.isEmpty, "a gone process stayed in the journal")
+    }
+
     func testRecoveryLeavesAManualChangeAlone() {
         let machine = FakeMachine()
         machine.states[identity(102)] = normalState(nice: 4)

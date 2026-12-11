@@ -191,6 +191,20 @@ enum ActivityFocus {
             return Journal(bootID: boot, entries: kept)
         }
 
+        /// The journal as it stands, with only the entries of this boot.
+        ///
+        /// This is the journal before the gone-process filter.  The restore
+        /// and the recovery have to see an entry whose process is gone or
+        /// recycled, so they can report that there is nothing to put back
+        /// rather than dropping the entry in silence.
+        private func bootJournal() -> Journal {
+            let boot = seams.bootID()
+            guard journal.bootID == boot else {
+                return Journal(bootID: boot, entries: [])
+            }
+            return Journal(bootID: boot, entries: journal.entries)
+        }
+
         /// Puts the journal in memory and on disk in one step.
         ///
         /// The in-memory copy is what the next step reads, so a step that
@@ -219,9 +233,13 @@ enum ActivityFocus {
         /// A restore that cannot put a process back leaves its entry in the
         /// journal, so the next attempt still knows about it, and reports the
         /// failure rather than claiming the process was restored.
+        ///
+        /// Every entry of this boot is reported, including one whose process
+        /// is gone or recycled:  that entry is skipped and dropped, because
+        /// there is nothing left to put back, but it is still said out loud.
         func restoreAll() -> [Outcome] {
             var outcomes: [Outcome] = []
-            var journal = liveJournal()
+            var journal = bootJournal()
             var kept: [Change] = []
             for entry in journal.entries {
                 let outcome = restore(entry)
@@ -244,7 +262,7 @@ enum ActivityFocus {
         /// manual change after the fact is not Focus's to overwrite.
         func recover() -> [Outcome] {
             var outcomes: [Outcome] = []
-            var journal = liveJournal()
+            var journal = bootJournal()
             var kept: [Change] = []
             for entry in journal.entries {
                 guard let live = seams.read(entry.identity) else {
@@ -419,7 +437,7 @@ enum ActivityFocus {
         }
 
         private func updateEntry(_ identity: Identity, applied: State, landed: [Step]) {
-            var journal = liveJournal()
+            var journal = bootJournal()
             guard let index = journal.entries.firstIndex(where: { $0.identity == identity }) else { return }
             journal.entries[index].applied = applied
             journal.entries[index].landed = landed
