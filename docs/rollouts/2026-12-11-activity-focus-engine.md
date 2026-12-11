@@ -292,6 +292,17 @@ The iOS companion does not compile these files.  The `HogHunterIOS` target
 lists its sources one by one, and none of them is under `Sources/Storage`,
 so the engine is Mac-only until a later slice turns on the write path.
 
+One limitation a later review named is not fixed here, and it is named
+because the next slice has to carry it:  the restore setter still runs before
+the retirement is written down, so a retirement save that fails, or an app
+that dies between the two, can leave the previous record looking owned on
+reopen." + NB + "The double that proves a retirement reached the disk when the
+save after it failed is a different case, and it does not close this one." + NB +
+"Before the live writer turns on, a crash or a failed retirement save followed
+by a manual change has to fail closed under doubles, and a backend that
+cannot tell the two apart must not overwrite that value automatically." + NB +
+"This slice has no live writer, so no value is at risk from it today.
+
 The journal is still scanned once per candidate and once per step, so the
 cost of an apply is the number of journal entries times the number of
 candidates.  What it scans is one entry per process Focus has actually
