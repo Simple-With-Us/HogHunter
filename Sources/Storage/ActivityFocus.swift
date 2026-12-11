@@ -1249,7 +1249,18 @@ enum ActivityFocus {
             }
             entry.steps[stepIndex].restoring = true
             journal.entries[index] = entry
-            return commit(journal)
+            if let reason = commit(journal) {
+                // The intent did not reach the disk, so it must not stay in
+                // the journal in memory either:  a later write of the
+                // journal would then carry a put-back that never ran, and
+                // every later restore would refuse to put the value back
+                // because it could not tell the two apart.
+                entry.steps[stepIndex].restoring = false
+                journal.entries[index] = entry
+                self.journal = journal
+                return reason
+            }
+            return nil
         }
 
         /// Takes back the intent to put a step back and writes the journal

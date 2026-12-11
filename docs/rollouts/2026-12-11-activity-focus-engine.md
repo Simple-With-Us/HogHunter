@@ -268,13 +268,25 @@ told apart, the value is left alone and the refusal is reported, because the
 backend cannot prove the change was Focus's.  A save that carries the intent
 and fails stops the put-back before the setter runs.
 
+**A save that carries the intent and fails leaves the step retriable.**
+That was the defect a code review named after this slice was written.  The
+mark that says a put-back is in flight was set in the journal in memory
+before the save, and the save that failed left it there, so the journal that
+was written afterwards said a put-back was in flight when the setter had
+never run.  A later restore could not tell that apart from a put-back that
+ran and was never written down, so it refused to put the value back and the
+change stayed on the process for good.  The mark is taken back when the
+save that carries it fails, so the step is still Focus's work and the next
+restore puts it back.
+
 The doubles that carry these are `testAMismatchEndsTheOwnershipOfThatStep`,
 `testTheOwnershipIsNotReclaimedAfterAReopen`,
 `testASecondStopWithoutAReopenLeavesTheManualValueAlone`,
 `testAnUnknownReadKeepsTheOwnershipRetriable`,
 `testAFailedRestoreOfAStillOwnedValueKeepsTheOwnershipRetriable`,
 `testTheIntentToPutABackIsOnTheDiskBeforeTheSetterRuns`,
-`testAFailedIntentSaveStopsThePutBack` and
+`testAFailedIntentSaveStopsThePutBack`,
+`testAFailedIntentSaveLeavesTheStepRetriable` and
 `testAPutBackInFlightIsNotOverwrittenAfterAManualChange`.
 
 ## How It Was Verified
@@ -287,7 +299,7 @@ the real test file and nothing else, so it exercises the same code CI
 compiles.  It needs no app bundle, and therefore raises no removable-volume
 permission prompt, which a local `xcodebuild` from a lane would.
 
-The suite is fifty-six tests.  Each rule is proved by a mutation rather
+The suite is fifty-seven tests.  Each rule is proved by a mutation rather
 than by an assertion alone.  The engine is broken in exactly one way at a time and the
 one test that names that defect has to fail, with no fatal error and no
 build failure anywhere in the run:

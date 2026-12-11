@@ -1739,6 +1739,55 @@ final class ActivityFocusTests: XCTestCase {
         )
     }
 
+    func testAFailedIntentSaveLeavesTheStepRetriable() {
+        let machine = FakeMachine()
+        let helper = identity(118)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(118, name: "Helper")]
+        )
+        machine.writes.removeAll()
+
+        // The save that carries the intent does not reach the disk, so
+        // the put-back does not run.
+        machine.saveFailsOnAttempt = machine.saveAttempts + 1
+        _ = controller.restoreAll()
+
+        // The journal must not say a put-back is in flight when the
+        // setter never ran, because a later restore could not tell that
+        // apart from a put-back that ran and was never written down, and
+        // would refuse to put the value back for good.
+        let onDisk = machine.savedJournals.last
+        let record = onDisk?.entries.first?.steps.first { $0.step == .nice }
+        XCTAssertEqual(
+            record?.restoring,
+            false,
+            "the journal says a put-back is in flight: \(onDisk?.entries ?? [])"
+        )
+
+        // So the next restore puts the value back the way it was found.
+        machine.saveFailsOnAttempt = nil
+        machine.writes.removeAll()
+        let outcomes = controller.restoreAll()
+
+        XCTAssertEqual(
+            machine.writes.map(\.value),
+            [0],
+            "the value was not put back on the next restore: \(machine.writes)"
+        )
+        XCTAssertTrue(
+            outcomes.contains { outcome in
+                guard case .restored = outcome else { return false }
+                return true
+            },
+            "the next restore did not report the put-back: \(outcomes)"
+        )
+    }
+
     func testAPutBackInFlightIsNotOverwrittenAfterAManualChange() {
         let machine = FakeMachine()
         let helper = identity(117)
