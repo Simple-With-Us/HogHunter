@@ -322,6 +322,41 @@ journal said a put-back was in flight.
 The pre-fix engine fails `testARecycledPidIsNeverRestored` with a fatal
 index error, and the fixed engine passes the whole suite.
 
+**The command and its result.**   A review of the pull request asked for the
+command that proves the claim above and its result, so they are recorded here.   The
+files are the ones on `main`, fetched from the repository rather than copied by
+hand, so the result below is the result for the code that is on `main`:
+
+```sh
+mkdir -p /tmp/hhverify-pkg/Sources/HogHunter /tmp/hhverify-pkg/Tests/HogHunterTests
+gh api "repos/Simple-With-Us/HogHunter/contents/Sources/Storage/ActivityFocus.swift?ref=main" --jq .content \
+  | tr -d '\n' | base64 --decode > /tmp/hhverify-pkg/Sources/HogHunter/ActivityFocus.swift
+gh api "repos/Simple-With-Us/HogHunter/contents/Sources/Storage/ActivityFocusJournalStore.swift?ref=main" --jq .content \
+  | tr -d '\n' | base64 --decode > /tmp/hhverify-pkg/Sources/HogHunter/ActivityFocusJournalStore.swift
+gh api "repos/Simple-With-Us/HogHunter/contents/Tests/HogHunterTests/ActivityFocusTests.swift?ref=main" --jq .content \
+  | tr -d '\n' | base64 --decode > /tmp/hhverify-pkg/Tests/HogHunterTests/ActivityFocusTests.swift
+cat > /tmp/hhverify-pkg/Package.swift <<'EOF'
+// swift-tools-version:5.9
+import PackageDescription
+let package = Package(
+    name: "HogHunter",
+    targets: [
+        .target(name: "HogHunter"),
+        .testTarget(name: "HogHunterTests", dependencies: ["HogHunter"]),
+    ]
+)
+EOF
+cd /tmp/hhverify-pkg && swift test
+```
+
+The result on `main` at `93cd598ac38cdb1a2599386bfe1a7937b6cf0709`, with Swift
+6.4.2 on macOS 27.2:
+
+```
+Test Suite 'All tests' passed at 2026-12-11 11:46:27.663.
+     Executed 59 tests, with 0 failures (0 unexpected) in 0.041 (0.052) seconds
+```
+
 The run is a scratch SwiftPM package on the Mac holding the real engine and
 the real test file and nothing else, so it exercises the same code CI
 compiles.  It needs no app bundle, and therefore raises no removable-volume
