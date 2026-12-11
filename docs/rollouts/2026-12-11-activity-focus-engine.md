@@ -42,6 +42,21 @@ The rules the engine holds:
   erased until it is dealt with.
 - **A boot that cannot be identified is not a boot the journal can be
   trusted against**, so nothing is changed and nothing is restored.
+- **A missing record fails closed.**  The record of a change has to be in
+  the journal before the setter runs, so a change with no record of it never
+  happens at all.
+- **A read that could not be answered prunes nothing.**  Only a read that
+  says the process is gone drops an entry, because only then is there
+  nothing left to put back.
+- **One entry per process, and it keeps the value the process was found at
+  the first time.**  A second change to the same process never replaces that
+  baseline and never raises the yield.
+- **A step that was put back is retired, and the retirement is written
+  down.**  A retired step is no longer Focus's work, so a later manual
+  change back to the value Focus wrote is not put back a second time.
+- **The reversibility gate is asked of each step on its own.**  A step that
+  could not be put back is not written, and the other step still goes
+  through.
 
 The Maintain tab is unchanged, and the read, the write and the activation
 are a later slice.
@@ -130,6 +145,50 @@ The journal is now read two ways, each for its own job:
 A step that landed is also recorded even when the read behind it now fails,
 so the journal cannot lose the record of a write it already made.
 
+## The Rollback Cases the Second Review Named
+
+The second review of the branch named three rollback cases the engine did not
+hold, and each one was a defect rather than a taste.  They are now rules, and
+each has a double that fails when the rule is broken.
+
+**A missing entry fails closed.**  The record of a change had one slot for
+two things, the value the step was found at and the value it was written to,
+so a second write to the same step had nowhere to go and the record of the
+change was replaced by the value that was already lowered.  The record is now
+a list of attempts under the value the step was found at the first time, so
+the way back is kept whatever the number of writes.
+
+The read says three things now, not two:  the state, the process is gone, or
+the read could not be answered.  The third one is the one the review needed,
+because a read that could not be answered is not proof that the process is
+gone.  The record of a change has to be in the journal before the setter
+runs, and if it is not there the setter does not run at all, so a failed
+identity read between the first save and the per-step save cannot leave a
+process changed with no record of what it changed.
+
+An unknown read keeps the entry, because the entry is the only thing that
+says what was changed.  Only a read that says the process is gone drops it,
+and then there is nothing left to put back.
+
+**One entry per process, and the first baseline is kept.**  A second change
+to the same process finds the entry that process already owns instead of
+adding another one, and the value it is about to write is measured from the
+value the process was found at the first time.  A second change therefore
+never raises the yield and never loses the way back.
+
+**A step that was put back is retired.**  A partial restore puts back the
+steps it completed and leaves the others alone, and the steps it completed
+are retired and that retirement is written down.  A retired step is no
+longer Focus's work, so a manual change back to the value Focus wrote is not
+mistaken for Focus's own work and put back a second time.
+
+**The reversibility gate is asked of each step on its own.**  It is still
+asked before anything is written, and a step that could not be put back is
+not written while the other step still goes through.
+
+The write path is still unactivated, and nothing in this slice holds a
+privilege it did not hold before.
+
 ## How It Was Verified
 
 The pre-fix engine fails `testARecycledPidIsNeverRestored` with a fatal
@@ -140,9 +199,10 @@ the real test file and nothing else, so it exercises the same code CI
 compiles.  It needs no app bundle, and therefore raises no removable-volume
 permission prompt, which a local `xcodebuild` from a lane would.
 
-Each of the three invariants is proved by a mutation rather than by an
-assertion alone.  The engine is broken in exactly one way at a time and the
-one test that names that defect has to fail:
+The suite is forty-three tests.  Each rule is proved by a mutation rather
+than by an assertion alone.  The engine is broken in exactly one way at a time and the
+one test that names that defect has to fail, with no fatal error and no
+build failure anywhere in the run:
 
 - Replacing the per-step restore with the whole-state comparison it replaced
   makes `testACrashRightAfterTheSetterIsPutBackByRecovery` and
@@ -160,6 +220,20 @@ one test that names that defect has to fail:
   `testAMissingJournalIsNotAnUnreadableOne` fail.
 - Telling a permission lost later apart from any other failure makes
   `testAPermissionLostAfterTheChangeIsNotAKnownRefusal` fail.
+- Letting a record that went missing pass makes
+  `testAMissingRecordStopsTheSetter` fail.
+- Letting a read that could not be answered prune the record makes
+  `testAReadThatFailedKeepsTheRecordOfTheChange` fail.
+- Keeping the record of a process that is gone makes
+  `testAProcessThatIsGoneIsNotKeptInTheJournal` fail.
+- Adding a second record for a process that already has one makes
+  `testApplyingTwiceKeepsOneRecordAndTheWayBack` fail.
+- Measuring the value written from the live value instead of the baseline
+  makes `testApplyingTwiceKeepsOneRecordAndTheWayBack` fail.
+- Not retiring a step that was put back makes
+  `testAStepThatWasPutBackIsNotPutBackAgain` fail.
+- Letting one step that cannot be put back stop the other makes
+  `testAStepThatCouldNotBePutBackDoesNotStopTheOtherStep` fail.
 
 ## What Is Not Verified
 

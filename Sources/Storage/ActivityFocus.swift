@@ -14,7 +14,7 @@ import Foundation
 ///    original state could not be read for that exact identity is skipped
 ///    rather than changed, because a change that cannot be undone exactly is
 ///    not a change Focus may make.
-///  - Nothing is written that cannot be undone.  A process whose change is
+///  - Nothing is written that cannot be undone.  A step whose change is
 ///    known to be irreversible is left alone before any write, and each
 ///    change records the state it found and the state it wrote.
 ///  - Each step stands on its own.  The nice value and the Darwin background
@@ -27,17 +27,31 @@ import Foundation
 ///    value is neither the value Focus wrote nor the value it found.
 ///  - A pid that has been recycled is never restored.  An identity carries
 ///    the pid, the start time and the owner, and all three have to match.
-///  - The intent is written down before the setter runs.  Every step records
+///  - The intent is written down before the setter runs.  Every write records
 ///    the value it was found at and the value it is about to write, so a
 ///    crash in the window between the setter landing and the next save still
 ///    leaves a record that says what changed and what it was changed from.
 ///  - A journal that cannot be written stops the change it was meant to
 ///    record, because a change with no record cannot be put back.
-///  - A journal that cannot be read is not an empty journal.  It may name
-///    changes that were never put back, so nothing is changed and nothing is
-///    erased until it is dealt with.
-///  - A boot that cannot be identified is not a boot the journal can be
-///    trusted against, so nothing is changed and nothing is restored.
+///  - A change is made against the journal, not the other way round.  The
+///    setter runs only after the record of what it is about to change has
+///    reached the disk, and a journal that no longer holds that record stops
+///    the setter rather than letting it run.
+///  - An entry is never dropped because a read failed.  A read that could
+///    not be answered is not proof that the process is gone, and dropping
+///    the entry would lose the only record of a change that was never put
+///    back.
+///  - One entry per process.  A change made to a process this session
+///    already changed keeps the value the process was found at the first
+///    time, so a second change never raises the yield and never loses the
+///    way back.
+///  - A step that has been put back is retired, and the retirement is
+///    written down.  A retired step is no longer Focus's work, so a change
+///    back to the value Focus wrote is not mistaken for Focus's own work
+///    and put back a second time.
+///  - The reversibility gate is asked of each step on its own.  A step
+///    that could not be put back is not written, and the other step still
+///    goes through.
 ///
 /// The write path is not activated from this file.  Every write goes through
 /// the injected `write` seam, so a test drives it with a double and nothing
@@ -122,12 +136,12 @@ enum ActivityFocus {
         case failed(String)
     }
 
-    /// Whether a change to a process could be put back exactly.
+    /// Whether a change to one step could be put back exactly.
     ///
     /// This is a different question from the read.  The read says what the
-    /// state is;  this says whether Focus is allowed to change it at all.
-    /// A change that is known to be irreversible is never made, so the
-    /// process is left exactly as it was found.
+    /// state is;  this says whether this step is allowed to be changed at
+    /// all.  A change that is known to be irreversible is never made, so the
+    /// step is left exactly as it was found.
     enum Reversibility: Equatable {
         /// The change can be put back exactly.
         case reversible
@@ -136,23 +150,83 @@ enum ActivityFocus {
         case notReversible(reason: String)
     }
 
-    /// One step of a change, with the value it was found at and the value it
-    /// was written to.
+    /// One write Focus made to one step.
     ///
-    /// The record is written down before the setter runs.  That is what
+    /// The attempt is written down before the setter runs.  That is what
     /// makes the crash window between the setter landing and the next save
-    /// survivable:  the record already says what the value was changed from
-    /// and what it was changed to, so the step can be put back even though
-    /// nothing was saved after it landed.
+    /// survivable:  the attempt already says what the value was changed
+    /// from and what it was changed to, so the step can be put back even
+    /// though nothing was saved after it landed.
+    struct Attempt: Equatable, Codable {
+        /// The value the process held before this write.
+        let from: Int
+        /// The value this write put there.
+        let to: Int
+        /// True when the write was seen to land.
+        var landed: Bool
+    }
+
+    /// One step of a change, with the value it was found at and every write
+    /// Focus made to it.
     struct StepRecord: Equatable, Codable {
         /// Which half of the priority this record is about.
         let step: Step
-        /// The value the process held before Focus touched it.
+        /// The value the process held before Focus ever touched this step.
+        ///
+        /// It is the value before the first change, not the value before the
+        /// most recent one, so a second change to the same step does not
+        /// lose the way back to the value the process was found at.
         let original: Int
-        /// The value Focus wrote.
-        let intended: Int
-        /// True when the write was seen to land.
-        var landed: Bool
+        /// Every write Focus made for this step, oldest first.
+        ///
+        /// A write is written down before the setter runs, so the list can
+        /// hold a value that never landed.  A live value that is one of the
+        /// values in this list is Focus's own work;  a live value that is
+        /// not is a change somebody else made.
+        var attempts: [Attempt]
+        /// True when the step was put back and is no longer Focus's work.
+        var retired: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case step, original, attempts, retired
+            case intended, landed
+        }
+
+        init(step: Step, original: Int, attempts: [Attempt], retired: Bool = false) {
+            self.step = step
+            self.original = original
+            self.attempts = attempts
+            self.retired = retired
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            step = try container.decode(Step.self, forKey: .step)
+            original = try container.decode(Int.self, forKey: .original)
+            retired = try container.decodeIfPresent(Bool.self, forKey: .retired) ?? false
+            if let attempts = try container.decodeIfPresent([Attempt].self, forKey: .attempts) {
+                self.attempts = attempts
+            } else if let intended = try container.decodeIfPresent(Int.self, forKey: .intended) {
+                // A record written before the attempt list existed:  one
+                // write, from the value the step was found at to the value
+                // it was written to.
+                let landed = try container.decodeIfPresent(Bool.self, forKey: .landed) ?? true
+                self.attempts = [Attempt(from: original, to: intended, landed: landed)]
+            } else {
+                self.attempts = []
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(step, forKey: .step)
+            try container.encode(original, forKey: .original)
+            try container.encode(attempts, forKey: .attempts)
+            try container.encode(retired, forKey: .retired)
+        }
+
+        /// Every value Focus has put on this step.
+        var written: [Int] { attempts.map(\.to) }
     }
 
     /// One change Focus made, recorded so it can be undone.
@@ -162,6 +236,9 @@ enum ActivityFocus {
         /// The name the change was made under, for the report.
         var name: String
         /// The state the process was found in.
+        ///
+        /// It is the state before Focus ever touched this process.  A second
+        /// change to the same process does not replace it.
         var baseline: State
         /// The state Focus wrote.  A step that did not land is absent here.
         var applied: State
@@ -213,19 +290,28 @@ enum ActivityFocus {
             try container.encode(steps, forKey: .steps)
         }
 
-        /// The per-step records of this change.
+        /// The per-step records of this change that are still Focus's work.
+        ///
+        /// A step that was put back is retired, and it is not in this list:
+        /// it is no longer Focus's work, so a change back to the value Focus
+        /// wrote is not mistaken for Focus's own work and put back a second
+        /// time.
         ///
         /// A journal written before the per-step record existed carries none,
         /// so the records are rebuilt from the baseline and the applied
         /// state:  for a step that landed, the baseline holds what it was
         /// found at and the applied state holds what Focus wrote.
-        var stepRecords: [StepRecord] {
-            if !steps.isEmpty { return steps }
+        var pendingSteps: [StepRecord] {
+            if !steps.isEmpty { return steps.filter { !$0.retired } }
             return landed.compactMap { step in
                 guard let original = ActivityFocus.value(of: step, in: baseline),
                       let intended = ActivityFocus.value(of: step, in: applied)
                 else { return nil }
-                return StepRecord(step: step, original: original, intended: intended, landed: true)
+                return StepRecord(
+                    step: step,
+                    original: original,
+                    attempts: [Attempt(from: original, to: intended, landed: true)]
+                )
             }
         }
     }
@@ -238,6 +324,14 @@ enum ActivityFocus {
         switch step {
         case .nice: return state.nice
         case .darwinBackground: return state.darwinBackground.map { $0 ? 1 : 0 }
+        }
+    }
+
+    /// The name of a step, for the report.
+    static func name(of step: Step) -> String {
+        switch step {
+        case .nice: return "the nice value"
+        case .darwinBackground: return "the background class"
         }
     }
 
@@ -256,9 +350,9 @@ enum ActivityFocus {
     enum Outcome: Equatable {
         /// The process was changed and can be undone.
         ///
-        /// The note is not empty when the journal could not be updated
-        /// after the change.  The record on disk still holds the intent of
-        /// the change, so it can still be put back.
+        /// The note is not empty when something about the change needs
+        /// saying:  a step that was left alone because it could not be put
+        /// back, or a journal that could not be updated after the change.
         case applied(Change, note: String?)
         /// The process was put back the way it was found.
         case restored(String)
@@ -283,15 +377,33 @@ enum ActivityFocus {
         var entries: [Change]
     }
 
+    /// What a read of one identity found.
+    enum Reading: Equatable {
+        /// The state was read.
+        case state(State)
+        /// The identity is not in the process table any more:  the process
+        /// is gone, or the pid was recycled.
+        case gone
+        /// The state could not be read.
+        ///
+        /// This is not the same as being gone.  Nothing is known about the
+        /// process, so a change that was never put back must not be
+        /// forgotten and a change must not be made.
+        case unknown
+    }
+
     /// Everything the controller reaches the system through.
     ///
     /// Every seam is injected, so a test drives the whole controller with
     /// doubles and no test reaches a real process.
     struct Seams {
-        /// Reads the live state of one identity.  It returns nil when the
-        /// identity no longer matches the process table, which covers both a
-        /// process that is gone and a pid that was recycled.
-        var read: (Identity) -> State?
+        /// Reads the live state of one identity.
+        ///
+        /// It says when the identity no longer matches the process table,
+        /// which covers both a process that is gone and a pid that was
+        /// recycled, and it says when the read could not be answered, which
+        /// is not the same thing.
+        var read: (Identity) -> Reading
         /// Writes one step.  It returns nil when the write landed and the
         /// error when it did not.
         var write: (Identity, Step, Int) -> WriteError?
@@ -302,11 +414,12 @@ enum ActivityFocus {
         /// disk is never behind the change.  A journal that could not be
         /// saved stops the change it was meant to record.
         var saveJournal: (Journal) -> String?
-        /// Whether a change to this identity could be put back exactly.
+        /// Whether a change to one step of this identity could be put back
+        /// exactly.
         ///
-        /// It is asked before anything is read and before anything is
+        /// It is asked of every step on its own, before anything is
         /// written, and it is a different question from the read.
-        var reversibility: (Identity) -> Reversibility
+        var reversibility: (Identity, Step) -> Reversibility
         /// The boot this machine is in.
         var bootID: () -> String
     }
@@ -315,6 +428,7 @@ enum ActivityFocus {
     ///
     /// It is a reference type on purpose:  the journal lives in it, so a step
     /// that lands is recorded before the step after it looks at the journal.
+    /// The save seam persists it.
     final class Controller {
         var seams: Seams
         /// The journal, held here so that a step records what it did before
@@ -343,11 +457,17 @@ enum ActivityFocus {
             return boot
         }
 
-        /// The journal, with the entries that belong to this boot.
+        /// The journal as the write path sees it:  the entries of this
+        /// boot, without the ones whose process is really gone.
         ///
-        /// An entry from another boot is dropped rather than restored, and a
-        /// change whose process is gone or recycled is dropped as well.
-        func liveJournal() -> Journal {
+        /// An entry from another boot is dropped rather than restored.
+        ///
+        /// An entry is never dropped because a read could not be answered.
+        /// An unknown read is not proof that the process is gone, and
+        /// dropping the entry would lose the only record of a change that
+        /// was never put back.  Only a read that says the identity is gone
+        /// drops the entry, and then there is nothing left to put back.
+        private func liveJournal() -> Journal {
             guard let boot = verifiedBootID else {
                 return Journal(bootID: seams.bootID(), entries: [])
             }
@@ -355,17 +475,17 @@ enum ActivityFocus {
                 return Journal(bootID: boot, entries: [])
             }
             let kept = journal.entries.filter { entry in
-                seams.read(entry.identity) != nil
+                if case .gone = seams.read(entry.identity) { return false }
+                return true
             }
             return Journal(bootID: boot, entries: kept)
         }
 
-        /// The journal as it stands, with only the entries of this boot.
+        /// The journal as the restore and the recovery see it:  every entry
+        /// of this boot, including one whose process is gone or recycled.
         ///
-        /// This is the journal before the gone-process filter.  The restore
-        /// and the recovery have to see an entry whose process is gone or
-        /// recycled, so they can report that there is nothing to put back
-        /// rather than dropping the entry in silence.
+        /// They have to see such an entry so they can report that there is
+        /// nothing to put back, rather than dropping it in silence.
         private func bootJournal() -> Journal {
             guard let boot = verifiedBootID else {
                 return Journal(bootID: seams.bootID(), entries: [])
@@ -426,8 +546,8 @@ enum ActivityFocus {
         /// Puts back what this session changed.
         ///
         /// A restore that cannot put a process back leaves its entry in the
-        /// journal, so the next attempt still knows about it, and reports the
-        /// failure rather than claiming the process was restored.
+        /// journal, so the next attempt still knows about it, and reports
+        /// the failure rather than claiming the process was restored.
         ///
         /// Every entry of this boot is reported, including one whose process
         /// is gone or recycled:  that entry is skipped and dropped, because
@@ -440,7 +560,8 @@ enum ActivityFocus {
             var journal = bootJournal()
             var kept: [Change] = []
             for entry in journal.entries {
-                switch reconcile(entry) {
+                let result = reconcile(entry)
+                switch result.outcome {
                 case .gone:
                     outcomes.append(.skipped("\(entry.name) is gone, so there is nothing to put back"))
                 case .nothingToDo:
@@ -449,8 +570,11 @@ enum ActivityFocus {
                     outcomes.append(.restored("\(entry.name) was put back the way it was found"))
                 case .refused(let reason):
                     outcomes.append(.failed(reason))
-                    kept.append(entry)
+                    kept.append(retire(result.retired, in: entry))
                 case .failed(let reason):
+                    outcomes.append(.failed(reason))
+                    kept.append(retire(result.retired, in: entry))
+                case .unknown(let reason):
                     outcomes.append(.failed(reason))
                     kept.append(entry)
                 }
@@ -475,7 +599,8 @@ enum ActivityFocus {
             var journal = bootJournal()
             var kept: [Change] = []
             for entry in journal.entries {
-                switch reconcile(entry) {
+                let result = reconcile(entry)
+                switch result.outcome {
                 case .gone:
                     outcomes.append(.skipped("\(entry.name) is gone, so there is nothing to put back"))
                 case .nothingToDo:
@@ -484,9 +609,12 @@ enum ActivityFocus {
                     outcomes.append(.restored("\(entry.name) was put back the way it was found"))
                 case .refused(let reason):
                     outcomes.append(.skipped(reason))
-                    kept.append(entry)
+                    kept.append(retire(result.retired, in: entry))
                 case .failed(let reason):
                     outcomes.append(.failed(reason))
+                    kept.append(retire(result.retired, in: entry))
+                case .unknown(let reason):
+                    outcomes.append(.skipped(reason))
                     kept.append(entry)
                 }
             }
@@ -525,52 +653,81 @@ enum ActivityFocus {
             if candidate.identity == target {
                 return .skipped("the target is never changed")
             }
-            // The reversibility gate is asked before anything is read.  It is
-            // a different question from the read:  the read says what the
-            // state is, and the gate says whether this change could ever be
-            // put back.  A change that could not be put back is not made at
-            // all, so nothing is written.
-            if case .notReversible(let reason) = seams.reversibility(candidate.identity) {
+
+            // The reversibility gate is asked of each step on its own.  It
+            // is a different question from the read:  the read says what
+            // the state is, and the gate says whether this step could ever
+            // be put back.  A step that could not be put back is not
+            // written, and the other step still goes through.
+            var allowed: [Step] = []
+            var refusals: [String] = []
+            for step in strength.steps {
+                switch seams.reversibility(candidate.identity, step) {
+                case .reversible:
+                    allowed.append(step)
+                case .notReversible(let reason):
+                    refusals.append(
+                        "\(ActivityFocus.name(of: step)) could not be put back: \(reason)"
+                    )
+                }
+            }
+            guard !allowed.isEmpty else {
                 return .notReversible(
-                    "\(candidate.name) was not changed because it could not be put back: \(reason)"
+                    "\(candidate.name) was not changed because it could not be put back: "
+                        + refusals.joined(separator: " ")
                 )
             }
-            guard let baseline = seams.read(candidate.identity) else {
+
+            // The state the process is in right now.  A process that cannot
+            // be read is not changed:  a change that cannot be undone
+            // exactly is not a change Focus may make.
+            let current: State
+            switch seams.read(candidate.identity) {
+            case .state(let state):
+                current = state
+            case .gone:
                 return .skipped("\(candidate.name) no longer matches the process it was sampled as")
+            case .unknown:
+                return .skipped("\(candidate.name) could not be read, so it was not changed")
             }
 
             // Each step is judged on its own baseline:  a process whose
             // background class cannot be read can still have its nice value
             // yielded, and the other way round.
-            var steps: [Step] = []
-            for step in strength.steps {
+            var writable: [Step] = []
+            for step in allowed {
                 switch step {
                 case .nice:
-                    guard baseline.nice != nil else { continue }
-                    steps.append(step)
+                    guard current.nice != nil else { continue }
                 case .darwinBackground:
-                    guard baseline.darwinBackground != nil else { continue }
-                    steps.append(step)
+                    guard current.darwinBackground != nil else { continue }
                 }
+                writable.append(step)
             }
-            guard !steps.isEmpty else {
+            guard !writable.isEmpty else {
                 return .skipped("\(candidate.name) could not be read well enough to change it and put it back")
             }
 
-            // The journal records the intent before the first write, so a
-            // crash between the two leaves something recovery can reconcile.
+            // The journal holds one entry per process.  A process this
+            // session has already changed keeps the value it was found at
+            // the first time, so a second change never replaces that
+            // baseline and never loses the way back.
             var journal = liveJournal()
             let before = journal
-            journal.entries.append(
-                Change(
+            var entry: Change
+            if let index = journal.entries.firstIndex(where: { $0.identity == candidate.identity }) {
+                entry = journal.entries[index]
+            } else {
+                entry = Change(
                     identity: candidate.identity,
                     name: candidate.name,
-                    baseline: baseline,
-                    applied: baseline,
+                    baseline: current,
+                    applied: current,
                     landed: [],
                     steps: []
                 )
-            )
+                journal.entries.append(entry)
+            }
             if let reason = commit(journal) {
                 // The record of this change could not be written, so the
                 // change must not be made:  a change with no record cannot
@@ -581,33 +738,63 @@ enum ActivityFocus {
                 )
             }
 
-            var applied = baseline
-            var landed: [Step] = []
-            var records: [StepRecord] = []
-            var note: String?
+            var applied = entry.applied
+            var landed = entry.landed
+            var records = entry.steps
+            var notes = refusals
+            var wrote = false
 
-            for step in steps {
-                let original: Int
+            for step in writable {
+                guard let liveValue = ActivityFocus.value(of: step, in: current) else { continue }
+
+                // A retired record is not this session's work any more, so a
+                // new change to that step starts a fresh record of it.
+                records.removeAll { $0.step == step && $0.retired }
+                let owned = records.first { $0.step == step }
+                let original = owned?.original ?? liveValue
+
+                if let owned,
+                   liveValue != original,
+                   !owned.written.contains(liveValue) {
+                    // Somebody else changed the value since Focus applied, so
+                    // it is not Focus's to change again.
+                    notes.append(
+                        "\(candidate.name) was changed by something else since Focus applied, so "
+                            + "\(ActivityFocus.name(of: step)) was left alone"
+                    )
+                    continue
+                }
+
+                // The value to write is measured from the value the step was
+                // found at the first time, so a second change never raises
+                // the yield and never loses the way back.
                 let value: Int
                 switch step {
                 case .nice:
-                    guard let nice = baseline.nice else { continue }
-                    original = nice
-                    value = strength.niceValue(from: nice)
+                    value = strength.niceValue(from: original)
                 case .darwinBackground:
-                    guard let background = baseline.darwinBackground else { continue }
-                    original = background ? 1 : 0
                     value = 1
+                }
+                if value == liveValue {
+                    // The step already holds the value this change asks
+                    // for, so there is nothing to write and nothing to put
+                    // back.
+                    continue
                 }
 
                 // The intent is written down before the setter runs:  the
-                // value to put back and the value about to be written.  A
-                // crash between the two leaves a record that says exactly
+                // value it was found at and the value about to be written.
+                // A crash between the two leaves a record that says exactly
                 // what was changed and what it was changed from.
-                records.append(
-                    StepRecord(step: step, original: original, intended: value, landed: false)
-                )
-                if let reason = recordChange(
+                let attempt = Attempt(from: liveValue, to: value, landed: false)
+                if let index = records.firstIndex(where: { $0.step == step }) {
+                    records[index].attempts.append(attempt)
+                } else {
+                    records.append(
+                        StepRecord(step: step, original: original, attempts: [attempt])
+                    )
+                }
+                if let failure = recordChange(
                     candidate.identity,
                     applied: applied,
                     landed: landed,
@@ -619,24 +806,29 @@ enum ActivityFocus {
                     let partial = Change(
                         identity: candidate.identity,
                         name: candidate.name,
-                        baseline: baseline,
+                        baseline: entry.baseline,
                         applied: applied,
                         landed: landed,
                         steps: records
                     )
-                    switch reconcile(partial) {
+                    let result = reconcile(partial)
+                    switch result.outcome {
                     case .gone, .restored, .nothingToDo:
                         removeEntry(for: candidate.identity)
                         return .failed(
-                            "\(candidate.name) was not changed because the journal could not be saved: \(reason)"
+                            "\(candidate.name) was not changed because the journal could not be saved: \(failure.reason)"
                         )
                     case .refused(let why):
                         return .failed(
-                            "\(candidate.name) was partly changed and the journal could not be saved, so the entry was kept: \(reason). \(why)"
+                            "\(candidate.name) was partly changed and the journal could not be saved, so the entry was kept: \(failure.reason).\u{00A0} \(why)"
                         )
                     case .failed(let why):
                         return .failed(
-                            "\(candidate.name) was partly changed and the journal could not be saved, so the entry was kept: \(why)"
+                            "\(candidate.name) was partly changed and the journal could not be saved, so the entry was kept.\u{00A0} \(why)"
+                        )
+                    case .unknown(let why):
+                        return .failed(
+                            "\(candidate.name) was partly changed and the journal could not be saved, so the entry was kept.\u{00A0} \(why)"
                         )
                     }
                 }
@@ -648,7 +840,7 @@ enum ActivityFocus {
                     let partial = Change(
                         identity: candidate.identity,
                         name: candidate.name,
-                        baseline: baseline,
+                        baseline: entry.baseline,
                         applied: applied,
                         landed: landed,
                         steps: records
@@ -660,22 +852,29 @@ enum ActivityFocus {
                     case .failed(let why):
                         message = "\(candidate.name): \(why)"
                     }
-                    switch reconcile(partial) {
+                    let result = reconcile(partial)
+                    switch result.outcome {
                     case .gone, .restored, .nothingToDo:
                         removeEntry(for: candidate.identity)
-                    case .refused, .failed:
-                        break
+                    case .refused, .failed, .unknown:
+                        keepEntry(retire(result.retired, in: entry), in: &journal)
                     }
                     return .failed(message)
                 }
 
+                // The step landed.
+                wrote = true
                 switch step {
                 case .nice: applied.nice = value
                 case .darwinBackground: applied.darwinBackground = value == 1
                 }
-                landed.append(step)
-                records[records.count - 1].landed = true
-                if let reason = recordChange(
+                if !landed.contains(step) {
+                    landed.append(step)
+                }
+                if let index = records.firstIndex(where: { $0.step == step }) {
+                    records[index].attempts[records[index].attempts.count - 1].landed = true
+                }
+                if let failure = recordChange(
                     candidate.identity,
                     applied: applied,
                     landed: landed,
@@ -684,20 +883,33 @@ enum ActivityFocus {
                     // The change landed and the record of it is one step
                     // behind, but the record on disk still holds the intent
                     // of the change, so it can still be put back.
-                    note = "the journal could not be updated after the change: \(reason)"
+                    notes.append(
+                        "the journal could not be updated after the change: \(failure.reason)"
+                    )
                 }
             }
 
+            let change = Change(
+                identity: candidate.identity,
+                name: candidate.name,
+                baseline: entry.baseline,
+                applied: applied,
+                landed: landed,
+                steps: records
+            )
+            if let index = journal.entries.firstIndex(where: { $0.identity == candidate.identity }) {
+                journal.entries[index] = change
+                commit(journal)
+            }
+            guard wrote else {
+                let reason = notes.isEmpty
+                    ? "\(candidate.name) already holds the yield that was asked for"
+                    : notes.joined(separator: " ")
+                return .skipped(reason)
+            }
             return .applied(
-                Change(
-                    identity: candidate.identity,
-                    name: candidate.name,
-                    baseline: baseline,
-                    applied: applied,
-                    landed: landed,
-                    steps: records
-                ),
-                note: note
+                change,
+                note: notes.isEmpty ? nil : notes.joined(separator: " ")
             )
         }
 
@@ -715,22 +927,45 @@ enum ActivityFocus {
             case refused(String)
             /// A step could not be put back.
             case failed(String)
+            /// The state could not be read, so nothing is known.
+            case unknown(String)
+        }
+
+        /// The result of a reconcile:  what it came to, and the steps it put
+        /// back, which are retired.
+        private struct ReconcileResult {
+            var outcome: Reconcile
+            var retired: [Step]
         }
 
         /// Puts back the steps of one change that still hold what Focus
         /// wrote.
         ///
-        /// Each step is judged on its own:  a step whose live value is the
-        /// value Focus wrote is put back, a step whose live value is the
-        /// value it was found at has nothing to put back, and a step whose
-        /// live value is neither was changed by something else and is left
-        /// alone.  The whole-state comparison this replaces refused a step
-        /// that was in fact Focus's to put back, which left a process
-        /// lowered with no way back.
-        private func reconcile(_ entry: Change) -> Reconcile {
-            guard let live = seams.read(entry.identity) else { return .gone }
-            let records = entry.stepRecords
-            guard !records.isEmpty else { return .nothingToDo }
+        /// Each step is judged on its own:  a step whose live value is a
+        /// value Focus wrote is put back to the value the step was found at,
+        /// a step whose live value already is that value has nothing to put
+        /// back, and a step whose live value is neither was changed by
+        /// something else and is left alone.  The whole-state comparison
+        /// this replaces refused a step that was in fact Focus's to put
+        /// back, which left a process lowered with no way back.
+        private func reconcile(_ entry: Change) -> ReconcileResult {
+            let live: State
+            switch seams.read(entry.identity) {
+            case .state(let state):
+                live = state
+            case .gone:
+                return ReconcileResult(outcome: .gone, retired: [])
+            case .unknown:
+                return ReconcileResult(
+                    outcome: .unknown("\(entry.name) could not be read, so nothing was put back"),
+                    retired: []
+                )
+            }
+            let records = entry.pendingSteps
+            guard !records.isEmpty else {
+                return ReconcileResult(outcome: .nothingToDo, retired: [])
+            }
+            var retired: [Step] = []
             var restored = false
             var refused = false
             for record in records {
@@ -738,51 +973,129 @@ enum ActivityFocus {
                     refused = true
                     continue
                 }
-                if liveValue == record.original { continue }
-                if liveValue != record.intended {
+                if liveValue == record.original {
+                    // The step already holds the value it was found at, so
+                    // there is nothing to put back.
+                    retired.append(record.step)
+                    continue
+                }
+                guard record.written.contains(liveValue) else {
+                    // Somebody else changed the value after Focus applied,
+                    // so it is not Focus's to put back.
                     refused = true
                     continue
                 }
                 if let error = seams.write(entry.identity, record.step, record.original) {
                     switch error {
                     case .notPermitted(let why):
-                        return .failed(
-                            "\(entry.name) could not be put back because the permission to change it is gone: \(why)"
+                        return ReconcileResult(
+                            outcome: .failed(
+                                "\(entry.name) could not be put back because the permission to change it is gone: \(why)"
+                            ),
+                            retired: retired
                         )
                     case .failed(let why):
-                        return .failed("\(entry.name) could not be put back: \(why)")
+                        return ReconcileResult(
+                            outcome: .failed("\(entry.name) could not be put back: \(why)"),
+                            retired: retired
+                        )
                     }
                 }
                 restored = true
+                retired.append(record.step)
             }
             if refused {
-                return .refused(
-                    "\(entry.name) was changed by something else since Focus applied, so it was left alone"
+                return ReconcileResult(
+                    outcome: .refused(
+                        "\(entry.name) was changed by something else since Focus applied, so it was left alone"
+                    ),
+                    retired: retired
                 )
             }
-            return restored ? .restored : .nothingToDo
+            return ReconcileResult(
+                outcome: restored ? .restored : .nothingToDo,
+                retired: retired
+            )
+        }
+
+        /// Marks the steps that were put back as retired.
+        ///
+        /// A retired step is no longer Focus's work, so a change back to the
+        /// value Focus wrote is not mistaken for Focus's own work and put
+        /// back a second time.
+        private func retire(_ steps: [Step], in entry: Change) -> Change {
+            guard !steps.isEmpty else { return entry }
+            var updated = entry
+            for index in updated.steps.indices {
+                if steps.contains(updated.steps[index].step) {
+                    updated.steps[index].retired = true
+                }
+            }
+            return updated
         }
 
         // MARK: - The journal on disk
+
+        /// Why a record of a change could not be written.
+        private enum RecordFailure: Equatable {
+            /// The journal could not be saved.
+            case saveFailed(String)
+            /// The journal no longer holds the record of this change.
+            ///
+            /// The record is gone, so a setter that ran now would change a
+            /// process with no record of what it changed.  The change does
+            /// not happen.
+            case entryMissing
+
+            /// Why the record could not be written, in words.
+            var reason: String {
+                switch self {
+                case .saveFailed(let why):
+                    return why
+                case .entryMissing:
+                    return "the journal no longer holds the record of this change"
+                }
+            }
+        }
 
         /// Records what one change did, step by step, in the journal.
         ///
         /// It returns nil when the record reached the disk and the reason
         /// when it did not.
+        ///
+        /// The record of this change has to be on the disk before the
+        /// setter runs.  If the journal does not hold the entry for this
+        /// process, the change does not happen:  a setter that ran now
+        /// would change a process with no record of what it changed, and
+        /// that cannot be put back.
         @discardableResult
         private func recordChange(
             _ identity: Identity,
             applied: State,
             landed: [Step],
             steps: [StepRecord]
-        ) -> String? {
+        ) -> RecordFailure? {
             var journal = liveJournal()
             guard let index = journal.entries.firstIndex(where: { $0.identity == identity }) else {
-                return nil
+                return .entryMissing
             }
             journal.entries[index].applied = applied
             journal.entries[index].landed = landed
             journal.entries[index].steps = steps
+            if let reason = commit(journal) {
+                return .saveFailed(reason)
+            }
+            return nil
+        }
+
+        /// Keeps one entry in the journal and saves it.
+        @discardableResult
+        private func keepEntry(_ entry: Change, in journal: inout Journal) -> String? {
+            if let index = journal.entries.firstIndex(where: { $0.identity == entry.identity }) {
+                journal.entries[index] = entry
+            } else {
+                journal.entries.append(entry)
+            }
             return commit(journal)
         }
 

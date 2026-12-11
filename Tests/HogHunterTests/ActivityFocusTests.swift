@@ -11,11 +11,26 @@ import XCTest
 /// the next save, a journal that cannot be written, a journal that cannot be
 /// read, a boot that cannot be identified, and a manual change made after
 /// Focus applied.
+///
+/// The later review added four more:  a record that went missing between the
+/// first save and the setter, a read that failed rather than answered, a
+/// second change to a process this session already changed, and a step that
+/// was put back and retired.
 final class ActivityFocusTests: XCTestCase {
     /// The machine the controller believes it is acting on.
     private final class FakeMachine {
         /// The live state of each process, by identity.
         var states: [ActivityFocus.Identity: ActivityFocus.State] = [:]
+        /// How many reads have been asked of each identity.
+        var readCounts: [ActivityFocus.Identity: Int] = [:]
+        /// When an identity is named here, the reads after the given count
+        /// answer this way instead of the live state.
+        ///
+        /// It is how a test says that a read failed, or that the process is
+        /// gone, at one point and not at another.  A read that fails is not
+        /// the same thing as a process that is gone, and the rules treat the
+        /// two differently.
+        var readAnswers: [ActivityFocus.Identity: (after: Int, answer: ActivityFocus.Reading)] = [:]
         /// Every write that landed, in order.
         var writes: [(identity: ActivityFocus.Identity, step: ActivityFocus.Step, value: Int)] = []
         /// The journal as it stood when the last write was attempted.
@@ -33,8 +48,12 @@ final class ActivityFocusTests: XCTestCase {
         var failures: [String: (after: Int, error: ActivityFocus.WriteError)] = [:]
         /// How many writes each entry has taken.
         var writeCounts: [String: Int] = [:]
-        /// The processes Focus may not change, with the reason.
-        var notReversible: [ActivityFocus.Identity: String] = [:]
+        /// The steps Focus may not change, with the reason.
+        ///
+        /// The gate is asked of each step on its own, so a step that could
+        /// not be put back is named by itself and the other step still goes
+        /// through.
+        var notReversible: [String: String] = [:]
         /// The boot the machine is in.
         var bootID = "boot-1"
         /// The journal the machine starts with.
@@ -47,7 +66,15 @@ final class ActivityFocusTests: XCTestCase {
         func controller(journalIsUnreadable: Bool = false) -> ActivityFocus.Controller {
             let machine = self
             let seams = ActivityFocus.Seams(
-                read: { identity in machine.states[identity] },
+                read: { identity in
+                    machine.readCounts[identity, default: 0] += 1
+                    let count = machine.readCounts[identity, default: 0]
+                    if let answer = machine.readAnswers[identity], count > answer.after {
+                        return answer.answer
+                    }
+                    guard let state = machine.states[identity] else { return .gone }
+                    return .state(state)
+                },
                 write: { identity, step, value in
                     machine.journalAtLastWrite = machine.savedJournals.last
                     let name = machine.writeKey(identity, step)
@@ -76,8 +103,8 @@ final class ActivityFocusTests: XCTestCase {
                     machine.savedJournals.append(journal)
                     return nil
                 },
-                reversibility: { identity in
-                    if let reason = machine.notReversible[identity] {
+                reversibility: { identity, step in
+                    if let reason = machine.notReversible[machine.writeKey(identity, step)] {
                         return .notReversible(reason: reason)
                     }
                     return .reversible
@@ -268,8 +295,10 @@ final class ActivityFocusTests: XCTestCase {
         let record = machine.journalAtLastWrite?.entries.first?.steps.first
         XCTAssertEqual(record?.step, .nice)
         XCTAssertEqual(record?.original, 0, "the value it was found at was not recorded")
-        XCTAssertEqual(record?.intended, 5, "the value about to be written was not recorded")
-        XCTAssertEqual(record?.landed, false, "the record was written after the setter ran")
+        let attempt = record?.attempts.first
+        XCTAssertEqual(attempt?.from, 0, "the value it was found at was not recorded")
+        XCTAssertEqual(attempt?.to, 5, "the value about to be written was not recorded")
+        XCTAssertEqual(attempt?.landed, false, "the record was written after the setter ran")
     }
 
     func testACrashRightAfterTheSetterIsPutBackByRecovery() {
@@ -288,8 +317,7 @@ final class ActivityFocusTests: XCTestCase {
                 steps: [ActivityFocus.StepRecord(
                     step: .nice,
                     original: 0,
-                    intended: 5,
-                    landed: false
+                    attempts: [ActivityFocus.Attempt(from: 0, to: 5, landed: false)]
                 )]
             )]
         )
@@ -318,8 +346,16 @@ final class ActivityFocusTests: XCTestCase {
                 applied: normalState(nice: 10),
                 landed: [.nice],
                 steps: [
-                    ActivityFocus.StepRecord(step: .nice, original: 0, intended: 10, landed: true),
-                    ActivityFocus.StepRecord(step: .darwinBackground, original: 0, intended: 1, landed: false),
+                    ActivityFocus.StepRecord(
+                        step: .nice,
+                        original: 0,
+                        attempts: [ActivityFocus.Attempt(from: 0, to: 10, landed: true)]
+                    ),
+                    ActivityFocus.StepRecord(
+                        step: .darwinBackground,
+                        original: 0,
+                        attempts: [ActivityFocus.Attempt(from: 0, to: 1, landed: false)]
+                    ),
                 ]
             )]
         )
@@ -352,8 +388,16 @@ final class ActivityFocusTests: XCTestCase {
                 applied: normalState(nice: 10),
                 landed: [.nice],
                 steps: [
-                    ActivityFocus.StepRecord(step: .nice, original: 0, intended: 10, landed: true),
-                    ActivityFocus.StepRecord(step: .darwinBackground, original: 0, intended: 1, landed: false),
+                    ActivityFocus.StepRecord(
+                        step: .nice,
+                        original: 0,
+                        attempts: [ActivityFocus.Attempt(from: 0, to: 10, landed: true)]
+                    ),
+                    ActivityFocus.StepRecord(
+                        step: .darwinBackground,
+                        original: 0,
+                        attempts: [ActivityFocus.Attempt(from: 0, to: 1, landed: false)]
+                    ),
                 ]
             )]
         )
@@ -418,8 +462,7 @@ final class ActivityFocusTests: XCTestCase {
                 steps: [ActivityFocus.StepRecord(
                     step: .nice,
                     original: 0,
-                    intended: 5,
-                    landed: false
+                    attempts: [ActivityFocus.Attempt(from: 0, to: 5, landed: false)]
                 )]
             )]
         )
@@ -705,7 +748,10 @@ final class ActivityFocusTests: XCTestCase {
     func testAProcessThatCouldNotBePutBackIsNotWrittenTo() {
         let machine = FakeMachine()
         machine.states[identity(90)] = normalState()
-        machine.notReversible[identity(90)] = "the process is owned by another user"
+        machine.notReversible[machine.writeKey(identity(90), .nice)] =
+            "the process is owned by another user"
+        machine.notReversible[machine.writeKey(identity(90), .darwinBackground)] =
+            "the process is owned by another user"
         let controller = machine.controller()
 
         let outcomes = controller.apply(
@@ -915,6 +961,287 @@ final class ActivityFocusTests: XCTestCase {
         }
         XCTAssertTrue(machine.writes.isEmpty, "a process that was gone was written to")
         XCTAssertTrue(controller.journal.entries.isEmpty, "a gone process stayed in the journal")
+    }
+
+    // MARK: - A record that went missing
+
+    func testAMissingRecordStopsTheSetter() {
+        let machine = FakeMachine()
+        let helper = identity(41)
+        machine.states[helper] = normalState()
+        // The first read answers.  The read that the record of the change
+        // depends on says the process is gone, so the journal holds no
+        // record of this change by the time the setter is about to run.
+        machine.readAnswers[helper] = (after: 1, answer: .gone)
+        let controller = machine.controller()
+
+        let outcomes = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(41, name: "Helper")]
+        )
+
+        XCTAssertTrue(machine.writes.isEmpty, "a process was changed with no record of the change")
+        guard case .failed = outcomes[0] else {
+            return XCTFail("expected a failure, got \(outcomes[0])")
+        }
+    }
+
+    func testAReadThatFailedKeepsTheRecordOfTheChange() {
+        let machine = FakeMachine()
+        let helper = identity(44)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(44, name: "Helper")]
+        )
+        XCTAssertEqual(controller.journal.entries.count, 1)
+
+        // From now on the read of that process cannot be answered.  Nothing
+        // is known about it, so the record of the change must not be thrown
+        // away:  it is the only thing that says what was changed.
+        machine.readAnswers[helper] = (
+            after: machine.readCounts[helper] ?? 0,
+            answer: .unknown
+        )
+        machine.states[identity(45)] = normalState()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(45, name: "Other")]
+        )
+
+        XCTAssertEqual(
+            controller.journal.entries.count,
+            2,
+            "the record of a change was dropped because a read could not be answered"
+        )
+        let kept = controller.journal.entries.first { $0.identity.pid == 44 }
+        XCTAssertNotNil(kept, "the record of the change was dropped")
+        XCTAssertEqual(kept?.steps.first?.original, 0, "the record lost the value it was found at")
+        XCTAssertEqual(
+            machine.savedJournals.last?.entries.count,
+            2,
+            "the record was dropped from the journal on disk as well"
+        )
+        XCTAssertEqual(
+            machine.writes.filter { $0.identity.pid == 44 }.count,
+            1,
+            "the process was written to a second time"
+        )
+    }
+
+    func testAProcessThatIsGoneIsNotKeptInTheJournal() {
+        let machine = FakeMachine()
+        let helper = identity(46)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(46, name: "Helper")]
+        )
+        XCTAssertEqual(controller.journal.entries.count, 1)
+
+        // The process really is gone, so there is nothing left to put back
+        // and the record is dropped.
+        machine.readAnswers[helper] = (
+            after: machine.readCounts[helper] ?? 0,
+            answer: .gone
+        )
+        machine.states[identity(47)] = normalState()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(47, name: "Other")]
+        )
+
+        XCTAssertEqual(
+            controller.journal.entries.count,
+            1,
+            "a record of a process that is gone stayed in the journal"
+        )
+        XCTAssertNil(
+            controller.journal.entries.first { $0.identity.pid == 46 },
+            "a record of a process that is gone stayed in the journal"
+        )
+    }
+
+    // MARK: - One record per process
+
+    func testApplyingTwiceKeepsOneRecordAndTheWayBack() {
+        let machine = FakeMachine()
+        let helper = identity(48)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(48, name: "Helper")]
+        )
+        let second = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(48, name: "Helper")]
+        )
+
+        XCTAssertEqual(controller.journal.entries.count, 1, "the process has more than one record")
+        let entry = controller.journal.entries.first
+        XCTAssertEqual(entry?.steps.first?.original, 0, "the value it was found at the first time was lost")
+        XCTAssertEqual(
+            machine.writes.count,
+            1,
+            "the second change wrote again and raised the yield"
+        )
+        guard case .skipped = second[0] else {
+            return XCTFail("expected a skip, got \(second[0])")
+        }
+
+        let outcomes = controller.restoreAll()
+
+        guard case .restored = outcomes[0] else {
+            return XCTFail("expected a restore, got \(outcomes[0])")
+        }
+        XCTAssertEqual(machine.states[helper]?.nice, 0, "the process was not put back")
+        XCTAssertEqual(machine.writes.last?.value, 0, "the process was not put back to the value it was found at")
+    }
+
+    // MARK: - A step that was put back is retired
+
+    func testAStepThatWasPutBackIsNotPutBackAgain() {
+        let machine = FakeMachine()
+        let helper = identity(49)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(49, name: "Helper")]
+        )
+        // Somebody else changes the nice value, so that step is not Focus's
+        // to put back, while the background class still is.
+        machine.states[helper] = ActivityFocus.State(nice: 3, darwinBackground: true)
+
+        let first = controller.restoreAll()
+
+        guard case .failed = first[0] else {
+            return XCTFail("expected a refusal, got \(first[0])")
+        }
+        XCTAssertEqual(
+            machine.states[helper]?.darwinBackground,
+            false,
+            "the step Focus wrote was not put back"
+        )
+        XCTAssertEqual(controller.journal.entries.count, 1, "the entry was dropped instead of reported")
+
+        // The retirement is written down, so it survives a crash.
+        let saved = machine.savedJournals.last
+        let background = saved?.entries.first?.steps.first { $0.step == .darwinBackground }
+        XCTAssertEqual(background?.retired, true, "the retirement was not written down")
+
+        // Somebody sets the background class back to the value Focus wrote.
+        // That is not Focus's work any more, so it is not put back again.
+        machine.states[helper] = ActivityFocus.State(nice: 3, darwinBackground: true)
+        let writesBefore = machine.writes.count
+
+        let second = controller.restoreAll()
+
+        XCTAssertEqual(
+            machine.writes.count,
+            writesBefore,
+            "a step that was put back was put back a second time"
+        )
+        XCTAssertEqual(
+            machine.states[helper]?.darwinBackground,
+            true,
+            "a step that was put back was put back a second time"
+        )
+        guard case .failed = second[0] else {
+            return XCTFail("expected a refusal, got \(second[0])")
+        }
+    }
+
+    // MARK: - The gate is asked of each step on its own
+
+    func testAStepThatCouldNotBePutBackDoesNotStopTheOtherStep() {
+        let machine = FakeMachine()
+        let helper = identity(50)
+        machine.states[helper] = normalState()
+        machine.notReversible[machine.writeKey(helper, .darwinBackground)] =
+            "the background class cannot be put back"
+        let controller = machine.controller()
+
+        let outcomes = controller.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(50, name: "Helper")]
+        )
+
+        guard case .applied(let change, let note) = outcomes[0] else {
+            return XCTFail("expected an applied outcome, got \(outcomes[0])")
+        }
+        XCTAssertEqual(
+            machine.writes.map(\.step),
+            [.nice],
+            "the step that could not be put back was written to"
+        )
+        XCTAssertEqual(change.landed, [.nice])
+        XCTAssertEqual(
+            machine.states[helper]?.darwinBackground,
+            false,
+            "the step that could not be put back was changed anyway"
+        )
+        XCTAssertNotNil(note, "the step that was left alone was not named")
+        XCTAssertTrue(
+            note?.contains("background class") ?? false,
+            "the note did not name the step that was left alone: \(note ?? "")"
+        )
+    }
+
+    // MARK: - A journal written before the attempt list existed
+
+    func testAJournalWrittenBeforeTheAttemptListIsStillRead() {
+        let folder = temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = ActivityFocusJournalStore(url: folder.appendingPathComponent("focus-journal.json"))
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let legacy = """
+        {
+          "bootID": "boot-1",
+          "entries": [
+            {
+              "identity": { "pid": 52, "startTime": 100, "uid": 501 },
+              "name": "Helper",
+              "baseline": { "nice": 0, "darwinBackground": false },
+              "applied": { "nice": 10, "darwinBackground": false },
+              "landed": ["nice"],
+              "steps": [
+                { "step": "nice", "original": 0, "intended": 10, "landed": true }
+              ]
+            }
+          ]
+        }
+        """
+        try? legacy.write(to: store.url, atomically: true, encoding: .utf8)
+
+        let loaded = store.load()
+
+        XCTAssertFalse(loaded.isUnreadable, "a journal written before the attempt list was not read")
+        let entry = loaded.journal.entries.first
+        XCTAssertEqual(entry?.steps.count, 1)
+        let attempt = entry?.steps.first?.attempts.first
+        XCTAssertEqual(attempt?.from, 0, "the value it was found at was lost")
+        XCTAssertEqual(attempt?.to, 10, "the value it was written to was lost")
+        XCTAssertEqual(attempt?.landed, true, "the write was lost")
+        XCTAssertEqual(entry?.pendingSteps.count, 1, "the old record was not turned into work to do")
     }
 
     func testRecoveryLeavesAManualChangeAlone() {
