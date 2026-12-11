@@ -78,7 +78,8 @@ second LaunchAgent are needed.
 
 The launcher stages a content-addressed snapshot of `scripts/` and `config/`.
 It rejects bad archive paths and links, requires the scheduler and policy
-files, checks Python syntax, and probes the scheduler’s `--help` and the
+files, requires the packaged policy to be a UTF-8 JSON object, checks
+Python syntax, and probes the scheduler’s `--help` and the
 updater payload with an isolated home before changing the pointer.  These
 probes return before the Maintain store opens; they are not scheduler ticks. 
 The atomically replaced pointer affects only
@@ -86,6 +87,15 @@ the next exec: a running tick keeps the same physical script and helper files.
 If the network, ancestry, staging, or preflight fails, the last known good
 revision still runs on that tick.  No update rewrites a working checkout, and
 no tick is retried after exec as the first attempt may already have done work.
+
+The policy check (HH-277) is `validate_policy` in `maintain-runtime.py`.  CI runs it on the packaged `config/robotic-vacuum.json` through
+`scripts/test-maintain-runtime.py`, and that is what keeps a bad policy off
+`main`.  The launcher staged for the December 9 switch predates the check and
+gets it only when it is next replaced by the reviewed procedure below.  Until
+then it still activates such a tree: a newer planner's refusal reads as a
+deferral, and the launcher stages the tip with its own older code.  The check
+never revisits the active revision, and it does not look inside the object's
+sections.
 
 The installed launcher conducts one bounded fetch and retains sole
 authority to activate a validated receipt and dispatch cleanup.  If main

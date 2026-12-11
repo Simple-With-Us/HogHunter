@@ -32,10 +32,11 @@ MIN_FREE_BYTES = 256 * 1024 * 1024
 ABI_VERSION = 2
 MAX_REPLY_BYTES = 1024
 REVISION = re.compile(r"[0-9a-f]{40}\Z")
+POLICY = Path("config/robotic-vacuum.json")
 REQUIRED = (
     LAUNCHER, PAYLOAD, Path("scripts/maintain.py"), Path("scripts/vacuum/scheduler.py"),
     Path("scripts/vacuum/lock.py"), Path("scripts/hoghunter-clean"),
-    Path("config/robotic-vacuum.json"),
+    POLICY,
 )
 
 
@@ -95,12 +96,28 @@ def atomic_bytes(dest, data):
             os.unlink(name)
 
 
+def validate_policy(data):
+    """Refuse packaged policy bytes the scheduler's loader cannot use.
+
+    Pure: it reads no file, environment or store.  It decodes as
+    vacuum/config.py `load_config` does and requires a JSON object.  It lives
+    here because the installed launcher is a copy of this file alone.
+    """
+    try:
+        policy = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError) as error:
+        raise MaintainRuntimeError("packaged policy is not valid UTF-8 JSON") from error
+    if not isinstance(policy, dict):
+        raise MaintainRuntimeError("packaged policy is not a JSON object")
+
+
 def check_revision(path):
     private_dir(path)
     for relative in REQUIRED:
         candidate = path / relative
         if candidate.is_symlink() or not candidate.is_file():
             raise MaintainRuntimeError("candidate is missing " + str(relative))
+    validate_policy((path / POLICY).read_bytes())
     for source in (path / "scripts").rglob("*.py"):
         compile(source.read_bytes(), str(source), "exec")
 

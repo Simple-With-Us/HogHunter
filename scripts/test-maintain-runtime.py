@@ -21,12 +21,16 @@ sys.modules[spec.name] = runtime
 spec.loader.exec_module(runtime)
 A, B, C = "a" * 40, "b" * 40, "c" * 40
 PAYLOAD_SOURCE = (HERE / "maintain-runtime.py").read_bytes()
+POLICY_SOURCE = (HERE.parent / runtime.POLICY).read_bytes()
+# Candidate policies the gate refuses: not JSON, and JSON that is not an object.
+BAD_POLICIES = (b'{"version": 1,\n', b'[{"version": 1}]\n')
 
 
 def archive(extra=None):
     pack = io.BytesIO()
     entries = {str(name): b"pass\n" for name in runtime.REQUIRED}
     entries[str(runtime.PAYLOAD)] = PAYLOAD_SOURCE
+    entries[str(runtime.POLICY)] = POLICY_SOURCE
     entries.update(extra or {})
     with tarfile.open(fileobj=pack, mode="w") as target:
         for name, data in entries.items():
@@ -97,6 +101,69 @@ class MaintainRuntimeTests(unittest.TestCase):
                 runtime.update(self.root)
             self.assertEqual(runtime.active(self.root), first)
             self.assertFalse((self.root / "revisions" / (B * 2)).exists())
+
+    def test_packaged_policy_is_a_json_object(self):
+        # The CI check on the file this repository ships.  It only reads it.
+        runtime.validate_policy(POLICY_SOURCE)
+
+    def test_policy_validation_refuses_what_the_loader_cannot_use(self):
+        # A BOM and UTF-16 would pass json.loads(bytes), but not the loader,
+        # which reads the file as UTF-8 text.
+        for data in (*BAD_POLICIES, b"", b"null", b'"text"', b"7", b"\xef\xbb\xbf{}",
+                     "{}".encode("utf-16"), b"[" * 100000):
+            with self.subTest(data=data[:20]), self.assertRaisesRegex(runtime.MaintainRuntimeError,
+                                                                      "packaged policy"):
+                runtime.validate_policy(data)
+
+    def tick_with_candidate_policy(self, data, *, planner_checks):
+        """One real run_tick towards B, whose archive carries `data` as policy.
+
+        Git and exec are stubbed.  `planner_checks=False` stands for an active
+        planner from before the policy check: it stages the candidate and
+        proposes it, so the stable gate has to refuse it.
+        """
+        spawn = runtime.protocol_stdout
+
+        def child(args, **kwargs):
+            if "--plan-managed" not in args:
+                return spawn(args, **kwargs)  # the real startup probe
+            with contextlib.nullcontext() if planner_checks else patch.object(runtime, "validate_policy"):
+                reply = runtime.payload_reply(args[-1], root=self.root, expected=args[-2])
+            self.assertEqual(reply["status"], "deferred" if planner_checks and data in BAD_POLICIES
+                             else "prepared")
+            return json.dumps(reply).encode()
+
+        with self.mock_git(B, data=archive({str(runtime.POLICY): data})), \
+                patch.object(runtime, "protocol_stdout", side_effect=child), \
+                patch.object(runtime.os, "execv") as execute, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as log:
+            runtime.run_tick(self.root, ["--tick", "scheduler"])
+        execute.assert_called_once()
+        return execute.call_args.args[1][1:], log.getvalue()
+
+    def test_bad_policy_candidate_keeps_the_receipt_and_dispatches_it_once(self):
+        with self.mock_git(A), contextlib.redirect_stdout(io.StringIO()):
+            known_good = runtime.update(self.root)
+        receipt = (self.root / "current.json").read_bytes()
+        expected = ["-B", str(known_good.path / runtime.LAUNCHER), "--tick", "scheduler"]
+        for planner_checks in (True, False):
+            for data in BAD_POLICIES:
+                with self.subTest(data=data, planner_checks=planner_checks):
+                    ran, log = self.tick_with_candidate_policy(data, planner_checks=planner_checks)
+                    self.assertEqual(ran, expected)
+                    self.assertEqual((self.root / "current.json").read_bytes(), receipt)
+                    self.assertIn("packaged policy", log)
+                    # A planner without the check leaves its tree behind; the
+                    # next case needs a fresh candidate.
+                    runtime.shutil.rmtree(self.root / "revisions" / (B * 2), ignore_errors=True)
+
+    def test_valid_policy_candidate_activates_and_dispatches_once(self):
+        with self.mock_git(A), contextlib.redirect_stdout(io.StringIO()):
+            runtime.update(self.root)
+        ran, _ = self.tick_with_candidate_policy(POLICY_SOURCE, planner_checks=True)
+        latest = runtime.active(self.root)
+        self.assertEqual((latest.commit, latest.path.name), (B, B * 2))
+        self.assertEqual(ran, ["-B", str(latest.path / runtime.LAUNCHER), "--tick", "scheduler"])
 
     def test_import_failure_keeps_last_good_revision(self):
         with self.mock_git(A):
