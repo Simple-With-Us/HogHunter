@@ -629,6 +629,31 @@ def test_dir_bytes_keeps_du_timeout_at_30_seconds_without_run_budget(hh):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_dir_bytes_counts_a_sparse_file_by_its_allocated_bytes(hh):
+    """Swift's compilation cache preallocates sparse files (measured 2026-12-11: a 24 GiB data.v1 holding about 1 MiB on disk), so a logical-size sum reported a 93 MiB tree as 39.7 GB."""
+    root = Path(tempfile.mkdtemp(prefix="hhclean-dir-sparse-"))
+    try:
+        sparse = root / "data.v1"
+        with sparse.open("wb") as fh:
+            fh.write(b"x" * 4096)
+            fh.truncate(64 * 1024 * 1024)
+        allocated = sparse.stat().st_blocks * 512
+        assert 0 < allocated < sparse.stat().st_size, "the fixture is really sparse"
+        assert hh.dir_bytes(str(sparse)) == allocated
+        assert hh.dir_bytes(str(root)) == allocated
+        plain = root / "plain"
+        plain.write_bytes(b"y" * 8192)
+        assert hh.dir_bytes(str(plain)) == 8192, "a plain file still counts its logical size"
+        fresh = root / "fresh"
+        with fresh.open("wb") as fh:
+            fh.truncate(32 * 1024 * 1024)
+        if fresh.stat().st_blocks == 0:
+            assert hh.dir_bytes(str(fresh)) == 32 * 1024 * 1024, \
+                "no allocated reading is no evidence, so the logical size stands"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def marker(hh, i, size=2048):
     return hh.Candidate(category="temp-scratch", path=f"/t/.com.openai.codex.{i:04d}", bytes=size,
                         reason="Codex per-run marker file (auto-rotated by Codex)")
@@ -5651,6 +5676,39 @@ def test_the_roots_list_names_the_test_cache(hh):
         roots = [(str(r), mode) for r, mode in hh._xcode_scratch_roots()]
     want = (str(home / "Library" / "Caches" / "HogHunterDerivedData"), "test-cache")
     assert want in roots, f"the test cache is one of the sweep roots; got {roots}"
+
+
+def test_the_roots_list_names_the_seat_staging_folder(hh):
+    with fake_home(hh) as home:
+        roots = [(str(r), mode) for r, mode in hh._xcode_scratch_roots()]
+    want = (str(home / "apps" / "mm-logs" / "dd"), "staged")
+    assert want in roots, f"the seat staging folder is one of the sweep roots; got {roots}"
+
+
+def test_a_seat_staged_derived_data_root_is_deleted(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        staged = xcode_tree(home, "c171-ios9", root=home / "apps" / "mm-logs" / "dd")
+        report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+        assert report["applied_count"] == 1, report
+        assert not staged.exists()
+        assert (home / "apps" / "mm-logs" / "dd").is_dir(), "only the child goes"
+
+
+def test_a_seat_staged_root_kept_for_swiftpm_loses_only_its_intermediates(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        staged = xcode_tree(home, "k4-fix9", root=home / "apps" / "mm-logs" / "dd")
+        output = staged / "Build" / "Intermediates.noindex"
+        blob(output / "XCBuildData" / "build.db")
+        kept, rel = _hh261_put(home, staged / "SourcePackages", "mirror")
+        settle(staged, 30)
+        found = hh.rule_xcode_scratch()
+        assert [c.path for c in found if c.op == "delete"] == [str(output)], found
+        row, = (c for c in found if c.path == str(staged))
+        assert (row.tier, row.op) == ("ask-first", "report"), row
+        assert f"holds a git repository at SourcePackages/{rel}" in row.reason, row
+        report = clean_main(hh, ["--clean", "--json", "--categories=xcode-scratch"], 30.0)
+        assert report["applied_count"] == 1 and not output.exists(), report
+        assert kept.is_dir() and (staged / "Build" / "Products").is_dir(), "the SwiftPM stores stay"
 
 
 def test_hh219_a_derived_data_root_is_deleted(hh):
