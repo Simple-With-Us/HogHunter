@@ -194,17 +194,31 @@ enum ActivityFocus {
         var attempts: [Attempt]
         /// True when the step was put back and is no longer Focus's work.
         var retired: Bool
+        /// True when a put-back of this step is in flight.
+        ///
+        /// The intent is written down before the setter runs, so a restart
+        /// can tell a setter that never ran from one that ran and was never
+        /// written down.  A step in flight whose live value cannot be told
+        /// apart from a change somebody else made is left alone.
+        var restoring: Bool
 
         enum CodingKeys: String, CodingKey {
-            case step, original, attempts, retired
+            case step, original, attempts, retired, restoring
             case intended, landed
         }
 
-        init(step: Step, original: Int, attempts: [Attempt], retired: Bool = false) {
+        init(
+            step: Step,
+            original: Int,
+            attempts: [Attempt],
+            retired: Bool = false,
+            restoring: Bool = false
+        ) {
             self.step = step
             self.original = original
             self.attempts = attempts
             self.retired = retired
+            self.restoring = restoring
         }
 
         init(from decoder: Decoder) throws {
@@ -212,6 +226,7 @@ enum ActivityFocus {
             step = try container.decode(Step.self, forKey: .step)
             original = try container.decode(Int.self, forKey: .original)
             retired = try container.decodeIfPresent(Bool.self, forKey: .retired) ?? false
+            restoring = try container.decodeIfPresent(Bool.self, forKey: .restoring) ?? false
             if let attempts = try container.decodeIfPresent([Attempt].self, forKey: .attempts) {
                 self.attempts = attempts
             } else if let intended = try container.decodeIfPresent(Int.self, forKey: .intended) {
@@ -231,6 +246,7 @@ enum ActivityFocus {
             try container.encode(original, forKey: .original)
             try container.encode(attempts, forKey: .attempts)
             try container.encode(retired, forKey: .retired)
+            try container.encode(restoring, forKey: .restoring)
         }
 
         /// The values on this step that are Focus's own work right now.
@@ -584,30 +600,40 @@ enum ActivityFocus {
             }
             var outcomes: [Outcome] = []
             var journal = bootJournal()
-            var kept: [Change] = []
+            var keep: Set<ActivityFocus.Identity> = []
             for entry in journal.entries {
-                let result = reconcile(entry) { step in
-                    self.retire(step, of: entry.identity, in: &journal)
+                let result = reconcile(entry) { step, intent in
+                    switch intent {
+                    case .begin:
+                        return self.markRestoring(step, of: entry.identity, in: &journal)
+                    case .complete:
+                        return self.retire(step, of: entry.identity, in: &journal)
+                    case .cancel:
+                        return self.cancelRestoring(step, of: entry.identity, in: &journal)
+                    }
                 }
                 switch result.outcome {
                 case .gone:
                     outcomes.append(.skipped("\(entry.name) is gone, so there is nothing to put back"))
                 case .nothingToDo:
-                    outcomes.append(.skipped("\(entry.name) was never written, so there is nothing to put back"))
+                    outcomes.append(.skipped("\(entry.name) has nothing left to put back"))
                 case .restored:
                     outcomes.append(.restored("\(entry.name) was put back the way it was found"))
                 case .refused(let reason):
                     outcomes.append(.failed(reason))
-                    kept.append(retire(result.retired, in: entry))
+                    keep.insert(entry.identity)
                 case .failed(let reason):
                     outcomes.append(.failed(reason))
-                    kept.append(retire(result.retired, in: entry))
+                    keep.insert(entry.identity)
                 case .unknown(let reason):
                     outcomes.append(.failed(reason))
-                    kept.append(entry)
+                    keep.insert(entry.identity)
                 }
             }
-            journal.entries = kept
+            // The entries that are kept are the ones the journal holds now,
+            // so a step that was marked as being put back is not lost when
+            // the journal is written at the end.
+            journal.entries = journal.entries.filter { keep.contains($0.identity) }
             if let reason = commit(journal) {
                 // The journal could not be written, so the record of what
                 // was put back is not on the disk, and a restart could
@@ -635,30 +661,40 @@ enum ActivityFocus {
             }
             var outcomes: [Outcome] = []
             var journal = bootJournal()
-            var kept: [Change] = []
+            var keep: Set<ActivityFocus.Identity> = []
             for entry in journal.entries {
-                let result = reconcile(entry) { step in
-                    self.retire(step, of: entry.identity, in: &journal)
+                let result = reconcile(entry) { step, intent in
+                    switch intent {
+                    case .begin:
+                        return self.markRestoring(step, of: entry.identity, in: &journal)
+                    case .complete:
+                        return self.retire(step, of: entry.identity, in: &journal)
+                    case .cancel:
+                        return self.cancelRestoring(step, of: entry.identity, in: &journal)
+                    }
                 }
                 switch result.outcome {
                 case .gone:
                     outcomes.append(.skipped("\(entry.name) is gone, so there is nothing to put back"))
                 case .nothingToDo:
-                    outcomes.append(.skipped("\(entry.name) was never written, so there is nothing to put back"))
+                    outcomes.append(.skipped("\(entry.name) has nothing left to put back"))
                 case .restored:
                     outcomes.append(.restored("\(entry.name) was put back the way it was found"))
                 case .refused(let reason):
                     outcomes.append(.skipped(reason))
-                    kept.append(retire(result.retired, in: entry))
+                    keep.insert(entry.identity)
                 case .failed(let reason):
                     outcomes.append(.failed(reason))
-                    kept.append(retire(result.retired, in: entry))
+                    keep.insert(entry.identity)
                 case .unknown(let reason):
                     outcomes.append(.skipped(reason))
-                    kept.append(entry)
+                    keep.insert(entry.identity)
                 }
             }
-            journal.entries = kept
+            // The entries that are kept are the ones the journal holds now,
+            // so a step that was marked as being put back is not lost when
+            // the journal is written at the end.
+            journal.entries = journal.entries.filter { keep.contains($0.identity) }
             if let reason = commit(journal) {
                 outcomes.append(
                     .failed(
@@ -836,6 +872,14 @@ enum ActivityFocus {
                 let attempt = Attempt(from: liveValue, to: value, landed: false)
                 if let index = records.firstIndex(where: { $0.step == step }) {
                     records[index].attempts.append(attempt)
+                    // A fresh write of this step supersedes a put-back of
+                    // it that was still in flight.  The new write is what
+                    // the record is about now, so the older intent must
+                    // not keep the step from being put back:  a restore
+                    // that found the flag would refuse to put the value
+                    // back, and the process would stay at the priority
+                    // Focus gave it for good.
+                    records[index].restoring = false
                 } else {
                     records.append(
                         StepRecord(step: step, original: original, attempts: [attempt])
@@ -858,7 +902,7 @@ enum ActivityFocus {
                         landed: landed,
                         steps: records
                     )
-                    let result = reconcile(partial) { _ in nil }
+                    let result = reconcile(partial) { _, _ in nil }
                     switch result.outcome {
                     case .gone, .restored, .nothingToDo:
                         removeEntry(for: candidate.identity)
@@ -899,7 +943,7 @@ enum ActivityFocus {
                     case .failed(let why):
                         message = "\(candidate.name): \(why)"
                     }
-                    let result = reconcile(partial) { _ in nil }
+                    let result = reconcile(partial) { _, _ in nil }
                     switch result.outcome {
                     case .gone, .restored, .nothingToDo:
                         removeEntry(for: candidate.identity)
@@ -1004,9 +1048,22 @@ enum ActivityFocus {
         /// the next step is put back, so the retirement reaches the disk
         /// while the restore is still going on.  `persist` returns nil when
         /// the journal reached the disk and the reason when it did not.
+        /// What a step of the journal is being written down for.
+        private enum RestoreIntent {
+            /// The put-back is about to run, so the intent is written down
+            /// before the setter runs.
+            case begin
+            /// The put-back landed, or the step is no longer Focus's work,
+            /// so the step is retired.
+            case complete
+            /// The put-back did not land, so the intent is taken back and
+            /// the step stays Focus's work and can be tried again.
+            case cancel
+        }
+
         private func reconcile(
             _ entry: Change,
-            persist: (Step) -> String?
+            persist: (Step, RestoreIntent) -> String?
         ) -> ReconcileResult {
             let live: State
             switch seams.read(entry.identity) {
@@ -1027,6 +1084,7 @@ enum ActivityFocus {
             var retired: [Step] = []
             var restored = false
             var refused = false
+            var ambiguous = false
             for record in records {
                 guard let liveValue = ActivityFocus.value(of: record.step, in: live) else {
                     refused = true
@@ -1036,7 +1094,7 @@ enum ActivityFocus {
                     // The step already holds the value it was found at, so
                     // there is nothing to put back.
                     retired.append(record.step)
-                    if let reason = persist(record.step) {
+                    if let reason = persist(record.step, .complete) {
                         return ReconcileResult(
                             outcome: .failed(
                                 "\(entry.name) holds the value it was found at, but the journal could not be written, "
@@ -1049,11 +1107,64 @@ enum ActivityFocus {
                 }
                 guard record.ownedValues.contains(liveValue) else {
                     // Somebody else changed the value after Focus applied,
-                    // so it is not Focus's to put back.
+                    // so it is not Focus's to put back.  The ownership of
+                    // the step ends here, and the end of it is written
+                    // down, so a value that happens to match an earlier
+                    // write later on is not mistaken for Focus's own work
+                    // and put back.
                     refused = true
+                    retired.append(record.step)
+                    if let reason = persist(record.step, .complete) {
+                        return ReconcileResult(
+                            outcome: .failed(
+                                "\(entry.name) was changed by something else, but the journal could not be written, "
+                                    + "so the end of its ownership is not on the disk: \(reason)"
+                            ),
+                            retired: retired
+                        )
+                    }
                     continue
                 }
+                if record.restoring {
+                    // The journal says a put-back of this step was in
+                    // flight, and the value it holds now is one Focus
+                    // wrote.  The setter may never have run, or it may
+                    // have run and somebody changed the value back
+                    // afterwards, and the two cannot be told apart, so the
+                    // value is left alone.
+                    refused = true
+                    ambiguous = true
+                    continue
+                }
+                // The intent to put the step back is written down before
+                // the setter runs, so a restart can tell a setter that
+                // never ran from one that ran and was never written down.
+                if let reason = persist(record.step, .begin) {
+                    return ReconcileResult(
+                        outcome: .failed(
+                            "\(entry.name) could not be put back, because the intent to put it back could not be "
+                                + "written to the journal: \(reason)"
+                        ),
+                        retired: retired
+                    )
+                }
                 if let error = seams.write(entry.identity, record.step, record.original) {
+                    // The put-back did not land, so the intent to put it back
+                    // is taken back:  the value still holds what Focus wrote
+                    // and the step is still Focus's work, so it can be tried
+                    // again.  If the intent cannot be taken back, the next
+                    // attempt cannot tell this apart from a put-back that was
+                    // in flight when the app died, so the value is left alone
+                    // from then on.
+                    if let reason = persist(record.step, .cancel) {
+                        return ReconcileResult(
+                            outcome: .failed(
+                                "\(entry.name) could not be put back, and the intent to put it back could not be "
+                                    + "taken back from the journal, so the value is left alone from now on: \(reason)"
+                            ),
+                            retired: retired
+                        )
+                    }
                     switch error {
                     case .notPermitted(let why):
                         return ReconcileResult(
@@ -1074,7 +1185,7 @@ enum ActivityFocus {
                 // The retirement is written down before the next step is put
                 // back, so a restart cannot mistake a later manual change
                 // for Focus's work.
-                if let reason = persist(record.step) {
+                if let reason = persist(record.step, .complete) {
                     return ReconcileResult(
                         outcome: .failed(
                             "\(entry.name) was put back, but the journal could not be written, "
@@ -1083,6 +1194,15 @@ enum ActivityFocus {
                         retired: retired
                     )
                 }
+            }
+            if ambiguous {
+                return ReconcileResult(
+                    outcome: .refused(
+                        "\(entry.name) was left alone, because the journal says a put-back of it was in flight and the "
+                            + "value it holds now cannot be told apart from a change somebody else made"
+                    ),
+                    retired: retired
+                )
             }
             if refused {
                 return ReconcileResult(
@@ -1112,8 +1232,79 @@ enum ActivityFocus {
             guard let index = journal.entries.firstIndex(where: { $0.identity == identity }) else {
                 return "the journal no longer holds the record of this change"
             }
-            journal.entries[index] = retire([step], in: journal.entries[index])
+            journal.entries[index] = retire([step], in: withSteps(journal.entries[index]))
             return commit(journal)
+        }
+
+        /// Marks one step as being put back and writes the journal to the
+        /// disk.
+        ///
+        /// The intent is written down before the setter runs, so a restart
+        /// can tell a setter that never ran from one that ran and was never
+        /// written down.  It returns nil when the journal reached the disk
+        /// and the reason when it did not.
+        private func markRestoring(
+            _ step: Step,
+            of identity: Identity,
+            in journal: inout Journal
+        ) -> String? {
+            guard let index = journal.entries.firstIndex(where: { $0.identity == identity }) else {
+                return "the journal no longer holds the record of this change"
+            }
+            var entry = withSteps(journal.entries[index])
+            guard let stepIndex = entry.steps.firstIndex(where: { $0.step == step }) else {
+                return "the journal no longer holds the record of this step"
+            }
+            entry.steps[stepIndex].restoring = true
+            journal.entries[index] = entry
+            if let reason = commit(journal) {
+                // The intent did not reach the disk, so it must not stay in
+                // the journal in memory either:  a later write of the
+                // journal would then carry a put-back that never ran, and
+                // every later restore would refuse to put the value back
+                // because it could not tell the two apart.
+                entry.steps[stepIndex].restoring = false
+                journal.entries[index] = entry
+                self.journal = journal
+                return reason
+            }
+            return nil
+        }
+
+        /// Takes back the intent to put a step back and writes the journal
+        /// to the disk.
+        ///
+        /// It is used when the put-back did not land:  the value still holds
+        /// what Focus wrote, so the step is still Focus's work and it can be
+        /// tried again.  It returns nil when the journal reached the disk and
+        /// the reason when it did not.
+        private func cancelRestoring(
+            _ step: Step,
+            of identity: Identity,
+            in journal: inout Journal
+        ) -> String? {
+            guard let index = journal.entries.firstIndex(where: { $0.identity == identity }) else {
+                return "the journal no longer holds the record of this change"
+            }
+            var entry = withSteps(journal.entries[index])
+            guard let stepIndex = entry.steps.firstIndex(where: { $0.step == step }) else {
+                return "the journal no longer holds the record of this step"
+            }
+            entry.steps[stepIndex].restoring = false
+            journal.entries[index] = entry
+            return commit(journal)
+        }
+
+        /// The entry with its per-step records in place.
+        ///
+        /// A journal written before the per-step record existed carries
+        /// none, so the records are rebuilt from the baseline and the
+        /// applied state before a step is marked.
+        private func withSteps(_ entry: Change) -> Change {
+            guard entry.steps.isEmpty else { return entry }
+            var updated = entry
+            updated.steps = entry.pendingSteps
+            return updated
         }
 
         /// Marks the steps that were put back as retired.
@@ -1127,6 +1318,7 @@ enum ActivityFocus {
             for index in updated.steps.indices {
                 if steps.contains(updated.steps[index].step) {
                     updated.steps[index].retired = true
+                    updated.steps[index].restoring = false
                 }
             }
             return updated
