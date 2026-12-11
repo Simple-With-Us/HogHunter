@@ -354,6 +354,35 @@ final class ActivityFocusTests: XCTestCase {
         XCTAssertTrue(machine.writes.isEmpty, "a journal from another boot wrote to a process")
     }
 
+    // MARK: - The journal on disk
+
+    func testTheJournalStoreWritesItsFirstFileAndReadsItBack() {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("hoghunter.tests.focus.\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = ActivityFocusJournalStore(url: folder.appendingPathComponent("focus-journal.json"))
+
+        store.save(ActivityFocus.Journal(bootID: "boot-1", entries: []))
+
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: store.url.path),
+            "the first journal was not written"
+        )
+        XCTAssertEqual(store.load().bootID, "boot-1")
+    }
+
+    func testTheJournalStoreKeepsTheLastJournalItWasGiven() {
+        let folder = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("hoghunter.tests.focus.\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = ActivityFocusJournalStore(url: folder.appendingPathComponent("focus-journal.json"))
+
+        store.save(ActivityFocus.Journal(bootID: "boot-1", entries: []))
+        store.save(ActivityFocus.Journal(bootID: "boot-2", entries: []))
+
+        XCTAssertEqual(store.load().bootID, "boot-2")
+    }
+
     // MARK: - Recovery after a crash
 
     func testRecoveryPutsBackAStepThatLandedBeforeTheCrash() {

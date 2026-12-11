@@ -50,15 +50,23 @@ struct ActivityFocusJournalStore {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard let data = try? JSONEncoder().encode(journal) else { return }
         let temporary = folder.appendingPathComponent("focus-journal.json.new")
-        guard (try? data.write(to: temporary, options: [.atomic])) != nil else { return }
+        try? FileManager.default.removeItem(at: temporary)
+        guard (try? data.write(to: temporary)) != nil else { return }
         try? FileManager.default.setAttributes(
             [.posixPermissions: NSNumber(value: 0o600)],
             ofItemAtPath: temporary.path
         )
-        // The replace is the last thing that happens, so a crash before it
-        // leaves the previous journal and a stray temporary file rather than
-        // a half-written record.
-        _ = try? FileManager.default.replaceItemAt(url, withItemAt: temporary)
+        // The file is put in place as the last thing that happens, so a
+        // crash before it leaves the previous journal and a stray temporary
+        // file rather than a half-written record.
+        //
+        // The first journal has nothing to replace, and a replace against a
+        // file that is not there fails, so it is moved instead.
+        if FileManager.default.fileExists(atPath: url.path) {
+            _ = try? FileManager.default.replaceItemAt(url, withItemAt: temporary)
+        } else {
+            try? FileManager.default.moveItem(at: temporary, to: url)
+        }
     }
 
     /// The boot this machine is in.
