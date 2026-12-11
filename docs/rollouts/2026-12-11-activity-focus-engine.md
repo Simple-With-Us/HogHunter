@@ -243,3 +243,11 @@ priority value on a real process.
 The iOS companion does not compile these files.  The `HogHunterIOS` target
 lists its sources one by one, and none of them is under `Sources/Storage`,
 so the engine is Mac-only until a later slice turns on the write path.
+
+The journal is still scanned once per candidate and once per step, so the
+cost of an apply is the number of journal entries times the number of
+candidates.  What it scans is one entry per process Focus has actually
+touched, and not one entry per process on the machine.  This slice has no
+production writer, so the scan is on no live path yet, and it is a cost to
+settle when the live writer lands rather than now, when settling it would
+mean guessing at a caller that does not exist yet.
