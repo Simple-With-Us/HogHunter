@@ -43,6 +43,11 @@ final class ActivityFocusTests: XCTestCase {
         var saveFailure: String?
         /// When set, the save fails once this many saves have landed.
         var saveFailsAfter: Int?
+        /// When set, the save with this number fails.
+        ///
+        /// It counts every save that was attempted, so a test can name the
+        /// save it wants to fail and let the ones before it land.
+        var saveFailsOnAttempt: Int?
         /// A write that fails once the given number of writes to that entry
         /// have already landed, with the error it reports.
         var failures: [String: (after: Int, error: ActivityFocus.WriteError)] = [:]
@@ -96,6 +101,10 @@ final class ActivityFocusTests: XCTestCase {
                 saveJournal: { journal in
                     machine.saveAttempts += 1
                     if let reason = machine.saveFailure { return reason }
+                    if let attempt = machine.saveFailsOnAttempt,
+                       machine.saveAttempts == attempt {
+                        return "the journal could not be written"
+                    }
                     if let limit = machine.saveFailsAfter,
                        machine.savedJournals.count >= limit {
                         return "the journal could not be written"
@@ -1203,6 +1212,205 @@ final class ActivityFocusTests: XCTestCase {
         XCTAssertTrue(
             note?.contains("background class") ?? false,
             "the note did not name the step that was left alone: \(note ?? "")"
+        )
+    }
+
+    // MARK: - Only the last write Focus confirmed is Focus's work
+
+    func testAManualChangeBackToAnEarlierWriteIsLeftAlone() {
+        let machine = FakeMachine()
+        let helper = identity(60)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(60, name: "Helper")]
+        )
+        XCTAssertEqual(machine.states[helper]?.nice, 5)
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(60, name: "Helper")]
+        )
+        XCTAssertEqual(machine.states[helper]?.nice, 10)
+
+        // Somebody puts the nice value back to the value the first change
+        // wrote.  That is not the write Focus last made, so it is not
+        // Focus's work to put back.
+        machine.states[helper] = ActivityFocus.State(nice: 5, darwinBackground: true)
+
+        let outcomes = controller.restoreAll()
+
+        guard case .failed = outcomes[0] else {
+            return XCTFail("expected a refusal, got \(outcomes[0])")
+        }
+        XCTAssertEqual(
+            machine.states[helper]?.nice,
+            5,
+            "a manual change back to an earlier write was overwritten"
+        )
+        XCTAssertEqual(
+            machine.states[helper]?.darwinBackground,
+            false,
+            "the step that was Focus's own write was not put back"
+        )
+    }
+
+    // MARK: - A retirement that reaches the disk
+
+    func testARetiredStepIsStillRetiredAfterAReopen() {
+        let machine = FakeMachine()
+        let helper = identity(61)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(61, name: "Helper")]
+        )
+        // Somebody else changes the nice value, so that step is not Focus's
+        // to put back, while the background class still is.
+        machine.states[helper] = ActivityFocus.State(nice: 3, darwinBackground: true)
+
+        let outcomes = controller.restoreAll()
+
+        guard case .failed = outcomes[0] else {
+            return XCTFail("expected a refusal, got \(outcomes[0])")
+        }
+        XCTAssertEqual(
+            machine.states[helper]?.darwinBackground,
+            false,
+            "the step Focus wrote was not put back"
+        )
+
+        // The retirement is on the disk, not only in memory.
+        let onDisk = machine.savedJournals.last
+        let record = onDisk?.entries.first?.steps.first { $0.step == .darwinBackground }
+        XCTAssertEqual(record?.retired, true, "the retirement did not reach the disk")
+
+        // A reopen reads the disk, and the step is still retired there, so a
+        // manual change back to the value Focus wrote is not put back again.
+        machine.journal = onDisk ?? machine.journal
+        let reopened = machine.controller()
+        machine.states[helper] = ActivityFocus.State(nice: 3, darwinBackground: true)
+        _ = reopened.restoreAll()
+
+        XCTAssertEqual(
+            machine.states[helper]?.darwinBackground,
+            true,
+            "a manual change back to the value Focus wrote was put back a second time"
+        )
+    }
+
+    func testARetirementThatReachedTheDiskSurvivesAFailedFinalSave() {
+        let machine = FakeMachine()
+        let helper = identity(62)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(62, name: "Helper")]
+        )
+        machine.states[helper] = ActivityFocus.State(nice: 3, darwinBackground: true)
+
+        // The save that carries the retirement lands, and the save after it
+        // does not, so the disk has to carry the retirement on its own.
+        let savesBefore = machine.saveAttempts
+        machine.saveFailsOnAttempt = savesBefore + 2
+
+        let outcomes = controller.restoreAll()
+
+        // The save that carried the retirement landed and the save after it
+        // did not, so the retirement on the disk came from the save that
+        // carried it and not from the last one.
+        XCTAssertGreaterThan(
+            machine.saveAttempts,
+            machine.savedJournals.count,
+            "the save after the one that carried the retirement did not fail, "
+                + "so this test did not prove the retirement reached the disk on its own"
+        )
+
+        let onDisk = machine.savedJournals.last
+        let record = onDisk?.entries.first?.steps.first { $0.step == .darwinBackground }
+        XCTAssertEqual(record?.retired, true, "the retirement did not reach the disk")
+        XCTAssertTrue(
+            outcomes.contains { outcome in
+                guard case .failed(let reason) = outcome else { return false }
+                return reason.contains("journal")
+            },
+            "the failed save was not reported: \(outcomes)"
+        )
+    }
+
+    func testAFailedFinalSaveIsReported() {
+        let machine = FakeMachine()
+        let helper = identity(64)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(64, name: "Helper")]
+        )
+        machine.states[helper] = ActivityFocus.State(nice: 3, darwinBackground: true)
+
+        // The save that carries the retirement lands, and the save after it
+        // does not, so the failure that has to be reported is the last one.
+        let savesBefore = machine.saveAttempts
+        machine.saveFailsOnAttempt = savesBefore + 2
+
+        let outcomes = controller.restoreAll()
+
+        XCTAssertTrue(
+            outcomes.contains { outcome in
+                guard case .failed(let reason) = outcome else { return false }
+                return reason.contains("journal")
+            },
+            "the failed save was not reported: \(outcomes)"
+        )
+    }
+
+    func testARetirementThatCouldNotBeSavedIsReported() {
+        let machine = FakeMachine()
+        let helper = identity(63)
+        machine.states[helper] = normalState()
+        let controller = machine.controller()
+
+        _ = controller.apply(
+            target: identity(10),
+            strength: .moderate,
+            candidates: [candidate(63, name: "Helper")]
+        )
+        machine.states[helper] = ActivityFocus.State(nice: 3, darwinBackground: true)
+
+        // The disk is full from here on, so the retirement cannot be
+        // written down.
+        machine.saveFailure = "the disk is full"
+
+        let outcomes = controller.restoreAll()
+
+        guard case .failed(let reason) = outcomes[0] else {
+            return XCTFail("expected a failure, got \(outcomes[0])")
+        }
+        XCTAssertTrue(
+            reason.contains("journal"),
+            "the failed save was not named: \(reason)"
+        )
+
+        // The disk does not claim a retirement that never reached it.
+        let onDisk = machine.savedJournals.last
+        let record = onDisk?.entries.first?.steps.first { $0.step == .darwinBackground }
+        XCTAssertEqual(
+            record?.retired,
+            false,
+            "the disk claims a retirement that was never written"
         )
     }
 

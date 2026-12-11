@@ -42,21 +42,32 @@ The rules the engine holds:
   erased until it is dealt with.
 - **A boot that cannot be identified is not a boot the journal can be
   trusted against**, so nothing is changed and nothing is restored.
-- **A missing record fails closed.**  The record of a change has to be in
+- **A missing record fails closed.**  The record of a change has to be in
   the journal before the setter runs, so a change with no record of it never
   happens at all.
-- **A read that could not be answered prunes nothing.**  Only a read that
+- **A read that could not be answered prunes nothing.**  Only a read that
   says the process is gone drops an entry, because only then is there
   nothing left to put back.
 - **One entry per process, and it keeps the value the process was found at
-  the first time.**  A second change to the same process never replaces that
+  the first time.**  A second change to the same process never replaces that
   baseline and never raises the yield.
 - **A step that was put back is retired, and the retirement is written
-  down.**  A retired step is no longer Focus's work, so a later manual
+  down.**  A retired step is no longer Focus's work, so a later manual
   change back to the value Focus wrote is not put back a second time.
-- **The reversibility gate is asked of each step on its own.**  A step that
+- **The reversibility gate is asked of each step on its own.**  A step that
   could not be put back is not written, and the other step still goes
   through.
+- **A step is owned only by the write Focus confirmed last.**  A live value
+  that is only an older write is a change somebody else made and is left
+  alone, and the one exception is a write that is still in flight, whose
+  intent was written down before the setter ran.
+- **A retirement is written to the disk before the next step is put back.** 
+  A retirement that lived in memory only would be lost by a restart, and a
+  later manual change back to the value Focus wrote would be put back a
+  second time.
+- **A journal that cannot be written is reported, not swallowed.**  A
+  restore that cannot record what it put back says so, because the record
+  is the only thing that tells a restart what was already done.
 
 The Maintain tab is unchanged, and the read, the write and the activation
 are a later slice.
@@ -151,7 +162,7 @@ The second review of the branch named three rollback cases the engine did not
 hold, and each one was a defect rather than a taste.  They are now rules, and
 each has a double that fails when the rule is broken.
 
-**A missing entry fails closed.**  The record of a change had one slot for
+**A missing entry fails closed.**  The record of a change had one slot for
 two things, the value the step was found at and the value it was written to,
 so a second write to the same step had nowhere to go and the record of the
 change was replaced by the value that was already lowered.  The record is now
@@ -170,24 +181,54 @@ An unknown read keeps the entry, because the entry is the only thing that
 says what was changed.  Only a read that says the process is gone drops it,
 and then there is nothing left to put back.
 
-**One entry per process, and the first baseline is kept.**  A second change
+**One entry per process, and the first baseline is kept.**  A second change
 to the same process finds the entry that process already owns instead of
 adding another one, and the value it is about to write is measured from the
 value the process was found at the first time.  A second change therefore
 never raises the yield and never loses the way back.
 
-**A step that was put back is retired.**  A partial restore puts back the
+**A step that was put back is retired.**  A partial restore puts back the
 steps it completed and leaves the others alone, and the steps it completed
 are retired and that retirement is written down.  A retired step is no
 longer Focus's work, so a manual change back to the value Focus wrote is not
 mistaken for Focus's own work and put back a second time.
 
-**The reversibility gate is asked of each step on its own.**  It is still
+**The reversibility gate is asked of each step on its own.**  It is still
 asked before anything is written, and a step that could not be put back is
 not written while the other step still goes through.
 
 The write path is still unactivated, and nothing in this slice holds a
 privilege it did not hold before.
+
+## The Ownership Gaps the Third Review Named
+
+The third review of the branch named two gaps that had nothing to do
+with the rollback cases, and both were about who owns a value at what
+moment.
+
+**A step is owned by the last write Focus confirmed, and by nothing
+older.**  The restore used to accept any value that appeared anywhere in
+the record of the step, so after a confirmed change from 5 to 10 a
+manual change back to 5 looked like Focus's own work and was
+overwritten.  The record of a step now names the values that are Focus's
+own work right now, which is the value the last confirmed write landed
+and, when a setter is still in flight, the value that write was about to
+put there.  Everything older in the record is a value somebody else
+chose and is left alone.
+
+**A retirement reaches the disk before the next step is put back.**  The
+restore and the recovery marked a step as retired in the journal and
+wrote the journal once at the end, so a partial restore whose last save
+failed left a retirement that existed only in memory, and the next start
+would put back a step that had already been put back.  Each retirement
+is now committed to the disk before the next step is put back, and a
+save that fails is reported as a failure instead of being swallowed.
+
+Both have doubles that fail when the rule is broken:
+`testAManualChangeBackToAnEarlierWriteIsLeftAlone`,
+`testARetiredStepIsStillRetiredAfterAReopen`,
+`testARetirementThatReachedTheDiskSurvivesAFailedFinalSave` and
+`testAFailedFinalSaveIsReported`.
 
 ## How It Was Verified
 
@@ -199,7 +240,7 @@ the real test file and nothing else, so it exercises the same code CI
 compiles.  It needs no app bundle, and therefore raises no removable-volume
 permission prompt, which a local `xcodebuild` from a lane would.
 
-The suite is forty-three tests.  Each rule is proved by a mutation rather
+The suite is forty-eight tests.  Each rule is proved by a mutation rather
 than by an assertion alone.  The engine is broken in exactly one way at a time and the
 one test that names that defect has to fail, with no fatal error and no
 build failure anywhere in the run:
@@ -234,6 +275,13 @@ build failure anywhere in the run:
   `testAStepThatWasPutBackIsNotPutBackAgain` fail.
 - Letting one step that cannot be put back stop the other makes
   `testAStepThatCouldNotBePutBackDoesNotStopTheOtherStep` fail.
+- Accepting any value that ever appears in a step's record, instead of only
+  the last confirmed write, makes
+  `testAManualChangeBackToAnEarlierWriteIsLeftAlone` fail.
+- Never writing a retirement to the disk makes
+  `testARetirementThatReachedTheDiskSurvivesAFailedFinalSave` fail.
+- Swallowing a failed final save instead of reporting it makes
+  `testAFailedFinalSaveIsReported` fail.
 
 ## What Is Not Verified
 
