@@ -836,6 +836,50 @@ final class ActivityFocusTests: XCTestCase {
         XCTAssertEqual(machine.writes.count, 1, "a recycled pid was written to")
     }
 
+    func testAJournalFromAnotherBootIsNotUsedToMeasureAChange() {
+        let machine = FakeMachine()
+        let helper = identity(96)
+        // The process holds the value the previous boot left it at.
+        machine.states[helper] = normalState(nice: 5)
+        machine.journal = ActivityFocus.Journal(
+            bootID: "boot-0",
+            entries: [ActivityFocus.Change(
+                identity: helper,
+                name: "Helper",
+                baseline: normalState(),
+                applied: normalState(nice: 5),
+                landed: [.nice]
+            )]
+        )
+        machine.bootID = "boot-1"
+        let controller = machine.controller()
+
+        let outcomes = controller.apply(
+            target: identity(10),
+            strength: .mild,
+            candidates: [candidate(96, name: "Helper")]
+        )
+
+        // The record of the previous boot is not this session's work, so
+        // the change is measured from the value the process holds now.
+        XCTAssertEqual(
+            machine.writes.map(\.value),
+            [10],
+            "the change was not measured from the value the process holds now: \(machine.writes)"
+        )
+        XCTAssertFalse(outcomes.isEmpty, "the change was not reported: \(outcomes)")
+
+        // And the record this session writes holds the value the process
+        // was found at now, so a later restore puts it back to that.
+        let written = machine.savedJournals.last?.entries.first { $0.identity == helper }
+        XCTAssertEqual(
+            written?.baseline.nice,
+            5,
+            "the record kept the baseline of another boot: "
+                + "\(written?.baseline ?? ActivityFocus.State(nice: nil, darwinBackground: nil))"
+        )
+    }
+
     func testAJournalFromAnotherBootIsNeverRestored() {
         let machine = FakeMachine()
         machine.states[identity(95)] = normalState()

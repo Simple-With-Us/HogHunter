@@ -299,7 +299,7 @@ the real test file and nothing else, so it exercises the same code CI
 compiles.  It needs no app bundle, and therefore raises no removable-volume
 permission prompt, which a local `xcodebuild` from a lane would.
 
-The suite is fifty-seven tests.  Each rule is proved by a mutation rather
+The suite is fifty-eight tests.  Each rule is proved by a mutation rather
 than by an assertion alone.  The engine is broken in exactly one way at a time and the
 one test that names that defect has to fail, with no fatal error and no
 build failure anywhere in the run:
@@ -359,6 +359,10 @@ build failure anywhere in the run:
   `testTheIntentToPutABackIsOnTheDiskBeforeTheSetterRuns` fail.
 - Swallowing a failed save of the intent makes
   `testAFailedIntentSaveStopsThePutBack` fail.
+- Leaving the step marked as being put back when the save that carried the
+  intent failed makes `testAFailedIntentSaveLeavesTheStepRetriable` fail.
+- Using a journal from another boot to measure a change makes
+  `testAJournalFromAnotherBootIsNotUsedToMeasureAChange` fail.
 - Putting back a step whose put-back was in flight and whose value was
   changed by hand makes
   `testAPutBackInFlightIsNotOverwrittenAfterAManualChange` fail.
