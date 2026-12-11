@@ -19,23 +19,73 @@ The rules the engine holds:
   original state could not be read for that exact identity is skipped,
   because a change that cannot be undone exactly is not a change Focus may
   make.
-- **Nothing is written that cannot be undone.**  Each change records the
-  state it found and the state it wrote, and the restore puts back the state
-  it found.
+- **Nothing is written that cannot be undone.**  A process whose change is
+  known to be irreversible is left alone before any write, and each change
+  records the state it found and the state it wrote.
 - **Each step stands on its own.**  The nice value and the Darwin background
   class are separate steps with separate baselines and separate restores, so
   a step whose baseline cannot be trusted is left alone while the other step
   still goes through.
 - **A manual change made after Focus applied is never overwritten.**  The
-  restore checks that the live state is still the state Focus wrote, and
-  refuses when it is not.
+  restore judges each step on its own, and refuses a step whose live value is
+  neither the value Focus wrote nor the value it found.
 - **A recycled pid is never restored.**  An identity carries the pid, the
   start time and the owner, and all three have to match.
-- **The journal is written before the change**, so a crash in between leaves
-  a record that recovery can reconcile against the live state.
+- **The intent is written down before the setter runs.**  Each step records
+  the value it was found at and the value it is about to write, so a crash in
+  the window between the setter landing and the next save still leaves a
+  record that says what changed and what it was changed from.
+- **A journal that cannot be written stops the change it was meant to
+  record**, because a change with no record cannot be put back.
+- **A journal that cannot be read is not an empty journal.**  It may name
+  changes that were never put back, so nothing is changed and nothing is
+  erased until it is dealt with.
+- **A boot that cannot be identified is not a boot the journal can be
+  trusted against**, so nothing is changed and nothing is restored.
 
 The Maintain tab is unchanged, and the read, the write and the activation
 are a later slice.
+
+## The Three Invariants the Review Asked For
+
+The review of the first head named three things the engine did not hold, and
+each one is a defect rather than a taste.  They are now the rules above, and
+each has a double that fails when the rule is broken.
+
+**The intent is recorded before the setter runs, and the restore judges each
+step on its own.**  The first head compared the whole live state against the
+whole state it had written, so a crash between the setter landing and the
+next save left a journal that did not know the step had landed:  the live
+state no longer matched the recorded state, the restore read that as a
+manual change, and the process stayed lowered with no way back.  Each step
+now carries a record of the value it was found at and the value it was
+written to, that record is written down before the setter runs, and the
+restore puts a step back when its live value is the value Focus wrote.  A
+step whose live value is the value it was found at has nothing to put back,
+and a step whose live value is neither was changed by something else and is
+left alone.
+
+**A journal that cannot be written stops the change, and a journal that
+cannot be read is not an empty journal.**  The save seam used to return
+nothing, so a failed save was swallowed and the change went ahead with no
+record of it.  The save now reports the reason, and a save that failed
+before a write means the write does not happen at all.  The store tells a
+missing file apart from a file that cannot be read:  a missing file says
+nothing was ever recorded, while an unreadable file may name changes that
+were never put back, so the controller refuses to change anything and
+refuses to erase the file.  The boot ID `unknown` is not an identification,
+so a journal that cannot be tied to a verified boot is neither restored nor
+extended.
+
+**The reversibility gate is a separate question from the read.**  Reading the
+state says what the process holds; the gate says whether Focus is allowed to
+change it at all.  A process that is known to be irreversible, because it
+belongs to another user or because the permission to put it back is not
+there, is left exactly as it was found and nothing is written to it.  That is
+a different thing from a permission that was there and is gone later:  the
+first is refused before any write and the process is untouched, and the
+second fails while a step is being put back, so the entry stays in the
+journal and the report names the missing permission.
 
 ## The Journal
 
@@ -60,7 +110,7 @@ The first head's tests were type-checked and never run, because a local
 `xcodebuild` from a lane on the external volume raises a removable-volume
 permission prompt on the owner's screen, so CI is the gate for this app.  CI
 was therefore the first thing that ever executed them, and it found a defect
-the type-check could not see. 
+the type-check could not see.
 
 The restore filtered the journal down to the processes that were still alive
 before it looked at them, so an entry whose pid had been recycled produced
@@ -83,14 +133,31 @@ so the journal cannot lose the record of a write it already made.
 ## How It Was Verified
 
 The pre-fix engine fails `testARecycledPidIsNeverRestored` with a fatal
-index error, and the fixed engine passes all nineteen tests of the suite.
+index error, and the fixed engine passes the whole suite.
 
 The run is a scratch SwiftPM package on the Mac holding the real engine and
 the real test file and nothing else, so it exercises the same code CI
 compiles.  It needs no app bundle, and therefore raises no removable-volume
-permission prompt, which a local `xcodebuild` from a lane would.  A new
-test, `testRecoveryReportsAProcessThatIsGone`, covers the recovery path for
-a process that is gone, which the old suite did not.
+permission prompt, which a local `xcodebuild` from a lane would.
+
+Each of the three invariants is proved by a mutation rather than by an
+assertion alone.  The engine is broken in exactly one way at a time and the
+one test that names that defect has to fail:
+
+- Replacing the per-step restore with the whole-state comparison it replaced
+  makes `testACrashRightAfterTheSetterIsPutBackByRecovery` fail.
+- Writing the intent down after the setter instead of before it makes
+  `testTheIntentIsRecordedBeforeTheSetterRuns` fail.
+- Letting a failed journal save pass makes
+  `testAFailedJournalSavePreventsTheChange` fail.
+- Accepting an unidentified boot makes `testAnUnknownBootIsNotAUsableBoot`
+  fail.
+- Not asking the reversibility gate makes
+  `testAProcessThatCouldNotBePutBackIsNotWrittenTo` fail.
+- Treating an unreadable journal as a missing one makes
+  `testAMissingJournalIsNotAnUnreadableOne` fail.
+- Telling a permission lost later apart from any other failure makes
+  `testAPermissionLostAfterTheChangeIsNotAKnownRefusal` fail.
 
 ## What Is Not Verified
 
