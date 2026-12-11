@@ -78,7 +78,7 @@ so a journal that cannot be tied to a verified boot is neither restored nor
 extended.
 
 **The reversibility gate is a separate question from the read.**  Reading the
-state says what the process holds; the gate says whether Focus is allowed to
+state says what the process holds;  the gate says whether Focus is allowed to
 change it at all.  A process that is known to be irreversible, because it
 belongs to another user or because the permission to put it back is not
 there, is left exactly as it was found and nothing is written to it.  That is
@@ -145,7 +145,9 @@ assertion alone.  The engine is broken in exactly one way at a time and the
 one test that names that defect has to fail:
 
 - Replacing the per-step restore with the whole-state comparison it replaced
-  makes `testACrashRightAfterTheSetterIsPutBackByRecovery` fail.
+  makes `testACrashRightAfterTheSetterIsPutBackByRecovery` and
+  `testACrashAfterTheBackgroundSetterIsPutBackByRecovery` fail, one for each
+  setter.
 - Writing the intent down after the setter instead of before it makes
   `testTheIntentIsRecordedBeforeTheSetterRuns` fail.
 - Letting a failed journal save pass makes

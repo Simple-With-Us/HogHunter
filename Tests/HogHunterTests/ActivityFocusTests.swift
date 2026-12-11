@@ -336,6 +336,44 @@ final class ActivityFocusTests: XCTestCase {
         XCTAssertEqual(machine.states[identity(111)]?.nice, 0)
     }
 
+    func testACrashAfterTheBackgroundSetterIsPutBackByRecovery() {
+        let machine = FakeMachine()
+        // The crash came after the background setter landed and before its
+        // next save, so the journal holds the intent of that step but not
+        // the fact that it landed.  The live process still holds the
+        // background class Focus wrote.
+        machine.states[identity(113)] = normalState(nice: 10, background: true)
+        machine.journal = ActivityFocus.Journal(
+            bootID: "boot-1",
+            entries: [ActivityFocus.Change(
+                identity: identity(113),
+                name: "Helper",
+                baseline: normalState(),
+                applied: normalState(nice: 10),
+                landed: [.nice],
+                steps: [
+                    ActivityFocus.StepRecord(step: .nice, original: 0, intended: 10, landed: true),
+                    ActivityFocus.StepRecord(step: .darwinBackground, original: 0, intended: 1, landed: false),
+                ]
+            )]
+        )
+        let controller = machine.controller()
+
+        let outcomes = controller.recover()
+
+        guard case .restored = outcomes[0] else {
+            return XCTFail("expected a restore, got \(outcomes[0])")
+        }
+        XCTAssertEqual(machine.writes.count, 2, "both landed steps should have been put back")
+        XCTAssertEqual(machine.states[identity(113)]?.nice, 0, "the nice value was left lowered")
+        XCTAssertEqual(
+            machine.states[identity(113)]?.darwinBackground,
+            false,
+            "the background class was left set"
+        )
+        XCTAssertTrue(controller.journal.entries.isEmpty)
+    }
+
     func testARestorePutsBackOneStepAndLeavesTheOtherAlone() {
         let machine = FakeMachine()
         machine.states[identity(51)] = normalState()
