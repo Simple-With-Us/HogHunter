@@ -56,10 +56,15 @@ they carry cannot be matched against a new process table.
 
 ## The Defect CI Found
 
-The first head passed its own tests locally and then failed CI, which is the
-whole reason the tests are here.  The restore filtered the journal down to
-the processes that were still alive before it looked at them, so an entry
-whose pid had been recycled produced no outcome at all, and the caller
+The first head's tests were type-checked and never run, because a local
+`xcodebuild` from a lane on the external volume raises a removable-volume
+permission prompt on the owner's screen, so CI is the gate for this app.  CI
+was therefore the first thing that ever executed them, and it found a defect
+the type-check could not see. 
+
+The restore filtered the journal down to the processes that were still alive
+before it looked at them, so an entry whose pid had been recycled produced
+no outcome at all, and the caller
 reached past the end of the outcome list.  That was a fatal index error in
 `testARecycledPidIsNeverRestored`, and it took the later CI steps with it.
 
