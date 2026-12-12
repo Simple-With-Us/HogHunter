@@ -230,17 +230,144 @@ Both have doubles that fail when the rule is broken:
 `testARetirementThatReachedTheDiskSurvivesAFailedFinalSave` and
 `testAFailedFinalSaveIsReported`.
 
+## The Ownership Rules the Fourth Review Named
+
+The fourth review of the branch named one more gap in who owns a value, and
+it was the same shape as the gap before it:  the engine knew something and
+did not write it down.
+
+**A definite mismatch ends the ownership of that step, and the end of it
+reaches the disk.**  The restore flagged a live value that was neither the
+value the step was found at nor a value Focus wrote, and it called that a
+change somebody else made, but it left the step in the journal as Focus's
+work.  So a value that later happened to match an earlier write of Focus's
+was taken back up as Focus's own work and put back, overwriting a manual
+change.  A mismatch now ends the ownership of that step, and the end of it
+is written to the journal before the restore moves on, so a reopen reads it
+and a second Stop does not reclaim it.
+
+**Only that step is retired.**  The two steps of a candidate are judged on
+their own, so a step whose value was changed by something else ends there and
+the other step still goes through its own put-back.  The step that had the
+definite mismatch is the one whose ownership ends, and the step that was
+still Focus's own work is still put back.
+
+**An unknown read and a failed restore keep the step retriable.**  A read
+that could not be answered says nothing about the value, and a put-back that
+did not land leaves the value holding what Focus wrote, so in both cases the
+step is still Focus's work and can be tried again.  The intent to put a step
+back is therefore taken back when the put-back does not land, and an unknown
+read keeps the entry in the journal.
+
+**The intent to put a step back is on the disk before the setter runs.**
+That was the limitation the third review said the next slice had to carry,
+and this slice closes it.  The journal says a put-back of that step is in
+flight before the setter is called, so a restart can tell a setter that never
+ran from one that ran and was never written down.  When the two cannot be
+told apart, the value is left alone and the refusal is reported, because the
+backend cannot prove the change was Focus's.  A save that carries the intent
+and fails stops the put-back before the setter runs.
+
+**A save that carries the intent and fails leaves the step retriable.**
+That was the defect a code review named after this slice was written.  The
+mark that says a put-back is in flight was set in the journal in memory
+before the save, and the save that failed left it there, so the journal that
+was written afterwards said a put-back was in flight when the setter had
+never run.  A later restore could not tell that apart from a put-back that
+ran and was never written down, so it refused to put the value back and the
+change stayed on the process for good.  The mark is taken back when the
+save that carries it fails, so the step is still Focus's work and the next
+restore puts it back.
+
+The doubles that carry these are `testAMismatchEndsTheOwnershipOfThatStep`,
+`testTheOwnershipIsNotReclaimedAfterAReopen`,
+`testASecondStopWithoutAReopenLeavesTheManualValueAlone`,
+`testAnUnknownReadKeepsTheOwnershipRetriable`,
+`testAFailedRestoreOfAStillOwnedValueKeepsTheOwnershipRetriable`,
+`testTheIntentToPutABackIsOnTheDiskBeforeTheSetterRuns`,
+`testAFailedIntentSaveStopsThePutBack`,
+`testAFailedIntentSaveLeavesTheStepRetriable` and
+`testAPutBackInFlightIsNotOverwrittenAfterAManualChange`.
+
+## The Rule the Fifth Review Named
+
+A code review of the branch named one more defect, and it was in the same
+place as the one before it:  the engine knew something and did not write it
+down.
+
+**A fresh write of a step ends a put-back of that step that was still in
+flight.**  The mark that says a put-back is in flight is left behind when a
+save that carries it fails, or when the app dies between that save and the
+setter.  A later write of the same step appended a new attempt to the same
+record and left the mark on it, so the record said a put-back was still in
+flight when the value on the process was one Focus had just written.  Every
+restore and every recovery then read the mark, could not tell that put-back
+apart from a change somebody else had made, and refused to put the value
+back.  The process kept the priority Focus gave it for good, and no later
+restore could undo that, because the mark was never taken back.
+
+The new write supersedes the old put-back, so the mark is cleared when the
+new attempt is appended to the record.  The value on the process is then one
+Focus wrote, which is exactly what a put-back needs to see, and the step can
+be put back the way it was found.
+
+The double that carries this is `testAFreshWriteEndsAPutBackThatWasInFlight`.
+It puts a put-back in flight and leaves the mark on the disk, writes the step
+again, and asks for the value to be put back.  Before the fix it failed:  the
+value stayed at the priority Focus gave it and the restore reported that the
+journal said a put-back was in flight.
+
 ## How It Was Verified
 
 The pre-fix engine fails `testARecycledPidIsNeverRestored` with a fatal
 index error, and the fixed engine passes the whole suite.
+
+**The command and its result.**  A review of the pull request asked for the
+command that proves the claim above and its result, so they are recorded here.  The
+files are the ones at commit `93cd598ac38cdb1a2599386bfe1a7937b6cf0709`, fetched from the
+repository rather than copied by hand, and every request is pinned to that
+commit, so the result below is the result for that exact code:
+
+```sh
+mkdir -p /tmp/hhverify-pkg/Sources/HogHunter /tmp/hhverify-pkg/Tests/HogHunterTests
+gh api "repos/Simple-With-Us/HogHunter/contents/Sources/Storage/ActivityFocus.swift?ref=93cd598ac38cdb1a2599386bfe1a7937b6cf0709" --jq .content \
+  | tr -d '\n' | base64 --decode > /tmp/hhverify-pkg/Sources/HogHunter/ActivityFocus.swift
+gh api "repos/Simple-With-Us/HogHunter/contents/Sources/Storage/ActivityFocusJournalStore.swift?ref=93cd598ac38cdb1a2599386bfe1a7937b6cf0709" --jq .content \
+  | tr -d '\n' | base64 --decode > /tmp/hhverify-pkg/Sources/HogHunter/ActivityFocusJournalStore.swift
+gh api "repos/Simple-With-Us/HogHunter/contents/Tests/HogHunterTests/ActivityFocusTests.swift?ref=93cd598ac38cdb1a2599386bfe1a7937b6cf0709" --jq .content \
+  | tr -d '\n' | base64 --decode > /tmp/hhverify-pkg/Tests/HogHunterTests/ActivityFocusTests.swift
+cat > /tmp/hhverify-pkg/Package.swift <<'EOF'
+// swift-tools-version:5.9
+import PackageDescription
+let package = Package(
+    name: "HogHunter",
+    targets: [
+        .target(name: "HogHunter"),
+        .testTarget(name: "HogHunterTests", dependencies: ["HogHunter"]),
+    ]
+)
+EOF
+cd /tmp/hhverify-pkg && swift test
+```
+
+Pinning the requests to the commit is what makes the record reproducible.  A
+later `main` would otherwise move under the command, so a rerun would test
+different code while appearing to reproduce the result.
+
+The result at commit `93cd598ac38cdb1a2599386bfe1a7937b6cf0709`, with Swift
+6.4.2 on macOS 27.2:
+
+```
+Test Suite 'All tests' passed at 2026-12-11 11:58:17.167.
+     Executed 59 tests, with 0 failures (0 unexpected) in 0.058 (0.070) seconds
+```
 
 The run is a scratch SwiftPM package on the Mac holding the real engine and
 the real test file and nothing else, so it exercises the same code CI
 compiles.  It needs no app bundle, and therefore raises no removable-volume
 permission prompt, which a local `xcodebuild` from a lane would.
 
-The suite is forty-eight tests.  Each rule is proved by a mutation rather
+The suite is fifty-nine tests.  Each rule is proved by a mutation rather
 than by an assertion alone.  The engine is broken in exactly one way at a time and the
 one test that names that defect has to fail, with no fatal error and no
 build failure anywhere in the run:
@@ -282,6 +409,42 @@ build failure anywhere in the run:
   `testARetirementThatReachedTheDiskSurvivesAFailedFinalSave` fail.
 - Swallowing a failed final save instead of reporting it makes
   `testAFailedFinalSaveIsReported` fail.
+- Not ending the ownership of a step whose live value is a definite mismatch
+  makes `testAMismatchEndsTheOwnershipOfThatStep` fail.
+- Ending the ownership of every step when one of them has a definite mismatch
+  makes `testAMismatchEndsTheOwnershipOfThatStep` fail.
+- Keeping a retired step pending, so a later value that matches an earlier
+  write of Focus's can be reclaimed, makes
+  `testTheOwnershipIsNotReclaimedAfterAReopen` fail.
+- Dropping the entry when a read could not be answered makes
+  `testAnUnknownReadKeepsTheOwnershipRetriable` fail.
+- Retiring a step whose put-back failed instead of keeping it makes
+  `testAFailedRestoreOfAStillOwnedValueKeepsTheOwnershipRetriable` fail.
+- Not taking back the intent to put a step back when the put-back did not
+  land makes `testAFailedRestoreOfAStillOwnedValueKeepsTheOwnershipRetriable`
+  fail.
+- Not writing the intent to put a step back down makes
+  `testTheIntentToPutABackIsOnTheDiskBeforeTheSetterRuns` fail.
+- Swallowing a failed save of the intent makes
+  `testAFailedIntentSaveStopsThePutBack` fail.
+- Leaving the step marked as being put back when the save that carried the
+  intent failed makes `testAFailedIntentSaveLeavesTheStepRetriable` fail.
+- Using a journal from another boot to measure a change makes
+  `testAJournalFromAnotherBootIsNotUsedToMeasureAChange` fail.
+- Putting back a step whose put-back was in flight and whose value was
+  changed by hand makes
+  `testAPutBackInFlightIsNotOverwrittenAfterAManualChange` fail.
+- Accepting any value that ever appears in a step's record makes
+  `testASecondStopWithoutAReopenLeavesTheManualValueAlone` fail.
+- Leaving a put-back that was in flight marked when a step is written again
+  makes `testAFreshWriteEndsAPutBackThatWasInFlight` fail.
+
+Two things about the mutation run are worth naming plainly.  The harness that
+applies the mutations is a scratch script and is not in the repository, so the table
+above is the record of a run rather than a command a reader can repeat.  It reads the
+engine from a checkout, breaks it in exactly one way at a time, and runs the one
+test that names that defect, so it is the same shape as the command above and it
+needs the same scratch package.
 
 ## What Is Not Verified
 
@@ -292,16 +455,24 @@ The iOS companion does not compile these files.  The `HogHunterIOS` target
 lists its sources one by one, and none of them is under `Sources/Storage`,
 so the engine is Mac-only until a later slice turns on the write path.
 
-One limitation a later review named is not fixed here, and it is named
-because the next slice has to carry it:  the restore setter still runs before
-the retirement is written down, so a retirement save that fails, or an app
-that dies between the two, can leave the previous record looking owned on
-reopen." + NB + "The double that proves a retirement reached the disk when the
-save after it failed is a different case, and it does not close this one." + NB +
-"Before the live writer turns on, a crash or a failed retirement save followed
-by a manual change has to fail closed under doubles, and a backend that
-cannot tell the two apart must not overwrite that value automatically." + NB +
-"This slice has no live writer, so no value is at risk from it today.
+The limitation a later review named is closed here, and the way it is closed
+is worth stating plainly, because it is a refusal rather than a repair.  The intent to put a step back is written down before the setter runs, so a
+retirement save that fails, or an app that dies between the setter and the
+retirement, leaves a record that says a put-back of that step was in
+flight.  On the next start the engine cannot tell a setter that never ran from
+one that ran and was never written down, so it does not guess:  the value is
+left alone and the refusal is reported, because the backend cannot prove the
+change was Focus's.  That is what `testAPutBackInFlightIsNotOverwrittenAfterAManualChange`
+proves, and it is the fail-closed case the review asked for.
+
+What that leaves open is the other side of it.  The engine refuses to put a
+value back when it cannot prove the value is Focus's own work, so a crash in
+the middle of a put-back can leave a process lower than it was found until
+something else resolves it.  That is a cost of failing closed, and the next
+slice has to decide how it is settled:  either the backend can tell the two
+apart and the engine asks it, or the owner is told which value was left
+alone and why.  This slice has no live writer, so no value is at risk from it
+today.
 
 The journal is still scanned once per candidate and once per step, so the
 cost of an apply is the number of journal entries times the number of

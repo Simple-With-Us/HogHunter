@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Self-tests for scripts/sentry-ci-report.py; stdlib only, no network."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -15,6 +17,23 @@ spec = importlib.util.spec_from_file_location(
     "sentry_ci_report", ROOT / "scripts/sentry-ci-report.py")
 reporter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(reporter)
+
+
+def quiet_main():
+    """Run the reporter and swallow the GitHub annotations it writes.
+
+    The reporter prints ::error:: and ::warning:: lines to stdout for the
+    run it is given, and GitHub renders those lines as annotations on the
+    job that runs this file.  A self-test run is given a stubbed
+    environment, so those lines are artifacts of the stub and not findings
+    about the checkout, yet they reach the CI job as if they were.  The
+    return code and the posts are what this file asserts, so the output is
+    captured here and the reporter's own behaviour is left alone.
+    """
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        return reporter.main()
+
 
 
 class DsnTests(unittest.TestCase):
@@ -124,7 +143,7 @@ class EnvelopeTests(unittest.TestCase):
             with mock.patch.dict(os.environ, base, clear=False):
                 if "SENTRY_FLEET_DSN" not in env:
                     os.environ.pop("SENTRY_FLEET_DSN", None)
-                rc = reporter.main()
+                rc = quiet_main()
         return rc, posts
 
     def test_missing_dsn_noops(self):
@@ -252,6 +271,25 @@ class EnvelopeTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["fingerprint"], ["ci-failure", "hoghunter", "Auto-merge PRs"])
 
+    def test_the_simulated_run_prints_nothing(self):
+        """A self-test run has nothing to report, and what it writes must not
+        reach the CI job as an annotation on it."""
+        runs = (
+            ({"SENTRY_FLEET_DSN": "not-a-dsn"}, "failure", "push", None),
+            ({
+                "SENTRY_FLEET_DSN": "https://abc123@o1.ingest.example.test/42",
+                "WORKFLOW_NAME": "Hog Hunter iOS TestFlight",
+                "WORKFLOW_BRANCH": "main",
+            }, "success", "schedule", set(reporter.CRON_SCHEDULES)),
+        )
+        for env, conclusion, event, names in runs:
+            with self.subTest(event=event, workflow=env.get("WORKFLOW_NAME", "CI")):
+                buffer = io.StringIO()
+                with contextlib.redirect_stdout(buffer):
+                    self.captured_send(
+                        env, conclusion=conclusion, event=event, workflow_names=names)
+                self.assertEqual(buffer.getvalue(), "")
+
     def test_malformed_dsn_never_fails_the_job(self):
         rc, posts = self.captured_send({"SENTRY_FLEET_DSN": "not-a-dsn"})
         self.assertEqual(rc, 0)
@@ -271,7 +309,7 @@ class EnvelopeTests(unittest.TestCase):
                 "WORKFLOW_RUN_URL": "https://example.test/run",
                 "WORKFLOW_RUN_ID": "1",
             }, clear=False):
-                self.assertEqual(reporter.main(), 0)
+                self.assertEqual(quiet_main(), 0)
 
 
 class ConfigDriftTests(unittest.TestCase):
@@ -312,7 +350,7 @@ class ConfigDriftTests(unittest.TestCase):
             reporter, "send_envelope",
             lambda url, auth, item_type, payload: sent.append((item_type, payload)),
         ), mock.patch.dict(os.environ, env, clear=False):
-            self.assertEqual(reporter.main(), 0)
+            self.assertEqual(quiet_main(), 0)
         self.assertEqual([item_type for item_type, _ in sent], ["event"])
         payload = sent[0][1]
         self.assertEqual(
