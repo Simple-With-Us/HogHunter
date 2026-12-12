@@ -751,7 +751,36 @@ class SupplementTests(unittest.TestCase):
         self.assertEqual(newest['candidate_count'], 4)
         self.assertEqual(newest['strategy_count'], 2)
         self.assertEqual(history[0]['observed_free_delta_bytes'], -5, "signed, never dropped")
+        self.assertIsNone(history[0]['fleet_extra_observed_free_delta_bytes'])
         self.assertEqual(history[0]['removed_count'], 0)
+
+    def test_maintenance_history_carries_signed_fleet_extra_delta_and_legacy_nil(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'audit.jsonl'
+            records = [
+                {'event': 'finished', 'mode': 'scheduled', 'status': 'ran',
+                 'finished_at': '2026-12-06T05:50:15+00:00',
+                 'observed_free_delta_bytes': 0,
+                 'fleet_extra_observed_free_delta_bytes': 110829568,
+                 'strategies': [{'id': 'fleet-scratch', 'candidate_count': 2040, 'removed_count': 2040}]},
+                {'event': 'finished', 'mode': 'scheduled', 'status': 'ran',
+                 'observed_free_delta_bytes': -4096,
+                 'fleet_extra_observed_free_delta_bytes': -8192,
+                 'strategies': []},
+                {'event': 'finished', 'mode': 'scheduled', 'status': 'ran',
+                 'observed_free_delta_bytes': 0,
+                 'fleet_extra_observed_free_delta_bytes': True,
+                 'strategies': []},
+            ]
+            path.write_text('\n'.join(json.dumps(r) for r in records) + '\n')
+            value = module.maintenance_history(path)
+        history = value['history']
+        self.assertEqual(len(history), 3)
+        self.assertIsNone(history[0]['fleet_extra_observed_free_delta_bytes'])
+        self.assertEqual(history[1]['observed_free_delta_bytes'], -4096)
+        self.assertEqual(history[1]['fleet_extra_observed_free_delta_bytes'], -8192)
+        self.assertEqual(history[2]['observed_free_delta_bytes'], 0)
+        self.assertEqual(history[2]['fleet_extra_observed_free_delta_bytes'], 110829568)
 
     def test_maintenance_history_limits_and_reports_unreadable(self):
         with tempfile.TemporaryDirectory() as directory:

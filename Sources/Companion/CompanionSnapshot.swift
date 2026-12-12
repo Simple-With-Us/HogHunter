@@ -1391,8 +1391,10 @@ struct CompanionServerMaintenanceRun: Codable, Equatable, Sendable {
     var finishedAt: Date? = nil
     var mode: String? = nil
     var status: String? = nil
-    /// Signed measured free-space change; other activity can make it negative.
+    /// Signed measured free-space change on root; other activity can make it negative.
     var observedFreeDeltaBytes: Int64? = nil
+    /// Signed measured free-space change on the fleet volume; nil on hosts without one.
+    var fleetExtraObservedFreeDeltaBytes: Int64? = nil
     var removedCount: Int? = nil
     var candidateCount: Int? = nil
 
@@ -1418,13 +1420,13 @@ struct CompanionServerMaintenanceRun: Codable, Equatable, Sendable {
         }
         let statusTitle = status == "ran" ? "Completed" : status?.capitalized ?? "Status Unknown"
         var parts = [modeTitle, statusTitle]
-        if let delta = observedFreeDeltaBytes {
-            if delta == 0 {
-                parts.append("Available Space Unchanged")
-            } else {
-                let amount = ByteCountFormatter.string(fromByteCount: Int64(clamping: delta.magnitude), countStyle: .file)
-                parts.append("Available Space \(delta < 0 ? "−" : "+")\(amount)")
+        if let fleetDelta = fleetExtraObservedFreeDeltaBytes {
+            if let rootDelta = observedFreeDeltaBytes {
+                parts.append(Self.deltaSummary("Root Available Space", delta: rootDelta))
             }
+            parts.append(Self.deltaSummary("Fleet Available Space", delta: fleetDelta))
+        } else if let delta = observedFreeDeltaBytes {
+            parts.append(Self.deltaSummary("Available Space", delta: delta))
         }
         if let removedCount, removedCount > 0 {
             parts.append("\(removedCount) Removed")
@@ -1436,23 +1438,35 @@ struct CompanionServerMaintenanceRun: Codable, Equatable, Sendable {
         return parts.joined(separator: " · ")
     }
 
+    private static func deltaSummary(_ label: String, delta: Int64) -> String {
+        if delta == 0 {
+            return "\(label) Unchanged"
+        }
+        let amount = ByteCountFormatter.string(fromByteCount: Int64(clamping: delta.magnitude), countStyle: .file)
+        return "\(label) \(delta < 0 ? "−" : "+")\(amount)"
+    }
+
     enum CodingKeys: String, CodingKey {
         case finishedAt
         case mode
         case status
         case observedFreeDeltaBytes
+        case fleetExtraObservedFreeDeltaBytes
         case reclaimedBytes
         case removedCount
         case candidateCount
     }
 
     init(finishedAt: Date? = nil, mode: String? = nil, status: String? = nil,
-         observedFreeDeltaBytes: Int64? = nil, removedCount: Int? = nil,
+         observedFreeDeltaBytes: Int64? = nil,
+         fleetExtraObservedFreeDeltaBytes: Int64? = nil,
+         removedCount: Int? = nil,
          candidateCount: Int? = nil) {
         self.finishedAt = finishedAt
         self.mode = mode
         self.status = status
         self.observedFreeDeltaBytes = observedFreeDeltaBytes
+        self.fleetExtraObservedFreeDeltaBytes = fleetExtraObservedFreeDeltaBytes
         self.removedCount = removedCount
         self.candidateCount = candidateCount
     }
@@ -1466,6 +1480,8 @@ struct CompanionServerMaintenanceRun: Codable, Equatable, Sendable {
         status = try container.decodeIfPresent(String.self, forKey: .status)
         observedFreeDeltaBytes = try container.decodeIfPresent(Int64.self, forKey: .observedFreeDeltaBytes)
             ?? container.decodeIfPresent(Int64.self, forKey: .reclaimedBytes)
+        fleetExtraObservedFreeDeltaBytes = try container.decodeIfPresent(
+            Int64.self, forKey: .fleetExtraObservedFreeDeltaBytes)
         removedCount = try container.decodeIfPresent(Int.self, forKey: .removedCount)
         candidateCount = try container.decodeIfPresent(Int.self, forKey: .candidateCount)
     }
@@ -1476,6 +1492,7 @@ struct CompanionServerMaintenanceRun: Codable, Equatable, Sendable {
         try container.encodeIfPresent(mode, forKey: .mode)
         try container.encodeIfPresent(status, forKey: .status)
         try container.encodeIfPresent(observedFreeDeltaBytes, forKey: .observedFreeDeltaBytes)
+        try container.encodeIfPresent(fleetExtraObservedFreeDeltaBytes, forKey: .fleetExtraObservedFreeDeltaBytes)
         try container.encodeIfPresent(removedCount, forKey: .removedCount)
         try container.encodeIfPresent(candidateCount, forKey: .candidateCount)
     }

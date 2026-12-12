@@ -73,20 +73,30 @@ private func fullReading(now: Date = Date(), withSizes: Bool = true,
 }
 
 private func maintenanceRecord(runs: Int, now: Date = Date()) -> VPSMaintenance {
-    VPSMaintenance(
-        thresholds: VPSMaintenance.Thresholds(usedPercentAtOrAbove: 80, freeBytesAtOrBelow: 25 * 1024 * 1024 * 1024),
-        history: (0..<runs).map { index in
-            VPSMaintenance.Run(
-                finishedAt: iso(now.addingTimeInterval(-Double(index) * 600)),
-                mode: index == 0 ? "run" : "scheduled",
-                status: "ran",
-                observedFreeDeltaBytes: 1_000 + Int64(index),
-                removedCount: index,
-                candidateCount: index + 2,
-                strategyCount: 3
-            )
-        }
+    let thresholds = VPSMaintenance.Thresholds(
+        usedPercentAtOrAbove: 80,
+        freeBytesAtOrBelow: 25 * 1024 * 1024 * 1024
     )
+    var history: [VPSMaintenance.Run] = []
+    history.reserveCapacity(runs)
+    for index in 0..<runs {
+        let finishedAt: String = iso(now.addingTimeInterval(-Double(index) * 600))
+        let mode: String = index == 0 ? "run" : "scheduled"
+        let observedDelta: Int64 = 1_000 + Int64(index)
+        let fleetDelta: Int64 = 2_000 + Int64(index)
+        let run = VPSMaintenance.Run(
+            finishedAt: finishedAt,
+            mode: mode,
+            status: "ran",
+            observedFreeDeltaBytes: observedDelta,
+            fleetExtraObservedFreeDeltaBytes: fleetDelta,
+            removedCount: index,
+            candidateCount: index + 2,
+            strategyCount: 3
+        )
+        history.append(run)
+    }
+    return VPSMaintenance(thresholds: thresholds, history: history)
 }
 
 private func build(
@@ -156,6 +166,7 @@ final class CompanionServerStatusBuilderTests: XCTestCase {
         XCTAssertNotNil(newest?.finishedAt, "the finished time must parse")
         XCTAssertEqual(newest?.mode, "run")
         XCTAssertEqual(newest?.observedFreeDeltaBytes, 1_000)
+        XCTAssertEqual(newest?.fleetExtraObservedFreeDeltaBytes, 2_000)
         XCTAssertEqual(newest?.removedCount, 0)
         XCTAssertEqual(newest?.candidateCount, 2)
     }
@@ -188,14 +199,46 @@ final class CompanionServerStatusBuilderTests: XCTestCase {
         let json = """
         {"generated_at":"2026-11-26T00:00:00Z","host":"h","devices":{},
          "maintenance":{"thresholds":{"used_percent_at_or_above":80,"free_bytes_at_or_below":26843545600},
-           "history":[{"finished_at":"2026-11-26T01:00:00+00:00","mode":"run","status":"ran",
-                       "observed_free_delta_bytes":5,"removed_count":2,"candidate_count":3,"strategy_count":1}]}}
+           "history":[
+             {"finished_at":"2026-12-06T05:50:15+00:00","mode":"scheduled","status":"ran",
+              "observed_free_delta_bytes":0,"fleet_extra_observed_free_delta_bytes":110829568,
+              "removed_count":2043,"candidate_count":2043,"strategy_count":2},
+             {"finished_at":"2026-11-26T01:00:00+00:00","mode":"run","status":"ran",
+              "observed_free_delta_bytes":5,"removed_count":2,"candidate_count":3,"strategy_count":1}
+           ]}}
         """
         let reading = try JSONDecoder().decode(VPSStatusSnapshot.self, from: Data(json.utf8))
         XCTAssertEqual(reading.maintenance?.thresholds?.usedPercentAtOrAbove, 80)
         XCTAssertEqual(reading.maintenance?.thresholds?.freeBytesAtOrBelow, 26_843_545_600)
         XCTAssertNotNil(reading.maintenance?.history?.first?.finishedAtDate, "ISO with offset parses")
-        XCTAssertEqual(reading.maintenance?.history?.first?.observedFreeDeltaBytes, 5)
+        XCTAssertEqual(reading.maintenance?.history?.first?.observedFreeDeltaBytes, 0)
+        XCTAssertEqual(reading.maintenance?.history?.first?.fleetExtraObservedFreeDeltaBytes, 110_829_568)
+        XCTAssertEqual(reading.maintenance?.history?.last?.observedFreeDeltaBytes, 5)
+        XCTAssertNil(reading.maintenance?.history?.last?.fleetExtraObservedFreeDeltaBytes)
+    }
+
+    func testMaintenanceSummarySeparatesRootAndFleetAndHandlesSignedCases() {
+        let fleetOnly = CompanionServerMaintenanceRun(
+            mode: "scheduled", status: "ran",
+            observedFreeDeltaBytes: 0, fleetExtraObservedFreeDeltaBytes: 110_829_568,
+            removedCount: 2043)
+        XCTAssertTrue(fleetOnly.historySummary.contains("Root Available Space Unchanged"))
+        XCTAssertTrue(fleetOnly.historySummary.contains("Fleet Available Space +"))
+        XCTAssertFalse(fleetOnly.historySummary.localizedCaseInsensitiveContains("bytes removed"))
+
+        let negative = CompanionServerMaintenanceRun(
+            mode: "scheduled", status: "ran",
+            observedFreeDeltaBytes: -4096, fleetExtraObservedFreeDeltaBytes: -8192,
+            removedCount: 1)
+        XCTAssertTrue(negative.historySummary.contains("Root Available Space −"))
+        XCTAssertTrue(negative.historySummary.contains("Fleet Available Space −"))
+
+        let rootNilFleetOnly = CompanionServerMaintenanceRun(
+            mode: "scheduled", status: "ran",
+            observedFreeDeltaBytes: nil, fleetExtraObservedFreeDeltaBytes: 4096,
+            removedCount: 1)
+        XCTAssertFalse(rootNilFleetOnly.historySummary.contains("Root Available Space"))
+        XCTAssertTrue(rootNilFleetOnly.historySummary.contains("Fleet Available Space +"))
     }
 
     func testALegacyReclaimedBytesKeyStillShows() throws {
