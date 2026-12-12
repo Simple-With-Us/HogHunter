@@ -825,10 +825,23 @@ private struct ServerProcessRow: View {
 /// The server's resource summary on the combined Overview tab.
 struct ServerOverviewSummary: View {
     var server: CompanionServerStatus
+    /// Root and fleet-extra are physical storage readings. Leave tmpfs and
+    /// shared memory in the full Server Storage view.
+    private static func overviewDisks(_ server: CompanionServerStatus) -> [CompanionServerDevice] {
+        let devices = server.devices ?? []
+        let root = devices.first { $0.id == "root" || $0.mount == "/" }
+        let extra = ["fleet_extra", "fleet-extra", "extra"].lazy.compactMap { id in
+            devices.first { $0.id == id }
+        }.first ?? devices.first {
+            $0.mount == "/mnt/fleet-extra" || $0.mount?.hasPrefix("/mnt/fleet-extra/") == true
+        }
+        return [root, extra].compactMap { $0 }
+    }
+
     /// True when the reading has a number to draw, so the Overview never
     /// shows a section of dashes.
     static func hasNumbers(_ server: CompanionServerStatus) -> Bool {
-        server.cpu != nil || server.memory != nil || server.devices?.isEmpty == false
+        server.cpu != nil || server.memory != nil || !overviewDisks(server).isEmpty
     }
 
     var body: some View {
@@ -846,7 +859,7 @@ struct ServerOverviewSummary: View {
                 if server.memory != nil {
                     MeterRow(title: "RAM", value: server.memory?.percentText, percent: server.memory?.percent, severity: server.memory?.severity, detail: server.memory?.detail)
                 }
-                if let disk = server.devices?.first {
+                ForEach(Self.overviewDisks(server)) { disk in
                     MeterRow(title: disk.title, value: disk.usedText, percent: disk.usedPercent, severity: disk.severity, detail: ServerFormat.diskDetail(disk))
                 }
             }

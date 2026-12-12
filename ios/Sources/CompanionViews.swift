@@ -936,20 +936,27 @@ struct DashboardView: View {
             }
 
             TabView(selection: $selectedTab) {
-                List {
-                    hostHeaderSection
+                ScrollViewReader { proxy in
+                    List {
+                        hostHeaderSection
 
-                    // Overview is where "is anything wrong?" gets asked
-                    // first, so the verdict for both machines leads it.
-                    FlaggedIssuesSection(snapshot: snapshot, scope: .all,
-                                          macReadingIsCurrent: macIssuesAreCurrent,
-                                          canAct: issueActionAllowed, onAction: performIssueAction)
+                        // Overview is where "is anything wrong?" gets asked
+                        // first, so the verdict for both machines leads it.
+                        FlaggedIssuesSection(snapshot: snapshot, scope: .all,
+                                              macReadingIsCurrent: macIssuesAreCurrent,
+                                              canAct: issueActionAllowed, onAction: performIssueAction)
 
-                    overviewHostShortcuts
-                    overviewContent
+                        overviewHostShortcuts
+                        overviewContent
+                    }
+                    .listStyle(.insetGrouped)
+                    .refreshable { await model.refresh() }
+                        .task {
+                            guard ProcessInfo.processInfo.arguments.contains("-HogHunterSample"),
+                                  ProcessInfo.processInfo.arguments.contains("-HogHunterOverviewStorage") else { return }
+                            proxy.scrollTo("overviewMacStorage", anchor: .top)
+                        }
                 }
-                .listStyle(.insetGrouped)
-                .refreshable { await model.refresh() }
                 .tabItem { Label(CompanionTab.overview.rawValue, systemImage: CompanionTab.overview.symbol) }
                 .tag(CompanionTab.overview)
 
@@ -1436,6 +1443,23 @@ struct DashboardView: View {
     private var overviewContent: some View {
         Section("Mac") {
             metersAndPills
+            if let storage = snapshot.storage {
+                let drives = storage.drives ?? []
+                if let boot = drives.first(where: { $0.isLocal }) {
+                    macOverviewDriveRow(boot)
+                        .id("overviewMacStorage")
+                } else if storage.totalBytes > 0 {
+                    // Older companions can have the boot summary without drive rows.
+                    macOverviewDriveRow(CompanionDriveRow(
+                        id: "/", name: "Macintosh HD", path: "/", totalBytes: storage.totalBytes,
+                        availableBytes: storage.freeBytes, usedPercent: storage.usedPercent,
+                        severity: storage.usedPercent > 90 ? "critical" : storage.usedPercent > 75 ? "warning" : "normal"
+                    ))
+                }
+                ForEach(drives.filter { !$0.isLocal }) { drive in
+                    macOverviewDriveRow(drive)
+                }
+            }
             Button("Mac Storage", systemImage: "internaldrive") {
                 storageSubTab = .drives
                 macPane = .storage
@@ -1476,6 +1500,29 @@ struct DashboardView: View {
         if let server {
             ServerOverviewActivity(server: server, controls: ServerRowControls(snapshot: snapshot, model: model))
         }
+    }
+
+    private func macOverviewDriveRow(_ drive: CompanionDriveRow) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Label(drive.name, systemImage: drive.isLocal ? "internaldrive" : "externaldrive")
+                    .font(.subheadline)
+                Spacer(minLength: 8)
+                Text(drive.usedPercent.map { String(format: "%.0f%% used", $0) } ?? "Unavailable")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            if let percent = drive.usedPercent {
+                ProgressView(value: min(max(percent / 100, 0), 1))
+                    .tint(driveSeverityColor(drive.severity))
+            }
+            if let free = drive.availableBytes {
+                Text("\(iPhoneStorage.format(bytes: free)) available")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var overviewServerStatus: String {

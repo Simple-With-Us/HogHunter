@@ -26,7 +26,7 @@ def capture_scenes(udid, bundle_id, app_path, output, run=subprocess.run, settle
     output.mkdir(parents=True, exist_ok=True)
     # A retry must never expose a previous attempt's scene or route evidence.
     for name in ("widget-small.png", "clean-cold-start.png", "cleaner-quick.png",
-                 "cleaner-partial.png", "clean-deep-link.png", "unverified/clean-deep-link.png"):
+                 "cleaner-partial.png", "overview-storage.png", "clean-deep-link.png", "unverified/clean-deep-link.png"):
         (output / name).unlink(missing_ok=True)
     (output / "scene-verification.json").write_text("[]\n")
     (output / "deep-link-verification.json").write_text(json.dumps({
@@ -56,6 +56,7 @@ def capture_scenes(udid, bundle_id, app_path, output, run=subprocess.run, settle
         ("clean-cold-start", COLD_CLEAN_LAUNCH_ARGS, "clean-confirmation"),
         ("cleaner-quick", CLEANER_LAUNCH_ARGS, "cleaner-quick"),
         ("cleaner-partial", PARTIAL_CLEANER_LAUNCH_ARGS, "cleaner-partial"),
+        ("overview-storage", ["-HogHunterSample", "-HogHunterOverviewStorage"], "overview-storage"),
     ):
         path = output / (name + ".png")
         text = ""
