@@ -73,21 +73,23 @@ private func fullReading(now: Date = Date(), withSizes: Bool = true,
 }
 
 private func maintenanceRecord(runs: Int, now: Date = Date()) -> VPSMaintenance {
-    VPSMaintenance(
-        thresholds: VPSMaintenance.Thresholds(usedPercentAtOrAbove: 80, freeBytesAtOrBelow: 25 * 1024 * 1024 * 1024),
-        history: (0..<runs).map { index in
-            VPSMaintenance.Run(
-                finishedAt: iso(now.addingTimeInterval(-Double(index) * 600)),
-                mode: index == 0 ? "run" : "scheduled",
-                status: "ran",
-                observedFreeDeltaBytes: 1_000 + Int64(index),
-                fleetExtraObservedFreeDeltaBytes: 2_000 + Int64(index),
-                removedCount: index,
-                candidateCount: index + 2,
-                strategyCount: 3
-            )
-        }
+    let thresholds = VPSMaintenance.Thresholds(
+        usedPercentAtOrAbove: 80,
+        freeBytesAtOrBelow: 25 * 1024 * 1024 * 1024
     )
+    let history: [VPSMaintenance.Run] = (0..<runs).map { index in
+        VPSMaintenance.Run(
+            finishedAt: iso(now.addingTimeInterval(-Double(index) * 600)),
+            mode: index == 0 ? "run" : "scheduled",
+            status: "ran",
+            observedFreeDeltaBytes: 1_000 + Int64(index),
+            fleetExtraObservedFreeDeltaBytes: 2_000 + Int64(index),
+            removedCount: index,
+            candidateCount: index + 2,
+            strategyCount: 3
+        )
+    }
+    return VPSMaintenance(thresholds: thresholds, history: history)
 }
 
 private func build(
