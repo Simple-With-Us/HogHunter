@@ -172,6 +172,8 @@ CONFIRMATION = "Clean This Mac? This will safely trigger a Standard Clean on Thi
 QUICK = "Disk Cleaner 9.8 GB estimated to move or remove Rescan Clean Selected"
 PARTIAL = "Disk Cleaner Partial scan; listed sizes are lower bounds Scan Deeper Clean Selected"
 
+OVERVIEW_STORAGE = "Macintosh HD 76% used External 73% used Server Disk (/) 61% used Fleet Extra 86% used"
+
 
 class SceneChecks(unittest.TestCase):
     def test_intended_scene_and_alert_overlay_are_both_checked(self):
@@ -183,6 +185,11 @@ class SceneChecks(unittest.TestCase):
         self.assertIn("missing intended text", checks.scene_problem("clean-confirmation", "Hog Hunter Activity CPU Memory"))
         with self.assertRaises(ValueError):
             checks.scene_problem("unknown", QUICK)
+
+    def test_overview_storage_requires_all_four_readings(self):
+        self.assertIsNone(checks.scene_problem("overview-storage", OVERVIEW_STORAGE))
+        for reading in ("76% used", "73% used", "61% used", "86% used", "Fleet Extra"):
+            self.assertIn("missing intended text", checks.scene_problem("overview-storage", OVERVIEW_STORAGE.replace(reading, "")))
 
     def test_confirmation_sheet_and_popover_preserve_the_same_safety_proof(self):
         self.assertIsNone(checks.scene_problem("clean-confirmation", CONFIRMATION))
@@ -221,7 +228,7 @@ class SceneChecks(unittest.TestCase):
                 raise scene_failures[path.stem]
             if failure:
                 raise failure
-            return {"widget-small": "Hog Hunter Widget CPU RAM Clean Mac", "clean-cold-start": CONFIRMATION, "cleaner-quick": QUICK, "cleaner-partial": PARTIAL, "clean-deep-link": route_text}[path.stem]
+            return {"widget-small": "Hog Hunter Widget CPU RAM Clean Mac", "clean-cold-start": CONFIRMATION, "cleaner-quick": QUICK, "cleaner-partial": PARTIAL, "overview-storage": OVERVIEW_STORAGE, "clean-deep-link": route_text}[path.stem]
         result = capture_scenes("UDID", "test.fixture", app, root / "screens", run=run, settle=lambda _: None, recognize=recognize)
         return result, commands
 
@@ -259,7 +266,7 @@ class SceneChecks(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, stage + " failed"):
                     self.run_capture(root, CONFIRMATION, command_failure=failure, blank_frame=blank)
                 scenes = json.loads((root / "screens/scene-verification.json").read_text())
-                self.assertEqual(len(scenes), 4)
+                self.assertEqual(len(scenes), 5)
                 self.assertFalse(scenes[0]["verified"])
                 self.assertEqual(scenes[0]["stage"], stage)
                 self.assertEqual(scenes[0]["frame"], "widget-small.png")
@@ -274,13 +281,13 @@ class SceneChecks(unittest.TestCase):
                     "cleaner-quick": RuntimeError("OCR unavailable"),
                 }, commands_sink=commands)
             scenes = json.loads((root / "screens/scene-verification.json").read_text())
-            self.assertEqual([x["verified"] for x in scenes], [False, True, False, True])
+            self.assertEqual([x["verified"] for x in scenes], [False, True, False, True, True])
             # A scene that does not reach its expected state is re-taken, so the
-            # two broken scenes cost three takes each and the two good ones cost
+            # two broken scenes cost three takes each and the three good ones cost
             # one.  Every scene is still attempted, and a broken one never stops
             # the next one.
             shots = [x for x in commands if "screenshot" in x]
-            self.assertEqual(len(shots), 8)
+            self.assertEqual(len(shots), 9)
             self.assertFalse(any("openurl" in x for x in commands))
             self.assertTrue(all((root / "screens" / x["frame"]).exists() for x in scenes))
             route = json.loads((root / "screens/deep-link-verification.json").read_text())
@@ -303,7 +310,7 @@ class SceneChecks(unittest.TestCase):
                 return {"widget-small": "Hog Hunter Widget CPU RAM Clean Mac",
                         "clean-cold-start": CONFIRMATION,
                         "cleaner-quick": QUICK,
-                        "cleaner-partial": PARTIAL,
+                        "cleaner-partial": PARTIAL, "overview-storage": OVERVIEW_STORAGE,
                         "clean-deep-link": CONFIRMATION}[path.stem]
 
             app = root / "App.app"

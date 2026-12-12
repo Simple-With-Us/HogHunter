@@ -35,6 +35,7 @@ REQUIRED_FRAMES = (
     "screenshots/ios/clean-cold-start.png",
     "screenshots/ios/cleaner-quick.png",
     "screenshots/ios/cleaner-partial.png",
+    "screenshots/ios/overview-storage.png",
 )
 
 
@@ -131,6 +132,7 @@ def scene_problem(scene, text):
         "cleaner-quick": ("disk cleaner", "estimated to move or remove", "rescan", "clean selected"),
         "cleaner-partial": ("disk cleaner", "partial scan", "lower bounds", "scan deeper", "clean selected"),
         "cleaner-extreme": ("disk cleaner", "extreme clean", "estimated to move or remove", "rescan"),
+        "overview-storage": ("macintosh hd", "76 used", "external", "73 used", "61 used", "fleet extra", "86 used"),
         "issue-actions": ("flagged issues", "runaway cpu hog", "quit", "clean", "retry"),
         # The Server tab's sections (HH-224).  The details and controls frames
         # start the Overview further down; the others show the picker.

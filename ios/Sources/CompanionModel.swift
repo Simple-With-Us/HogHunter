@@ -1982,6 +1982,13 @@ final class CompanionModel {
                 "/Users/jay/Code/HogHunter",
                 "/Users/jay/Documents/CriticalArchive"
             ],
+            drives: [
+                CompanionDriveRow(id: "/", name: "Macintosh HD", path: "/", totalBytes: 500_000_000_000,
+                                  availableBytes: 120_000_000_000, usedPercent: 76, severity: "warning"),
+                CompanionDriveRow(id: "/Volumes/External", name: "External", path: "/Volumes/External",
+                                  totalBytes: 1_000_000_000_000, availableBytes: 270_000_000_000,
+                                  usedPercent: 73, severity: "normal", isLocal: false),
+            ],
             categoryTotals: [
                 CompanionStorageCategoryTotal(id: "applicationSupport", title: "Application Support", bytes: 18_400_000_000, text: "18.4 GB"),
                 CompanionStorageCategoryTotal(id: "bundle", title: "App bundle", bytes: 12_100_000_000, text: "12.1 GB"),
@@ -2047,8 +2054,8 @@ final class CompanionModel {
         flaggedIssues: [
             CompanionFlaggedIssue(
                 id: "server.disk.extra.warning",
-                title: "Server Data Volume Filling Up",
-                message: "86% used on /mnt/data.",
+                title: "Server Fleet Extra Filling Up",
+                message: "86% used on /mnt/fleet-extra.",
                 priority: 2,
                 priorityText: "Warning",
                 host: CompanionFlaggedIssue.serverHost,
@@ -2100,7 +2107,7 @@ final class CompanionModel {
             ),
             devices: [
                 CompanionServerDevice(id: "root", title: "Disk (/)", mount: "/", freeText: "117 GB", totalText: "300 GB", usedPercent: 61, usedText: "61% used", severity: "calm"),
-                CompanionServerDevice(id: "data", title: "Data Volume (/mnt/data)", mount: "/mnt/data", freeText: "143 GB", totalText: "1024 GB", usedPercent: 86, usedText: "86% used", severity: "elevated"),
+                CompanionServerDevice(id: "fleet_extra", title: "Fleet Extra (/mnt/fleet-extra)", mount: "/mnt/fleet-extra", freeText: "143 GB", totalText: "1024 GB", usedPercent: 86, usedText: "86% used", severity: "elevated"),
                 // A device whose size the server does not report: free space and a dash.
                 CompanionServerDevice(id: "tmp", title: "Tmpfs (/tmp)", mount: "/tmp", freeText: "15.2 GB", note: "Memory-backed, so the server does not report its size."),
             ],
