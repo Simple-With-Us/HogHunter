@@ -77,17 +77,24 @@ private func maintenanceRecord(runs: Int, now: Date = Date()) -> VPSMaintenance 
         usedPercentAtOrAbove: 80,
         freeBytesAtOrBelow: 25 * 1024 * 1024 * 1024
     )
-    let history: [VPSMaintenance.Run] = (0..<runs).map { index in
-        VPSMaintenance.Run(
-            finishedAt: iso(now.addingTimeInterval(-Double(index) * 600)),
-            mode: index == 0 ? "run" : "scheduled",
+    var history: [VPSMaintenance.Run] = []
+    history.reserveCapacity(runs)
+    for index in 0..<runs {
+        let finishedAt: String = iso(now.addingTimeInterval(-Double(index) * 600))
+        let mode: String = index == 0 ? "run" : "scheduled"
+        let observedDelta: Int64 = 1_000 + Int64(index)
+        let fleetDelta: Int64 = 2_000 + Int64(index)
+        let run = VPSMaintenance.Run(
+            finishedAt: finishedAt,
+            mode: mode,
             status: "ran",
-            observedFreeDeltaBytes: 1_000 + Int64(index),
-            fleetExtraObservedFreeDeltaBytes: 2_000 + Int64(index),
+            observedFreeDeltaBytes: observedDelta,
+            fleetExtraObservedFreeDeltaBytes: fleetDelta,
             removedCount: index,
             candidateCount: index + 2,
             strategyCount: 3
         )
+        history.append(run)
     }
     return VPSMaintenance(thresholds: thresholds, history: history)
 }
