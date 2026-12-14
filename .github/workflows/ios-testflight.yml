@@ -430,52 +430,11 @@ jobs:
           fi
           node scripts/ios-observe-ship.mjs bash scripts/ios-ship-testflight.sh --build "$PLANNED_BUILD" ${args[@]+"${args[@]}"}
 
-      # The ship script already attempts this upload, but it redirects the
-      # sentry-cli output to a log file in the runner's ephemeral temp dir and
-      # treats every failure as a warning, so a failed upload leaves no trace
-      # once the runner is gone.  Proven on the 2026-12-12 ship run
-      # 48984300525:  the token was present and the upload ran, exited rc=1,
-      # the run stayed green, and no HogHunter dSYM has ever reached Sentry,
-      # so HOGHUNTER-2M and the HogHunter App Hang issues cannot be
-      # symbolicated.  This step repeats the upload in the open, against the
-      # archive the ship just produced, and fails the job when it fails.
-      - name: Upload Sentry dSYMs (loud, required)
-        if: success() && steps.gate.outputs.should_ship == '1' && steps.mode.outputs.export_only != '1'
-        env:
-          SENTRY_ORG: simple-with-us
-          SENTRY_PROJECT: hoghunter
-        run: |
-          set -euo pipefail
-          if [ -z "${SENTRY_AUTH_TOKEN:-}" ]; then
-            echo "::error::SENTRY_AUTH_TOKEN is empty after the Sentry secrets step; dSYMs cannot be uploaded.  Confirm SENTRY_AUTH_TOKEN in HogHunter Infisical prod or the same-named repository secret."
-            exit 1
-          fi
-          archive="$(ls -dt "${TMPDIR:-/tmp}"/ios-ship-hoghunter-*/HogHunterIOS.xcarchive 2>/dev/null | head -1 || true)"
-          if [ -z "$archive" ] || [ ! -d "$archive" ]; then
-            echo "::error::No HogHunterIOS.xcarchive found under ${TMPDIR:-/tmp}/ios-ship-hoghunter-*; the ship step produced no archive to take dSYMs from."
-            exit 1
-          fi
-          if [ ! -d "$archive/dSYMs" ] || [ -z "$(ls -A "$archive/dSYMs")" ]; then
-            echo "::error::Archive $archive contains no dSYMs; there is nothing to symbolicate HogHunter crashes with."
-            exit 1
-          fi
-          echo "Uploading dSYMs from $archive/dSYMs:"
-          ls -1 "$archive/dSYMs"
-          if ! command -v sentry-cli >/dev/null 2>&1; then
-            curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION="3.4.0" bash
-            export PATH="${HOME}/.sentry-cli:${PATH}:/opt/homebrew/bin"
-          fi
-          version="$(sentry-cli --version | awk '{print $NF}')"
-          case "$version" in
-            3.*) ;;
-            *) echo "::error::sentry-cli 3.x is required (pinned 3.4.0, matching the ship script) but found '${version}'."; exit 1 ;;
-          esac
-          # No output redirect and no failure swallow:  the sentry-cli output
-          # lands in this job's log, and a nonzero exit fails the job.
-          sentry-cli debug-files upload --include-sources "$archive"
-
       # Sync the standing testers and attach/submit the new build to the public
       # external group.  A failure here is a warning, never a red ship.
+      # This step and the readiness recheck after it run BEFORE the loud
+      # dSYM step, so a symbols failure cannot block distribution of a
+      # confirmed upload.
       - name: Sync standing TestFlight testers
         # Export-only runs archive without touching remote state: no group or
         # tester mutations either (Sentry review on #184).
@@ -528,6 +487,57 @@ jobs:
           PLAN_BUILD: ${{ needs.plan-build.outputs.build }}
           IOS_TF_READY_TIMEOUT_SEC: "300"
         run: node scripts/ios-report-post-sync-tf-ready.mjs
+
+      # The ship script already attempts this upload, but it redirects the
+      # sentry-cli output to a log file in the runner's ephemeral temp dir and
+      # treats every failure as a warning, so a failed upload leaves no trace
+      # once the runner is gone.  Proven on the 2026-12-12 ship run
+      # 48984300525:  the token was present and the upload ran, exited rc=1,
+      # the run stayed green, and no HogHunter dSYM has ever reached Sentry,
+      # so HOGHUNTER-2M and the HogHunter App Hang issues cannot be
+      # symbolicated.  This step repeats the upload in the open, against the
+      # archive the ship just produced, and fails the job when it fails.
+      # Ordering (Jet, seq 600, 2026-12-14):  this step runs AFTER standing-
+      # tester sync and the post-sync readiness recheck on purpose.  Those
+      # steps are gated on success(), so ahead of them this hard failure
+      # silently blocked distribution of a build that had already uploaded
+      # (the 2026-12-12 ship distributed under the old ordering with the
+      # same rc=1).  The loud red result is unchanged;  it now lands only
+      # after the confirmed upload is distributed and verified ready.
+      - name: Upload Sentry dSYMs (loud, required)
+        if: success() && steps.gate.outputs.should_ship == '1' && steps.mode.outputs.export_only != '1'
+        env:
+          SENTRY_ORG: simple-with-us
+          SENTRY_PROJECT: hoghunter
+        run: |
+          set -euo pipefail
+          if [ -z "${SENTRY_AUTH_TOKEN:-}" ]; then
+            echo "::error::SENTRY_AUTH_TOKEN is empty after the Sentry secrets step; dSYMs cannot be uploaded.  Confirm SENTRY_AUTH_TOKEN in HogHunter Infisical prod or the same-named repository secret."
+            exit 1
+          fi
+          archive="$(ls -dt "${TMPDIR:-/tmp}"/ios-ship-hoghunter-*/HogHunterIOS.xcarchive 2>/dev/null | head -1 || true)"
+          if [ -z "$archive" ] || [ ! -d "$archive" ]; then
+            echo "::error::No HogHunterIOS.xcarchive found under ${TMPDIR:-/tmp}/ios-ship-hoghunter-*; the ship step produced no archive to take dSYMs from."
+            exit 1
+          fi
+          if [ ! -d "$archive/dSYMs" ] || [ -z "$(ls -A "$archive/dSYMs")" ]; then
+            echo "::error::Archive $archive contains no dSYMs; there is nothing to symbolicate HogHunter crashes with."
+            exit 1
+          fi
+          echo "Uploading dSYMs from $archive/dSYMs:"
+          ls -1 "$archive/dSYMs"
+          if ! command -v sentry-cli >/dev/null 2>&1; then
+            curl -sL https://sentry.io/get-cli/ | SENTRY_CLI_VERSION="3.4.0" bash
+            export PATH="${HOME}/.sentry-cli:${PATH}:/opt/homebrew/bin"
+          fi
+          version="$(sentry-cli --version | awk '{print $NF}')"
+          case "$version" in
+            3.*) ;;
+            *) echo "::error::sentry-cli 3.x is required (pinned 3.4.0, matching the ship script) but found '${version}'."; exit 1 ;;
+          esac
+          # No output redirect and no failure swallow:  the sentry-cli output
+          # lands in this job's log, and a nonzero exit fails the job.
+          sentry-cli debug-files upload --include-sources "$archive"
 
       - name: TestFlight readiness summary (after tester sync)
         if: ${{ always() && steps.gate.outputs.should_ship == '1' && steps.mode.outputs.export_only != '1' }}
