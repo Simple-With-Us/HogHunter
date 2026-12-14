@@ -22,6 +22,7 @@ jobs:
           bash -n scripts/ios-stage-asc-key.sh scripts/ios-appstore-gm-prepare.sh scripts/ios-ship-testflight.sh scripts/ios-fleet/ship-testflight.sh scripts/ios-fleet/scheduled-ship-gate.sh scripts/ios-fleet/test-scheduled-ship-gate.sh scripts/ios-fleet/test-next-shared-build.sh scripts/test-ios-stage-asc-key.sh scripts/capture-app-screenshots.sh scripts/install.sh scripts/mac-release-build.sh scripts/make_appcast.sh
           bash -n scripts/smb-root-files-share.sh scripts/build-run-stamp.sh
           PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-build-run-stamp.py
+          PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-mac-update-archive.py
           node --check scripts/ios-fleet/asc-api.mjs
           node --check scripts/ios-fleet/asc-key.mjs
           node --check scripts/ios-fleet/version-plan.mjs
@@ -92,6 +93,16 @@ jobs:
 
       - name: Test Code Identity Rules on macOS
         run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/test-mac-identity.py
+
+      - name: Check signing policy against a known release ZIP
+        if: github.event_name == 'pull_request'
+        run: |
+          archive="$RUNNER_TEMP/hoghunter-continuity-fixture.zip"
+          curl --fail --location --silent --show-error --retry 3 --max-time 60 \
+            --output "$archive" \
+            https://github.com/Simple-With-Us/HogHunter/releases/download/v0.1.0-build.202612120616/HogHunter.zip
+          printf '%s  %s\n' 'a30782170bc7978e241ca3c08a91be8552a00bd38affcd4932421701fd3ff299' "$archive" | shasum -a 256 -c
+          python3 scripts/check-mac-update-archive.py "$archive"
 
       - name: Install dependencies
         run: |

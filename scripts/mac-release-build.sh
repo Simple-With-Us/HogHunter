@@ -376,6 +376,7 @@ release_dist() {
   # The zip that was submitted holds the unstapled bundle, so it is rebuilt
   # from the stapled one.  Whoever downloads the zip gets the ticket too.
   write_zip
+  python3 "$ROOT_DIR/scripts/check-mac-update-archive.py" "$ZIP_FILE"
   build_dmg
   notarize_file "$DMG_FILE"
   staple_with_retry "$DMG_FILE"
