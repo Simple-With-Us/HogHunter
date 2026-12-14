@@ -40,6 +40,8 @@ on:
       - 'project.yml'
       - 'HogHunter.entitlements'
       - 'scripts/mac-release-build.sh'
+      - 'scripts/check-mac-identity.sh'
+      - 'scripts/check-mac-update-archive.py'
       - 'scripts/make_appcast.sh'
       - '.github/workflows/mac-release.yml'
   # A pull request that touches the bundle is built and verified the same
@@ -49,6 +51,8 @@ on:
       - 'Sources/**'
       - 'project.yml'
       - 'scripts/mac-release-build.sh'
+      - 'scripts/check-mac-identity.sh'
+      - 'scripts/check-mac-update-archive.py'
       - 'scripts/make_appcast.sh'
       - '.github/workflows/mac-release.yml'
       - '.github/actions/infisical-secrets/**'
