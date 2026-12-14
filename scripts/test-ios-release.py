@@ -433,6 +433,34 @@ class ReleaseContractTests(unittest.TestCase):
         self.assertIn('uploaded }}" = "unknown"', summary_step)
         self.assertNotIn("ios-report-post-sync-tf-ready.mjs", summary_step)
 
+    def test_dsym_step_runs_after_distribution_and_stays_loud(self):
+        # Jet (seq 600, 2026-12-14):  the loud dSYM step used to sit between
+        # the ship step and standing-tester sync.  Sync and the post-sync
+        # readiness recheck are gated on success(), so a symbols failure
+        # silently blocked distribution of a build that had already
+        # uploaded.  The step now runs after both and still fails the job.
+        ship_job = self.code.split("\n  ship:", 1)[1]
+        ship_at = ship_job.index("name: Ship Hog Hunter to TestFlight")
+        sync_at = ship_job.index("name: Sync standing TestFlight testers")
+        post_at = ship_job.index("name: Re-verify TestFlight readiness after tester sync")
+        dsym_at = ship_job.index("name: Upload Sentry dSYMs (loud, required)")
+        self.assertLess(ship_at, sync_at)
+        self.assertLess(sync_at, post_at)
+        self.assertLess(post_at, dsym_at)
+        dsym_step = ship_job[dsym_at:].split("\n      - name:")[0]
+        # Still loud:  no continue-on-error, the upload runs in the open,
+        # and the step stays gated on a successful ship.
+        self.assertNotIn("continue-on-error", dsym_step)
+        self.assertIn("sentry-cli debug-files upload", dsym_step)
+        self.assertIn("success()", dsym_step)
+        # Distribution and the dSYM step alike stay gated on the ship gate
+        # and out of export-only runs, so a failed ship distributes nothing
+        # and an export-only run touches no remote state.
+        for at in (sync_at, post_at, dsym_at):
+            step = ship_job[at:].split("\n      - name:")[0]
+            self.assertIn("steps.gate.outputs.should_ship == '1'", step)
+            self.assertIn("steps.mode.outputs.export_only != '1'", step)
+
     def test_export_compliance_is_declared_in_the_iphone_plist(self):
         text = (ROOT / "ios/Info.plist").read_text(encoding="utf-8")
         self.assertRegex(text, r"<key>ITSAppUsesNonExemptEncryption</key>\s*<false/>")
