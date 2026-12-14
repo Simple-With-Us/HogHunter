@@ -366,6 +366,11 @@ def run_scheduler_tick(
             notify_macos("Hog Hunter", alert.message)
 
     status = build_status(store, cfg, now, occupancy=occupancy)
+    from .lost_work import maintain_tick
+
+    lost_work = maintain_tick(store, time.time())
+    if lost_work is not None:
+        status['lost_work'] = lost_work
     store.publish_status(status)
     return {"ticks": results, "status": status, "alerts": [a.__dict__ for a in alerts if a.should_notify]}
 
