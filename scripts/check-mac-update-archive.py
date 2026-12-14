@@ -52,7 +52,10 @@ def check_components(app, run):
             requirements = [line[len(prefix):] for line in details.splitlines() if line.startswith(prefix)]
             allowed = {expected_requirement(identifier, TEAM), expected_requirement(identifier, f'"{TEAM}"')}
             if len(requirements) != 1 or requirements[0] not in allowed:
-                raise ValueError(f"{relative} ({architecture}): unexpected designated requirement")
+                actual = requirements[0] if len(requirements) == 1 else f"{len(requirements)} designated lines {requirements!r}"
+                raise ValueError(
+                    f"{relative} ({architecture}): unexpected designated requirement: "
+                    f"got {actual!r}, expected {expected_requirement(identifier, TEAM)!r}")
 
 
 def check_archive(archive, run=command):
