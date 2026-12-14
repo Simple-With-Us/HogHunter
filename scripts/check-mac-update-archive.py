@@ -25,11 +25,21 @@ ROOT = Path(__file__).resolve().parent
 
 def expected_requirement(identifier, team):
     return (
-        f'identifier "{identifier}" and anchor apple generic and '
+        f'identifier {identifier} and anchor apple generic and '
         'certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and '
         'certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and '
         f'certificate leaf[subject.OU] = {team}'
     )
+
+
+def allowed_requirements(identifier):
+    # codesign prints a value bare when it is a plain token and quoted when
+    # it is not: the one-word identifier "Autoupdate" prints bare, the team
+    # id prints bare because it starts with a letter.  Both spellings are
+    # the same requirement, so every spelling combination is allowed.
+    identifiers = {identifier, f'"{identifier}"'}
+    teams = {TEAM, f'"{TEAM}"'}
+    return {expected_requirement(i, t) for i in identifiers for t in teams}
 
 
 def command(*args):
@@ -50,8 +60,7 @@ def check_components(app, run):
             details = run("/usr/bin/codesign", "-d", "--arch", architecture, "-r-", str(path))
             prefix = "designated => "
             requirements = [line[len(prefix):] for line in details.splitlines() if line.startswith(prefix)]
-            allowed = {expected_requirement(identifier, TEAM), expected_requirement(identifier, f'"{TEAM}"')}
-            if len(requirements) != 1 or requirements[0] not in allowed:
+            if len(requirements) != 1 or requirements[0] not in allowed_requirements(identifier):
                 actual = requirements[0] if len(requirements) == 1 else f"{len(requirements)} designated lines {requirements!r}"
                 raise ValueError(
                     f"{relative} ({architecture}): unexpected designated requirement: "
