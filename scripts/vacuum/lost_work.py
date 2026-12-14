@@ -19,11 +19,11 @@ MAX_BYTES = 4 * 1024 * 1024
 KINDS = {'LANE_NESTED', 'LANE_FLAT', 'LANE_FLAT_LEGACY', 'MANAGED', 'REVIEW'}
 
 
-def read_private(path: Path, limit: int = MAX_BYTES, *, upstream=False, with_mtime=False):
+def read_private(path: Path, limit: int = MAX_BYTES, *, with_mtime=False):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as handle:
         info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & (0o022 if upstream else 0o077):
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise ValueError('unsafe monitor input')
         raw = handle.read(limit + 1)
     if len(raw) > limit:
@@ -216,7 +216,7 @@ def maintain_tick(store, now: float):
     root = store.data_dir / 'lost-work'
     try:
         approved, revision, commissioned_at = mapping(root / 'allowlist.json')
-        report = read_private(doctor_cache_file(store.data_dir), upstream=True)
+        report = read_private(doctor_cache_file(store.data_dir))
         validated = qualified_report(report, lane_settings(store.cfg, store.home), store.home, now)
         if validated.generated_at <= commissioned_at:
             return {'state': 'unchecked'}

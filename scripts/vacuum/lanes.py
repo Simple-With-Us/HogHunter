@@ -38,6 +38,7 @@ import shlex
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -335,14 +336,22 @@ def doctor_cache_file(data_dir: Optional[Path]) -> Optional[Path]:
 
 def _save_doctor_cache(cache_file: Path, payload: str) -> None:
     """Best-effort atomic save of a fresh doctor stdout.  Never raises."""
+    tmp = None
     try:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_file.with_name(cache_file.name + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as handle:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache_file.parent,
+                                         prefix=f".{cache_file.name}.", delete=False) as handle:
+            tmp = Path(handle.name)
             handle.write(payload)
         os.replace(tmp, cache_file)
     except (OSError, ValueError):
         pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _doctor_argv(settings: LaneSettings) -> tuple[list[str], str]:

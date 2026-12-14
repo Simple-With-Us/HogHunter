@@ -105,6 +105,7 @@ class LostWorkTests(unittest.TestCase):
         report = dict(schema=2, cleaner_min_days=3, home=str(self.root), lsof='ok', gh='unavailable',
                       host=socket.gethostname(), generated_at=datetime.fromtimestamp(9999, timezone.utc).isoformat(), checkouts=[self.row])
         cache.write_text(json.dumps(report))
+        cache.chmod(0o600)
         with patch.object(lw.sys, 'platform', 'darwin'), patch('vacuum.alerts.notify_macos') as notify:
             self.assertEqual(lw.maintain_tick(store, 10000)['banner_attempts'], 0)
             self.assertTrue(lw.maintain_tick(store, 10001)['replayed'])
@@ -123,6 +124,7 @@ class LostWorkTests(unittest.TestCase):
                                           home=str(self.root), lsof='ok', gh='unavailable',
                                           generated_at=datetime.fromtimestamp(time.time() - 2, timezone.utc).isoformat(),
                                           checkouts=[self.row])))
+        report.chmod(0o600)
         script = Path(__file__).with_name('hoghunter-lost-work.py')
         cmd = [sys.executable, str(script), '--state-dir', str(self.root), '--report', str(report)]
         env = dict(os.environ, HOME=str(self.root))
@@ -213,6 +215,7 @@ class LostWorkTests(unittest.TestCase):
             doctor_cache_file(store.data_dir).write_text(json.dumps(dict(
                 schema=2, cleaner_min_days=3, home=str(self.root), lsof='ok', host=socket.gethostname(),
                 generated_at=datetime.fromtimestamp(10_010, timezone.utc).isoformat(), checkouts=[self.row])))
+            doctor_cache_file(store.data_dir).chmod(0o600)
             return {}
         with patch.object(lw.sys, 'platform', 'darwin'), patch.object(scheduler.time, 'time', return_value=10_020),                 patch.object(scheduler, 'select_cadences', return_value=[]),                 patch.object(scheduler, 'cadence_occupancy', return_value={}),                 patch.object(scheduler, 'build_status', side_effect=during_tick),                 patch('vacuum.alerts.evaluate_alerts', return_value=[]):
             outcome = scheduler.run_scheduler_tick(store, now=10_000)
@@ -232,6 +235,7 @@ class LostWorkTests(unittest.TestCase):
         def publish(stamp, row):
             cache.write_text(json.dumps(dict(schema=2, cleaner_min_days=3, home=str(self.root), lsof='ok',
                 host=socket.gethostname(), generated_at=datetime.fromtimestamp(stamp, timezone.utc).isoformat(), checkouts=[row])))
+            cache.chmod(0o600)
         with patch.object(lw.sys, 'platform', 'darwin'):
             publish(100, self.row)
             self.assertEqual(lw.maintain_tick(store, 101)['state'], 'unchecked')
@@ -247,6 +251,21 @@ class LostWorkTests(unittest.TestCase):
             self.assertEqual((root / 'state.json').read_bytes(), saved)
             os.utime(pin, (100, 100))
             self.assertEqual(lw.maintain_tick(store, 105)['state'], 'checked')
+
+    def test_upstream_input_must_be_owner_only_and_cache_refresh_is_atomic(self):
+        from vacuum.lanes import _save_doctor_cache
+        cache = self.root / 'doctor.json'
+        cache.write_text('{"fixture": 1}')
+        cache.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'unsafe monitor input'):
+            lw.read_private(cache)
+        stale_tmp = cache.with_name(cache.name + '.tmp')
+        stale_tmp.write_text('do not overwrite or reuse')
+        _save_doctor_cache(cache, '{"fixture": 2}')
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(lw.read_private(cache), {'fixture': 2})
+        self.assertEqual(stale_tmp.read_text(), 'do not overwrite or reuse')
+        self.assertEqual(sorted(p.name for p in self.root.glob('.*doctor*')), [])
 
     def test_manual_hold_persists_for_episode(self):
         args = lambda: lw.observations({'checkouts': [self.row]}, self.approved)

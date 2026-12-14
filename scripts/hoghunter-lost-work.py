@@ -22,7 +22,7 @@ def main() -> int:
             raise ValueError('absolute private local paths required')
         if args.report.resolve(strict=True) != args.report or args.state_dir.resolve(strict=True) != args.state_dir:
             raise ValueError('non-canonical input paths')
-        report = read_private(args.report, upstream=True)
+        report = read_private(args.report)
         home, now = Path.home(), time.time()
         validated = qualified_report(report, lane_settings({}, home, env={}), home, now)
         approved, revision, commissioned_at = mapping(args.state_dir / 'allowlist.json')
