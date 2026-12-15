@@ -60,3 +60,17 @@ final class AutoUpdateAvailabilityTests: XCTestCase {
                        "Off · This build has no update feed.")
     }
 }
+
+final class UpdateBuildMarkerTests: XCTestCase {
+    func testAcceptsCurrentAndHistoricalNumericBuilds() {
+        XCTAssertEqual(UpdateBuildMarker.number("202612141602"), 202612141602)
+        XCTAssertEqual(UpdateBuildMarker.number("158"), 158)
+    }
+
+    func testOmitsAnythingOtherThanCanonicalUnsignedBuildNumbers() {
+        for value: String? in [nil, "", " 158", "158\n", "+158", "-158", "0158", "1.2.3",
+                               "18446744073709551616", "/private/path", "２０２６"] {
+            XCTAssertNil(UpdateBuildMarker.number(value))
+        }
+    }
+}

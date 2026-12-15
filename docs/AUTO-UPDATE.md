@@ -35,6 +35,10 @@ Sparkle orders updates using `CFBundleVersion` through `<sparkle:version>`; the 
 | `.github/workflows/mac-release.yml` | The release job.  Also builds and verifies (never publishes) on PRs that touch the bundle. |
 | `.github/actions/infisical-secrets`, `scripts/infisical-fetch.mjs` | Reads the signing certificate from Fleet-OPS "Fleet Secrets" (prod, `/mac-certs`) and the Sparkle private key from the HogHunter Infisical project (prod), with same-named repository secrets as the fallback. |
 
+## Local Update Timeline
+
+The Mac's unified log (`com.simplewithus.hoghunter.macos`, category `UpdateTimeline`) records `update_handoff from=<build> to=<build>` when Sparkle calls the pre-install delegate, and `updater_launch build=<build>` when an update-enabled app process starts its updater. The latter is once per normal process, not an assertion that Sparkle launched it or that it was the first-ever launch of that build. Use the earliest retained matching launch after a handoff, without assuming the app installed successfully from the handoff alone. Both builds must contain these markers for a paired timeline. Unified log timestamps and process IDs help narrow an existing privacy log search. No paths, URLs, protected files, settings or uploads are involved. Missing markers can reflect log retention, an older build or a path without a live delegate; neither marker proves privacy access state.
+
 ## Failures and Retries
 
 `xcrun stapler staple` fetches Apple's ticket over the network, and it is

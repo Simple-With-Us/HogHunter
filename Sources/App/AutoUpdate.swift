@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import OSLog
 import Sparkle
 
 /// Whether this build can update itself, decided from its own Info.plist
@@ -58,6 +59,16 @@ enum AutoUpdateAvailability: Equatable {
     }
 }
 
+/// Leave only numeric release metadata in the Mac's local unified log.
+/// The log supplies timestamps and process IDs. Do not add paths, feed URLs,
+/// error details or privacy settings to these markers.
+enum UpdateBuildMarker {
+    static func number(_ raw: String?) -> UInt64? {
+        guard let raw, let number = UInt64(raw), String(number) == raw else { return nil }
+        return number
+    }
+}
+
 /// Owns Sparkle for the life of the app.
 ///
 /// Updates are checked hourly, downloaded in the background, and installed
@@ -68,6 +79,7 @@ enum AutoUpdateAvailability: Equatable {
 @MainActor
 final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
     static let shared = AppUpdater()
+    private static let log = Logger(subsystem: "com.simplewithus.hoghunter.macos", category: "UpdateTimeline")
 
     let availability: AutoUpdateAvailability
     @Published private(set) var canCheckForUpdates = false
@@ -76,6 +88,9 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
     private var canCheckObservation: NSKeyValueObservation?
     private var resignActiveObserver: NSObjectProtocol?
     private var pendingInstall: (() -> Void)?
+    private let currentBuild = UpdateBuildMarker.number(
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+    )
 
     private override init() {
         availability = AutoUpdateAvailability.evaluate(info: Bundle.main.infoDictionary,
@@ -85,6 +100,9 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
 
     func start() {
         guard availability.isEnabled, controller == nil else { return }
+        if let currentBuild {
+            Self.log.notice("updater_launch build=\(currentBuild, privacy: .public)")
+        }
         let controller = SPUStandardUpdaterController(startingUpdater: true,
                                                       updaterDelegate: self,
                                                       userDriverDelegate: nil)
@@ -110,6 +128,11 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
     }
 
     // MARK: - SPUUpdaterDelegate
+
+    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        guard let currentBuild, let targetBuild = UpdateBuildMarker.number(item.versionString) else { return }
+        Self.log.notice("update_handoff from=\(currentBuild, privacy: .public) to=\(targetBuild, privacy: .public)")
+    }
 
     func updater(_ updater: SPUUpdater,
                  willInstallUpdateOnQuit item: SUAppcastItem,
