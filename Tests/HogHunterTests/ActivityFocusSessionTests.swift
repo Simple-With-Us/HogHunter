@@ -348,6 +348,32 @@ final class ActivityFocusSessionTests: XCTestCase {
         })
     }
 
+    /// The derivation itself, pinned:  the scheduling-value step is
+    /// reversible only for a privileged process, because its restore
+    /// lowers the value;  the background step is not reversible at
+    /// either privilege, because its baseline cannot be read.
+    func testExactRestoreDerivation() {
+        guard case .notReversible = ActivityFocusLiveBackend.exactRestore(
+            step: .nice, privileged: false
+        ) else {
+            return XCTFail("an unprivileged app cannot put a scheduling value back")
+        }
+        XCTAssertEqual(
+            ActivityFocusLiveBackend.exactRestore(step: .nice, privileged: true),
+            .reversible
+        )
+        guard case .notReversible = ActivityFocusLiveBackend.exactRestore(
+            step: .darwinBackground, privileged: false
+        ) else {
+            return XCTFail("the background class cannot be put back unprivileged")
+        }
+        guard case .notReversible = ActivityFocusLiveBackend.exactRestore(
+            step: .darwinBackground, privileged: true
+        ) else {
+            return XCTFail("the background class cannot be put back even privileged: its baseline cannot be read")
+        }
+    }
+
     // MARK: - Stopping
 
     func testStopPutsBackExactlyWhatWasChanged() {
