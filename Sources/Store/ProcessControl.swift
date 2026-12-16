@@ -167,14 +167,96 @@ enum ProcessControl {
         }
     }
 
-    /// Checks whether a process is running with background scheduling / nice priority.
-    static func isTamed(pid: pid_t) -> Bool {
-        guard pid > 1 else { return false }
+    /// Whether the process is running tamed.
+    ///
+    /// The strong signal is read from the process itself:  a scheduling
+    /// value of 15 or more, or the background scheduling class.  The
+    /// gentler strengths are below that signal — Gentle asks for 10
+    /// and changes no class, so a process it tamed reads exactly like
+    /// one nobody touched, and its row offered Tame again instead of
+    /// Restore Priority.  Those are answered from Tame's own record:
+    /// a process this app tamed, still holding a lowered value, is
+    /// tamed.  The record is the only widening there is — a process
+    /// sitting at 10 that Tame never changed does not read as tamed,
+    /// and is never offered a restore for a change this app did not
+    /// make.
+    static func isTamed(_ key: ProcessKey) -> Bool {
+        guard key.pid > 1 else { return false }
         errno = 0
-        let prio = getpriority(PRIO_PROCESS, id_t(pid))
-        if errno == 0 && prio >= 15 { return true }
-        let darwinBg = getpriority(PRIO_DARWIN_PROCESS, id_t(pid))
-        return darwinBg == 1
+        let prio = getpriority(PRIO_PROCESS, id_t(key.pid))
+        let value = errno == 0 ? Int(prio) : nil
+        let background = getpriority(PRIO_DARWIN_PROCESS, id_t(key.pid)) == 1
+        let recorded = TameRecord.contains(key)
+        let tamed = isTamed(
+            schedulingValue: value, backgroundClass: background, recordedByTame: recorded
+        )
+        if recorded, !tamed, value == 0 {
+            // Tame's change is no longer there — the process was
+            // restored outside this app — so the record is dropped
+            // instead of going stale.
+            TameRecord.forget([key])
+        }
+        return tamed
+    }
+
+    /// The tamed decision, with the readings passed in so a test can
+    /// state them.
+    static func isTamed(
+        schedulingValue: Int?, backgroundClass: Bool, recordedByTame: Bool
+    ) -> Bool {
+        if let schedulingValue, schedulingValue >= 15 { return true }
+        if backgroundClass { return true }
+        guard recordedByTame, let schedulingValue else { return false }
+        return schedulingValue > 0
+    }
+
+    /// The processes Tame itself changed and has not restored, by the
+    /// identity each was sampled with.
+    ///
+    /// The record is kept across launches because a tame is:  it is
+    /// written when a tame lands and removed when its restore lands,
+    /// and the read above drops a record whose process no longer
+    /// holds the lowered value.  Nothing but Tame's own landed actions
+    /// ever writes it.
+    enum TameRecord {
+        private static let defaultsKey = "ProcessControl.tamedProcesses"
+        private static let lock = NSLock()
+        private static let cap = 200
+
+        static func record(_ keys: [ProcessKey], in defaults: UserDefaults = .standard) {
+            guard !keys.isEmpty else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            var stored = load(from: defaults)
+            for key in keys where !stored.contains(key) { stored.append(key) }
+            save(Array(stored.suffix(cap)), to: defaults)
+        }
+
+        static func forget(_ keys: [ProcessKey], in defaults: UserDefaults = .standard) {
+            guard !keys.isEmpty else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            let drop = Set(keys)
+            save(load(from: defaults).filter { !drop.contains($0) }, to: defaults)
+        }
+
+        static func contains(_ key: ProcessKey, in defaults: UserDefaults = .standard) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return load(from: defaults).contains(key)
+        }
+
+        private static func load(from defaults: UserDefaults) -> [ProcessKey] {
+            guard let data = defaults.data(forKey: defaultsKey),
+                  let keys = try? JSONDecoder().decode([ProcessKey].self, from: data)
+            else { return [] }
+            return keys
+        }
+
+        private static func save(_ keys: [ProcessKey], to defaults: UserDefaults) {
+            guard let data = try? JSONEncoder().encode(keys) else { return }
+            defaults.set(data, forKey: defaultsKey)
+        }
     }
 
     /// Throttles every live member at the strength Tame has always used:
@@ -194,7 +276,7 @@ enum ProcessControl {
     static func tame(
         members: [ProcessKey], fallbackName: String, strength: TameStrength
     ) -> QuitOutcome {
-        apply(to: members, fallbackName: fallbackName, pastTense: "tamed") { pid in
+        let outcome = apply(to: members, fallbackName: fallbackName, pastTense: "tamed") { pid in
             if strength.usesBackgroundScheduling {
                 errno = 0
                 let darwinRes = setpriority(PRIO_DARWIN_PROCESS, id_t(pid), PRIO_DARWIN_BG)
@@ -209,12 +291,16 @@ enum ProcessControl {
             guard niceRes == 0 else { return .failed(String(cString: strerror(niceErr))) }
             return .asked
         }
+        // The record of what Tame itself changed is what lets the
+        // gentler strengths read as tamed later — see isTamed.
+        TameRecord.record(outcome.results.filter { $0.outcome == .asked }.map(\.key))
+        return outcome
     }
 
     /// Restores standard scheduling priority to every live member.
     @discardableResult
     static func untame(members: [ProcessKey], fallbackName: String) -> QuitOutcome {
-        apply(to: members, fallbackName: fallbackName, pastTense: "restored") { pid in
+        let outcome = apply(to: members, fallbackName: fallbackName, pastTense: "restored") { pid in
             errno = 0
             let darwinRes = setpriority(PRIO_DARWIN_PROCESS, id_t(pid), 0)
             let darwinErr = errno
@@ -225,6 +311,8 @@ enum ProcessControl {
             guard niceRes == 0 else { return .failed(String(cString: strerror(niceErr))) }
             return .asked
         }
+        TameRecord.forget(outcome.results.filter { $0.outcome == .asked }.map(\.key))
+        return outcome
     }
 
     /// The one place an action reaches a process.  Per member: the pid must
