@@ -34,26 +34,22 @@ struct ActivityFocusBar: View {
     }
 
     /// The standing explanation, shown while no session runs:  the
-    /// backend's own refusal, in its own words, and what would have
-    /// to change for Prioritize to be offered again.
+    /// backend's own refusal, in its own words.  It is a strip, not
+    /// a card — the panel's height is fixed and the process list
+    /// below has a floor the layout tests enforce, so the standing
+    /// state takes the idle controls' own height class rather than
+    /// a session card's.
     private func unavailableCard(_ reason: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("Prioritize Unavailable")
-                .font(.system(size: 12, weight: .semibold))
-            Text("Prioritize is unavailable on this Mac: \(reason)\u{00A0} It stays off until Hog Hunter has a way to put a change back exactly.")
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "bolt.slash")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            Text("Prioritize unavailable on this Mac: \(reason)")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 0)
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color(nsColor: .controlBackgroundColor))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-        )
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Prioritize unavailable")
     }
