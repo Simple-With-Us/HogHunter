@@ -14,6 +14,8 @@ The default comparison uses the local mirror’s `origin/main` without fetching.
 
 Private `mirror-commits.json` and `github-commits.json` snapshots hold separate evidence.  Check `observed_at`, `state`, `expected` and `qualified` before using them.  A stale, truncated or invalid inventory, failed probe or incomplete branch walk cannot certify a clean lane.  A fully unchecked run leaves the previous snapshot dated as it was.  The CLI prints counts only and exits 2 on partial or unchecked coverage.
 
+For partial comparisons, `unverified_by_stage` counts gaps in the source inventory, repository lookup or individual worktree check.  The private snapshot’s separate `unverified` list names affected lanes only when both labels have a safe format.  A missing comparison never appears as a clean worktree.  The command line and scheduled log omit both lane lists.
+
 | Evidence | Meaning |
 | --- | --- |
 | `on_main` | Main’s history contains the exact commit. |

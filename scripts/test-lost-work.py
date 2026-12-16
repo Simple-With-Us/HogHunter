@@ -463,6 +463,33 @@ class ServerCommitAuditTests(unittest.TestCase):
         self.assertEqual((result['state'], result['expected'], result['qualified'], result['recent']),
                          ('partial', 3, 1, 1))
         self.assertEqual([row['lane'] for row in result['lanes']], ['healthy'])
+        self.assertEqual(result['unverified'], [
+            dict(repo=self.repo.name, lane='moved', stage='worktree'),
+            dict(repo=self.repo.name, lane='invalid', stage='inventory')])
+        self.assertEqual(result['unverified_by_stage'], {'inventory': 1, 'worktree': 1})
+
+    def test_partial_report_keeps_only_safe_labels_private_and_accounts_for_every_gap(self):
+        healthy = self.checkout('ready')
+        missing_repo = 'Absent'
+        rows = [self.row(healthy), self.row(healthy, lane='/private/path'),
+                self.row(healthy, repo=missing_repo, lane='one'),
+                self.row(healthy, repo=missing_repo, lane='two')]
+        report = self.home / 'inventory.json'
+        report.write_text(json.dumps(self.report(*rows)))
+        report.chmod(0o600)
+        state = self.home / 'coverage'
+        state.mkdir(mode=0o700)
+        with patch.object(Path, 'home', return_value=self.home):
+            summary = commit_audit.server_tick(report, state)
+        self.assertEqual(summary['state'], 'partial')
+        self.assertEqual(summary['unverified_by_stage'], {'inventory': 1, 'repository': 2})
+        self.assertNotIn('unverified', summary)
+        self.assertNotIn(missing_repo, json.dumps(summary))
+        snapshot = (state / 'mirror-commits.json').read_text()
+        self.assertNotIn('/private/path', snapshot)
+        self.assertEqual(json.loads(snapshot)['unverified'], [
+            dict(stage='inventory'), dict(repo=missing_repo, lane='one', stage='repository'),
+            dict(repo=missing_repo, lane='two', stage='repository')])
 
     def test_unqualified_inventories_stop_before_git(self):
         lane = self.checkout('inventory')

@@ -169,12 +169,16 @@ class Repository:
 def audit(rows, code_root, lanes_root, *, live=False):
     repos = {}
     records = []
+    gaps = []
     skipped = 0
     for row in rows:
+        # Keep coverage failures separate from commit evidence.  Never copy
+        # raw paths, branch names, exception text or malformed labels.
+        labels = {key: row.get(key) for key in ("repo", "lane")}
+        valid_labels = all(isinstance(s, str) and re.fullmatch(SLUG, s) for s in labels.values())
+        stage = "inventory"
         try:
-            if (row.get("state") != "OK" or row.get("layout") != "seat"
-                    or not all(isinstance(row.get(k), str) and re.fullmatch(SLUG, row[k])
-                               for k in ("repo", "lane"))
+            if (not valid_labels or row.get("state") != "OK" or row.get("layout") != "seat"
                     or not isinstance(row.get("head"), str) or not re.fullmatch("[0-9a-f]{7,40}", row["head"])
                     or not all(type(row.get(k)) is int and row[k] >= 0
                                for k in ("age_seconds", "last_commit_seconds", "dirty_files"))):
@@ -183,22 +187,25 @@ def audit(rows, code_root, lanes_root, *, live=False):
                 skipped += 1
                 continue
             name, lane = row["repo"], row["lane"]
+            stage = "repository"
             if name not in repos:
                 repos[name] = None
                 repos[name] = Repository(code_root / name, live)
             repo = repos[name]
             if repo is None:
-                continue
+                raise ValueError("repository unavailable")
+            stage = "worktree"
             evidence = repo.compare(lanes_root / name / lane, row["head"])
             records.append(dict(evidence, repo=name, lane=lane, dirty_files=row["dirty_files"]))
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, budget.BudgetExceeded):
-            continue
+            gaps.append(dict(labels if valid_labels else {}, stage=stage))
     expected = len(rows) - skipped
     counts = collections.Counter(row["relation"] for row in records)
     state = "checked" if len(records) == expected else "partial" if records else "unchecked"
     result = {"state": state, "expected": expected, "qualified": len(records), "recent": skipped,
               "dirty": sum(r["dirty_files"] > 0 for r in records), "relations": dict(counts),
-              "source": "github" if live else "mirror", "lanes": records}
+              "source": "github" if live else "mirror", "lanes": records,
+              "unverified": gaps, "unverified_by_stage": dict(collections.Counter(g["stage"] for g in gaps))}
     if live:
         result["branch_coverage_unknown"] = sum(r["outside_live_branches"] is None for r in records)
         result["off_main_without_live_branch"] = sum(
@@ -234,4 +241,4 @@ def server_tick(report_path, state_dir, *, live=False):
             _save(target, result)
     finally:
         os.close(directory)
-    return {k: v for k, v in result.items() if k != "lanes"}
+    return {k: v for k, v in result.items() if k not in ("lanes", "unverified")}
