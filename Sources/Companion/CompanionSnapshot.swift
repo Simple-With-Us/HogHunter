@@ -949,6 +949,34 @@ struct CompanionSnapshot: Codable, Equatable {
     /// block.  True says the Mac will listen, not that this link will be
     /// accepted: the routes also need a Tailscale connection.
     var remoteServerControlAllowed: Bool? = nil
+    /// What the Mac's saved Tame strength will do, as data, so the phone's
+    /// Tame confirmation renders its claim from the strength the Mac will
+    /// actually apply.  Nil from an older Mac, and the phone then makes no
+    /// numeric or scheduling-class claim at all.
+    var macTame: CompanionTameSummary? = nil
+
+    /// The technical line for the phone's Tame confirmation, or nil when
+    /// this snapshot does not say what the Mac will apply — an older
+    /// Mac — so the confirmation claims nothing it does not know.
+    var tameConfirmationDetail: String? { macTame?.technicalDetail }
+}
+
+/// The Mac's saved Tame strength, carried as data:  the scheduling
+/// adjustment it asks for, and whether it also moves a process to the
+/// background scheduling class.  The phone renders the confirmation's
+/// technical line from these two facts, in the same form the Mac's own
+/// settings use, so the words cannot drift from the behavior the way a
+/// copied sentence did.
+struct CompanionTameSummary: Codable, Equatable {
+    var adjustment: Int
+    var backgroundScheduling: Bool
+
+    /// The technical line under the confirmation's plain-English lead.
+    var technicalDetail: String {
+        backgroundScheduling
+            ? "CPU scheduling adjustment: +\(adjustment) (lower priority) · macOS background scheduling."
+            : "CPU scheduling adjustment: +\(adjustment) (lower priority)."
+    }
 }
 
 struct CompanionPulse: Codable, Equatable {
