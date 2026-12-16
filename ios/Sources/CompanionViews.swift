@@ -584,22 +584,17 @@ struct DashboardView: View {
     let snapshot: CompanionSnapshot
     @Bindable var model: CompanionModel
 
-    /// What the Tame confirmation says.  The technical line comes
-    /// from the snapshot's own summary of the Mac's saved Tame
-    /// strength — the strength the Mac will actually apply — and
-    /// when an older Mac does not send one, the line is omitted
-    /// entirely:  the confirmation makes no numeric or
-    /// scheduling-class claim it does not know.  The last sentence
-    /// is there because the Mac cannot undo a tame:  its priority
-    /// can be lowered from here, and only a privileged process can
-    /// raise it back.
+    /// What the Tame confirmation says.  It names no strength:  the
+    /// Mac rereads its saved setting when the command arrives, and
+    /// the setting can change between this snapshot and that moment,
+    /// so a named strength would promise behavior the phone cannot
+    /// guarantee (Jet, seq 651).  The shared builder states only
+    /// what is always true — the action uses the Mac's current Tame
+    /// setting, and the Mac cannot raise the priority back.
     private var tameConfirmationText: String {
-        var text = "Lowers CPU priority for \(pendingTameRow?.name ?? "this app") so it does not starve other apps on \(snapshot.hostName)."
-        if let detail = snapshot.tameConfirmationDetail {
-            text += "\u{00A0} \(detail)"
-        }
-        text += "\u{00A0} Hog Hunter cannot raise its priority back afterwards; it stays slowed until it quits."
-        return text
+        CompanionSnapshot.macTameConfirmation(
+            appName: pendingTameRow?.name ?? "this app", hostName: snapshot.hostName
+        )
     }
     /// The screenshot lane's flags keep their old names (HH-212) and land
     /// on the tab that now owns the surface: the Mac's three viewing panes
@@ -1082,7 +1077,7 @@ struct DashboardView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(pendingTameAction == "untame"
-                ? "Restores normal CPU scheduling priority for \(pendingTameRow?.name ?? "this app") on \(snapshot.hostName)."
+                ? "Asks \(snapshot.hostName) to put \(pendingTameRow?.name ?? "this app") back to normal CPU priority.\u{00A0} macOS only lets a privileged process raise a priority back, so Hog Hunter may not be able to restore it — if it cannot, the app stays slowed until it quits, and the result will say what happened."
                 : tameConfirmationText)
         }
         .alert(
