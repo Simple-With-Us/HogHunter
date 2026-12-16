@@ -173,10 +173,26 @@ enum ActivityFocusLiveBackend {
     /// The start answer for a process running with the given
     /// privilege, stated apart from the live reads so a test answers
     /// with production's own derivation.
+    ///
+    /// The derivation is `exactRestore` read over the strength's own
+    /// steps — no second rule.  The first step that cannot be put
+    /// back exactly makes the session unavailable, and that step's
+    /// refusal is the reason the interface shows:  the same words
+    /// the engine would refuse a candidate with.  For the
+    /// unprivileged shipping app the value step already refuses, so
+    /// Prioritize is unavailable at either strength until a
+    /// privileged path exists and is reviewed; the interface says
+    /// so where the action would appear, instead of offering the
+    /// action and refusing at click time.
     static func startAvailability(
         strength: ActivityFocus.Strength, privileged: Bool
     ) -> StartAvailability {
-        .available
+        for step in strength.steps {
+            if case .notReversible(let reason) = exactRestore(step: step, privileged: privileged) {
+                return .unavailable(reason: reason)
+            }
+        }
+        return .available
     }
 
     /// The start answer for this app as it runs.
