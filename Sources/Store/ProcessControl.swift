@@ -115,6 +115,58 @@ enum ProcessControl {
 
     // MARK: - Process Priority & Taming
 
+    /// How far Tame lowers a process, chosen in Settings.
+    ///
+    /// Strong is the behavior Tame has always had — the background
+    /// scheduling class plus the lowest ordinary scheduling value — and
+    /// it is the default, so an owner who never opens the setting tames
+    /// exactly as before.  The strength is read when Tame is used, never
+    /// watched:  changing the setting changes nothing that is already
+    /// running, and takes effect on the next Tame.
+    enum TameStrength: String, CaseIterable {
+        case gentle
+        case moderate
+        case strong
+
+        /// The scheduling value Tame requests for a process.
+        var requestedValue: Int {
+            switch self {
+            case .gentle: return 10
+            case .moderate, .strong: return 20
+            }
+        }
+
+        /// Whether Tame also moves the process to the background
+        /// scheduling class.
+        var usesBackgroundScheduling: Bool { self == .strong }
+
+        /// The plain-English lead:  what Tame does to this app, and
+        /// which way its priority moves.
+        var lead: String {
+            switch self {
+            case .gentle:
+                return "Gentle Tame:  Lowers this app's CPU priority a little so other apps get CPU time first."
+            case .moderate:
+                return "Moderate Tame:  Lowers this app's CPU priority so other apps get CPU time first."
+            case .strong:
+                return "Strong Tame:  Lowers this app's CPU priority the most so other apps get CPU time first."
+            }
+        }
+
+        /// The technical line under the lead, from the values the tame
+        /// path actually requests.
+        var technicalDetail: String {
+            switch self {
+            case .gentle:
+                return "CPU scheduling adjustment: +10 (lower priority)."
+            case .moderate:
+                return "CPU scheduling adjustment: +20 (lower priority)."
+            case .strong:
+                return "CPU scheduling adjustment: +20 (lower priority) · macOS background scheduling."
+            }
+        }
+    }
+
     /// Checks whether a process is running with background scheduling / nice priority.
     static func isTamed(pid: pid_t) -> Bool {
         guard pid > 1 else { return false }
@@ -125,19 +177,35 @@ enum ProcessControl {
         return darwinBg == 1
     }
 
-    /// Throttles every live member to background QoS and nice level 20.
-    /// Both calls must land: a nice change without the matching background
-    /// scheduling class would report success for a half-tamed process.
+    /// Throttles every live member at the strength Tame has always used:
+    /// the background scheduling class and nice level 20.
     @discardableResult
     static func tame(members: [ProcessKey], fallbackName: String) -> QuitOutcome {
+        tame(members: members, fallbackName: fallbackName, strength: .strong)
+    }
+
+    /// Throttles every live member to the given strength.
+    ///
+    /// At Strong both calls must land: a nice change without the matching
+    /// background scheduling class would report success for a half-tamed
+    /// process.  The gentler strengths ask for the scheduling value only
+    /// and leave the process's scheduling class as it was found.
+    @discardableResult
+    static func tame(
+        members: [ProcessKey], fallbackName: String, strength: TameStrength
+    ) -> QuitOutcome {
         apply(to: members, fallbackName: fallbackName, pastTense: "tamed") { pid in
+            if strength.usesBackgroundScheduling {
+                errno = 0
+                let darwinRes = setpriority(PRIO_DARWIN_PROCESS, id_t(pid), PRIO_DARWIN_BG)
+                let darwinErr = errno
+                guard darwinRes == 0 else {
+                    return .failed(String(cString: strerror(darwinErr)))
+                }
+            }
             errno = 0
-            let darwinRes = setpriority(PRIO_DARWIN_PROCESS, id_t(pid), PRIO_DARWIN_BG)
-            let darwinErr = errno
-            errno = 0
-            let niceRes = setpriority(PRIO_PROCESS, id_t(pid), 20)
+            let niceRes = setpriority(PRIO_PROCESS, id_t(pid), Int32(strength.requestedValue))
             let niceErr = errno
-            guard darwinRes == 0 else { return .failed(String(cString: strerror(darwinErr))) }
             guard niceRes == 0 else { return .failed(String(cString: strerror(niceErr))) }
             return .asked
         }
@@ -241,6 +309,15 @@ enum ProcessControl {
         }
         return result == 0 ? info.ri_proc_start_abstime : nil
     }
+
+    /// The owner of a live process, or nil when it cannot be read.  The
+    /// same read `apply` re-checks before acting, shared with the Focus
+    /// backend so both prove identity the same way.
+    static func ownerUID(_ pid: pid_t) -> uid_t? { currentUid(pid) }
+
+    /// The name the kernel reports for a live process, or nil when it
+    /// cannot be read.
+    static func liveName(_ pid: pid_t) -> String? { currentName(pid) }
 
     private static func currentUid(_ pid: pid_t) -> uid_t? {
         var info = proc_bsdinfo()

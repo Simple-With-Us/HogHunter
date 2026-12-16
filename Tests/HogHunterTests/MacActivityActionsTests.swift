@@ -72,16 +72,17 @@ final class MacActivityActionsTests: XCTestCase {
 
     func testOrdinaryRowOffersQuitForceQuitTameAndSample() throws {
         let row = row(keys: [try spawnSleeper()], canQuit: true, canTame: true)
-        XCTAssertEqual(row.allowedActions, ["quit", "force-quit", "tame", "sample"])
+        XCTAssertEqual(row.allowedActions, ["quit", "force-quit", "tame", "prioritize", "sample"])
         XCTAssertTrue(row.can(action: "quit"))
         XCTAssertTrue(row.can(action: "force-quit"))
+        XCTAssertTrue(row.can(action: "prioritize"))
         XCTAssertFalse(row.can(action: "untame"))
         XCTAssertNil(row.protectionReason)
     }
 
     func testTamedRowOffersRestorePriorityInsteadOfTame() throws {
         let row = row(keys: [try spawnSleeper()], canQuit: true, isTamed: true, canTame: true)
-        XCTAssertEqual(row.allowedActions, ["quit", "force-quit", "untame", "sample"])
+        XCTAssertEqual(row.allowedActions, ["quit", "force-quit", "untame", "prioritize", "sample"])
         XCTAssertFalse(row.can(action: "tame"))
         XCTAssertTrue(row.can(action: "untame"))
     }
@@ -136,6 +137,6 @@ final class MacActivityActionsTests: XCTestCase {
     func testGroupedRowWithNoSampleableMemberOffersNoSample() {
         let row = row(keys: [liveKey(getpid()), liveKey(1)], canQuit: true, canTame: true)
         XCTAssertFalse(row.canSample)
-        XCTAssertEqual(row.allowedActions, ["quit", "force-quit", "tame"])
+        XCTAssertEqual(row.allowedActions, ["quit", "force-quit", "tame", "prioritize"])
     }
 }
