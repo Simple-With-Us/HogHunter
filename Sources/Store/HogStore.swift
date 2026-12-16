@@ -1510,6 +1510,31 @@ final class HogStore: ObservableObject {
         ActivityFocusSettings.load(from: defaults).tameStrength
     }
 
+    /// The Tame strength as the companion protocol carries it:  the
+    /// adjustment and the class flag as data, from the same saved
+    /// strength the Mac's tame handler applies, so a phone's
+    /// confirmation promises only what this Mac will do.
+    nonisolated static func companionTameSummary(
+        for strength: ProcessControl.TameStrength
+    ) -> CompanionTameSummary {
+        CompanionTameSummary(
+            adjustment: strength.requestedValue,
+            backgroundScheduling: strength.usesBackgroundScheduling
+        )
+    }
+
+    /// Whether Prioritize can start on this Mac, from the live
+    /// backend's own reversibility derivation at the saved strength —
+    /// never a stored flag.  The interface reads this where the
+    /// action would appear, so an unavailable Prioritize is shown as
+    /// unavailable, with the derivation's reason, instead of being
+    /// offered and refused at click time.
+    var focusStartAvailability: ActivityFocusLiveBackend.StartAvailability {
+        ActivityFocusLiveBackend.startAvailability(
+            strength: ActivityFocusSettings.load(from: defaults).prioritizeStrength
+        )
+    }
+
     /// Prioritizes this row's app:  eligible competing processes are
     /// lowered through the Focus engine, for this one target only.  The
     /// row's own processes are never changed — Prioritize gives the
@@ -1523,6 +1548,12 @@ final class HogStore: ObservableObject {
             return
         }
         let settings = ActivityFocusSettings.load(from: defaults)
+        if case .unavailable(let reason) = ActivityFocusLiveBackend.startAvailability(
+            strength: settings.prioritizeStrength
+        ) {
+            lastError = "Prioritize is unavailable: \(reason)"
+            return
+        }
         let target = ActivityFocus.Identity(
             pid: primary.pid, startTime: primary.startTime, uid: targetSample.uid
         )
@@ -2644,7 +2675,7 @@ final class HogStore: ObservableObject {
             switch result.outcome {
             case .changed: return "changed"
             case .blocked: return "blocked"
-            case .failed: return "failed"
+            case .failed, .partial: return "failed"
             case .asked, .forced: continue
             }
         }
@@ -3314,6 +3345,9 @@ final class HogStore: ObservableObject {
         let actionIssues = CompanionServerStatusBuilder.issues(evaluated, allowed: .init(quit: allowRemoteQuit, clean: allowRemoteClean, refresh: allowRemoteServerStatus))
         let hasActions = actionIssues.contains { $0.action != nil }
         var plain = snapshot
+        // The phone's Tame confirmation renders its claim from the
+        // strength this Mac will actually apply.
+        plain.macTame = Self.companionTameSummary(for: currentTameStrength)
         if plain.storage != nil {
             plain.storage?.tempFileMinimumHours = remoteTempPolicy().minimumUntouchedHours
             if let cleanable = standardCleanableForPhone(now: now) {
