@@ -63,6 +63,35 @@ final class ProcessIdentityTests: XCTestCase {
         XCTAssertTrue(ProcessControl.isTamed(key))
     }
 
+    /// A restore this app cannot make must be refused in plain
+    /// words — what macOS refused and what it means for the process —
+    /// never as the raw system error, and the record of the tame must
+    /// survive the refusal so the state stays tracked and the row
+    /// keeps offering the restore with its explanation.
+    func testUntameOfAGentleTameReportsTheRestoreRefusalPlainly() throws {
+        let key = try spawnSleeper()
+        _ = ProcessControl.tame(members: [key], fallbackName: "sleep", strength: .gentle)
+        XCTAssertEqual(nice(key), 10)
+
+        let restored = ProcessControl.untame(members: [key], fallbackName: "sleep")
+
+        XCTAssertEqual(restored.actedOn, 0)
+        let message = try XCTUnwrap(restored.message)
+        XCTAssertTrue(
+            message.contains("only a privileged process can"),
+            "the refusal must be explained in plain words, got: \(message)"
+        )
+        XCTAssertFalse(
+            message.contains("Operation not permitted"),
+            "the raw system error is not an explanation: \(message)"
+        )
+        XCTAssertEqual(nice(key), 10, "a refused restore changes nothing")
+        XCTAssertTrue(
+            ProcessControl.TameRecord.contains(key),
+            "the record survives a refused restore"
+        )
+    }
+
     /// The record must not widen the read:  a process lowered to the
     /// same value by something other than Tame is not Tame's to
     /// restore, and does not read as tamed.
@@ -357,5 +386,38 @@ final class CompanionProcessRoutingTests: XCTestCase {
         _ = CompanionHTTP.response(request: request, body: Data(), token: code, quitHandler: { req, _ in seen = req; return (200, Data()) }, deviceAuthenticator: { $0 == device })
         XCTAssertEqual(seen?.rowId, id)
         XCTAssertEqual(seen?.pid, 7)
+    }
+}
+
+/// Whether Tame can put back what it changes, answered by the same
+/// derivation production uses — the pattern the Focus backend's
+/// exactRestore set:  a double answers with the derivation itself, so
+/// the answer tested is the answer the shipping app gives.
+final class TameRestoreAvailabilityTests: XCTestCase {
+    /// Putting a scheduling value back means lowering it, and the
+    /// kernel refuses that to any caller that is not the superuser —
+    /// the owner included.  An unprivileged app can tame and can
+    /// never restore the value; the derivation must say so, because
+    /// everything built on it (the record, the restore's report) is
+    /// only honest if it does.
+    func testTheSchedulingValueRestoreNeedsPrivilege() {
+        XCTAssertFalse(
+            ProcessControl.restoreAvailability(step: .schedulingValue, privileged: false)
+        )
+        XCTAssertTrue(
+            ProcessControl.restoreAvailability(step: .schedulingValue, privileged: true)
+        )
+    }
+
+    /// The background class is a different shape:  its setter checks
+    /// ownership only, in both directions, so the app that set the
+    /// class on its owner's process can also clear it.
+    func testTheBackgroundClassRestoreIsAvailableToTheOwner() {
+        XCTAssertTrue(
+            ProcessControl.restoreAvailability(step: .backgroundClass, privileged: false)
+        )
+        XCTAssertTrue(
+            ProcessControl.restoreAvailability(step: .backgroundClass, privileged: true)
+        )
     }
 }
