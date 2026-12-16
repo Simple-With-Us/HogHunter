@@ -12,7 +12,11 @@ import SwiftUI
 /// report — including any change that could not be put back, in plain
 /// words — until the owner dismisses it.
 ///
-/// With no session and no report the strip is not there at all.
+/// With no session and no report the strip is not there at all —
+/// unless Prioritize cannot start on this Mac at all, in which case
+/// the strip carries that standing fact and its reason, so the
+/// feature's absence is explained where it would have appeared
+/// rather than discovered at click time.
 struct ActivityFocusBar: View {
     @ObservedObject var store: HogStore
     @ObservedObject var session: ActivityFocusSession
@@ -24,7 +28,34 @@ struct ActivityFocusBar: View {
             sessionCard(active)
         } else if !reportLines.isEmpty || session.endNote != nil || store.focusLaunchNote != nil {
             reportCard
+        } else if case .unavailable(let reason) = store.focusStartAvailability {
+            unavailableCard(reason)
         }
+    }
+
+    /// The standing explanation, shown while no session runs:  the
+    /// backend's own refusal, in its own words, and what would have
+    /// to change for Prioritize to be offered again.
+    private func unavailableCard(_ reason: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Prioritize Unavailable")
+                .font(.system(size: 12, weight: .semibold))
+            Text("Prioritize is unavailable on this Mac: \(reason)\u{00A0} It stays off until Hog Hunter has a way to put a change back exactly.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Prioritize unavailable")
     }
 
     private func sessionCard(_ active: ActivityFocusSession.Active) -> some View {
