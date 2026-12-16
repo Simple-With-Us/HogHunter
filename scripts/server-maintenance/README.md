@@ -1,6 +1,16 @@
 # Server Maintenance
 
-Source-managed, on-demand root tool and compatibility entry point for the existing cron schedules.  Default invocation is `scheduled`.  It measures the root filesystem and skips before cache or Docker inventory when usage is below 80% and available space is at least 25 GiB.  Swap usage never triggers disk deletion.
+Source-managed, on-demand root tool and compatibility entry point for the existing cron schedules.  Default invocation is `scheduled`.  Either root or the separately mounted fleet volume triggers inventory at 80% used or at most 25 GiB available.  Usage divides allocated blocks by allocated plus user-available blocks, the same basis as `df`, rounded to two decimals.  Each reading reports `reserved_bytes` separately.  Swap usage never triggers disk deletion.
+
+## Lane Dependency Coverage
+
+The existing scheduler visits one of seven groups each day, reassigning lanes between weekly cycles to avoid the same large trees always sharing a budget.  The result records the group and cycle.  The 300,000-entry cap applies to each inventory.  A truncated inventory cannot authorize cleanup.  An explicit scan or run retains whole-fleet scope unless a manual operator selects exactly one linked lane.
+
+```sh
+sudo -n /usr/local/sbin/hoghunter-maintain scan --manual --strategy fleet-lane-deps --lane Repo/lane-name
+```
+
+The selector accepts two plain names and is unavailable to scheduled runs or other strategies.  Git checks run with the verified checkout owner’s UID, primary group and fleet access after validating both sides of the worktree registration.  The parent retains its system-wide open-file and cwd checks.  A Git refusal preserves the tree.  A directory that remains after some files were unlinked is reported as partial.
 
 ## Invocation
 

@@ -5,9 +5,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import grp
+import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import selectors
 import signal
@@ -96,6 +99,8 @@ LANE_DEPS_NAMES = frozenset(("node_modules", ".next", ".turbo", "dist", "build",
                              ".venv", ".pytest_cache"))
 LANE_DEPS_IGNORED_ONLY_NAMES = frozenset(("dist", "build"))
 LANE_DEPS_WALK_LIMIT = 300000
+LANE_DEPS_SHARDS = 7
+LANE_SELECTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 LANE_DEPS_SKIP_OUTER_DIRS = frozenset(("test", "tests", "__tests__", "docs", ".build", "Fixtures"))
 SCRATCH_PRESERVE_DIRS = frozenset((".git", "node_modules", "bin", "bin-shim", "node26bin"))
 SCRATCH_PRESERVE_SUFFIXES = (
@@ -197,10 +202,19 @@ class Maintenance:
         if self.monotonic() >= self.deadline:
             raise StopWork("work budget exhausted")
 
+    @staticmethod
+    def usage(s):
+        """Use df's denominator so reserved blocks cannot mask user-space pressure."""
+        used = s.f_blocks - s.f_bfree
+        available = max(0, s.f_bavail)
+        if used < 0 or used + available <= 0 or s.f_frsize <= 0 or available > s.f_bfree:
+            raise ValueError("invalid filesystem capacity")
+        return {"free_bytes": available * s.f_frsize, "total_bytes": s.f_blocks * s.f_frsize,
+                "reserved_bytes": (s.f_bfree - available) * s.f_frsize,
+                "used_percent": round(100 * used / (used + available), 2)}
+
     def measure_disk(self):
-        s = os.statvfs(self.root)
-        return {"free_bytes": s.f_bavail * s.f_frsize, "total_bytes": s.f_blocks * s.f_frsize,
-                "used_percent": round(100 * (s.f_blocks - s.f_bfree) / s.f_blocks, 2)}
+        return self.usage(os.statvfs(self.root))
 
     @staticmethod
     def resolved(path):
@@ -271,17 +285,21 @@ class Maintenance:
             s = os.statvfs(self.resolved(mount))
         except OSError:
             return None
-        return {"mount": "/mnt/fleet-extra", "device": device,
-                "free_bytes": s.f_bavail * s.f_frsize, "total_bytes": s.f_blocks * s.f_frsize,
-                "used_percent": round(100 * (s.f_blocks - s.f_bfree) / s.f_blocks, 2)}
+        return {"mount": "/mnt/fleet-extra", "device": device, **self.usage(s)}
 
-    def command(self, argv):
+    def command(self, argv, *, identity=None):
         """Own the process group; cap output and kill/reap on timeout/cancellation."""
         self.check()
         end = min(self.deadline, self.monotonic() + 20)
+        child_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C"}
+        credentials = {}
+        if identity is not None:
+            uid, gid, groups = identity
+            child_env.update(HOME="/nonexistent", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
+                             GIT_LITERAL_PATHSPECS="1", GIT_OPTIONAL_LOCKS="0")
+            credentials.update(user=uid, group=gid, extra_groups=groups)
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                start_new_session=True, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
-                                                           "HOME": "/root", "LC_ALL": "C"})
+                                start_new_session=True, env=child_env, **credentials)
         out = bytearray()
         try:
             with selectors.DefaultSelector() as selector:
@@ -843,14 +861,72 @@ class Maintenance:
                     return None
         return total
 
+    @staticmethod
+    def lane_git_identity():
+        try:
+            account = pwd.getpwnam("jay")
+            fleet_gid = grp.getgrnam("fleet").gr_gid
+            if (account.pw_uid == 0 or account.pw_gid == 0 or fleet_gid == 0
+                    or fleet_gid not in os.getgrouplist(account.pw_name, account.pw_gid)):
+                raise ValueError("unexpected fleet lane owner")
+        except (KeyError, OSError, ValueError) as exc:
+            raise StopWork("fleet lane Git owner unavailable") from exc
+        return account.pw_uid, account.pw_gid, [fleet_gid]
+
+    @staticmethod
+    def lane_git_marker(path, uid):
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_nlink != 1:
+                raise ValueError("unexpected linked worktree marker")
+            return handle.read(4097)
+
+    def lane_git_binding(self, lane_path, uid):
+        """Admit only reciprocal, owner-bound worktrees of the matching integration repo."""
+        root = self.path(LANE_DEPS_ROOT)
+        try:
+            repo, lane = lane_path.relative_to(root).parts
+            if not LANE_SELECTOR.fullmatch(f"{repo}/{lane}"):
+                return False
+            marker = lane_path / ".git"
+            raw = self.lane_git_marker(marker, uid)
+            prefix = b"gitdir: "
+            if not raw.startswith(prefix) or not raw.endswith(b"\n") or len(raw) > 4096:
+                return False
+            worktree = Path(os.fsdecode(raw[len(prefix):-1]))
+            common = self.path(f"/mnt/fleet-extra/Code/{repo}/.git")
+            if (worktree.parent != common / "worktrees"
+                    or not LANE_SELECTOR.fullmatch(f"{repo}/{worktree.name}")):
+                return False
+            if lane_path.resolve(strict=True) != lane_path or worktree.resolve(strict=True) != worktree:
+                return False
+            for directory in (lane_path, worktree):
+                info = directory.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+                    return False
+            common_info = common.lstat()
+            if not stat.S_ISDIR(common_info.st_mode) or common_info.st_uid not in (0, uid):
+                return False
+            return (self.lane_git_marker(worktree / "gitdir", uid) == os.fsencode(marker) + b"\n"
+                    and self.lane_git_marker(worktree / "commondir", uid) == b"../..\n")
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def lane_git_probe(self, lane_path, target_path, *args):
+        try:
+            relative = str(Path(target_path).relative_to(lane_path))
+        except ValueError:
+            return 128, ""
+        identity = self.lane_git_identity()
+        if not self.lane_git_binding(lane_path, identity[0]):
+            return 128, ""
+        return self.runner(["/usr/bin/git", "-c", "core.fsmonitor=false", "-C", str(lane_path),
+                            *args, "--", relative], identity=identity)
+
     def has_tracked_files(self, lane_path, target_path):
         """Return True (fail closed) if git tracks any file under target_path or if git fails."""
         try:
-            rel = str(Path(target_path).relative_to(lane_path))
-        except ValueError:
-            return True
-        try:
-            code, out = self.runner(["/usr/bin/git", "-C", str(lane_path), "ls-files", "-z", "--", rel])
+            code, out = self.lane_git_probe(lane_path, target_path, "ls-files", "-z")
         except StopWork as exc:
             if str(exc) == "subprocess output limit":
                 return True
@@ -860,11 +936,7 @@ class Maintenance:
     def is_git_ignored(self, lane_path, target_path):
         """Return True only when git check-ignore confirms target_path is ignored."""
         try:
-            rel = str(Path(target_path).relative_to(lane_path))
-        except ValueError:
-            return False
-        try:
-            code, _ = self.runner(["/usr/bin/git", "-C", str(lane_path), "check-ignore", "-q", "--", rel])
+            code, _ = self.lane_git_probe(lane_path, target_path, "check-ignore", "-q")
         except StopWork:
             return False
         return code == 0
@@ -878,13 +950,24 @@ class Maintenance:
         if target.name in LANE_DEPS_IGNORED_ONLY_NAMES:
             return not self.is_git_ignored(lane_path, target)
         return False
-    def lane_deps_candidates(self):
+    @staticmethod
+    def lane_dep_shard(selector, cycle):
+        # A new assignment each cycle avoids permanently colliding large lanes.
+        return hashlib.sha256(os.fsencode(f"{cycle}/{selector}")).digest()[0] % LANE_DEPS_SHARDS
+
+    def lane_deps_candidates(self, lane_scope=None, partition=None):
         """Find idle regenerable dependency/build dirs inside linked worktrees
         under a single aggregate visit budget (LANE_DEPS_WALK_LIMIT)."""
         self.lane_dep_tree_sizes = {}
         self.lane_deps_truncated = False
         budget = {"visited": 0, "truncated": False}
         root = self.path(LANE_DEPS_ROOT)
+        scoped_repo = None
+        if lane_scope is not None:
+            scoped_repo, _ = lane_scope.split("/", 1)
+            path = root / lane_scope
+            if not self.lane_git_binding(path, self.lane_git_identity()[0]):
+                raise ValueError("selected lane is not an owner-bound linked worktree")
         if not root.exists() or root.is_symlink() or self.protected(root):
             return []
         intended = self.intended_device(LANE_DEPS_ROOT)
@@ -907,6 +990,8 @@ class Maintenance:
                 break
             if repo_entry.name.startswith((".", "_")) or repo_entry.is_symlink() or not repo_entry.is_dir(follow_symlinks=False):
                 continue
+            if scoped_repo is not None and repo_entry.name != scoped_repo:
+                continue
             try:
                 lanes = sorted(os.scandir(repo_entry.path), key=lambda e: e.name)
             except OSError:
@@ -917,6 +1002,13 @@ class Maintenance:
                     break
                 if lane_entry.is_symlink() or not lane_entry.is_dir(follow_symlinks=False):
                     continue
+                selector = f"{repo_entry.name}/{lane_entry.name}"
+                if lane_scope is not None and selector != lane_scope:
+                    continue
+                if partition is not None:
+                    cycle, shard = partition
+                    if self.lane_dep_shard(selector, cycle) != shard:
+                        continue
                 lane_path = Path(lane_entry.path)
                 git_marker = lane_path / ".git"
                 try:
@@ -1088,6 +1180,7 @@ class Maintenance:
                         continue
                     os.unlink(Path(path).name, dir_fd=fd)
                     entries_removed += 1
+                    self.lane_deps_touched = True
                     if not is_link and now.st_nlink == 1:
                         self.credit_removed_bytes(now.st_dev, now.st_size)
                 finally:
@@ -1102,6 +1195,8 @@ class Maintenance:
                 try:
                     try:
                         os.rmdir(Path(path).name, dir_fd=fd)
+                        entries_removed += 1
+                        self.lane_deps_touched = True
                     except OSError:
                         pass
                 finally:
@@ -1109,6 +1204,8 @@ class Maintenance:
             try:
                 fd = os.open(tree.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             except OSError:
+                if entries_removed:
+                    self.lane_deps_partial = True
                 continue
             try:
                 try:
@@ -1117,7 +1214,8 @@ class Maintenance:
                     if progress is not None:
                         progress(removed)
                 except OSError:
-                    pass
+                    if entries_removed:
+                        self.lane_deps_partial = True
             finally:
                 os.close(fd)
         return removed
@@ -1743,7 +1841,7 @@ class Maintenance:
         op.unlink()
         self.lock.rmdir()
 
-    def execute(self, mode="scheduled", strategies=("package-cache", "rotated-logs", "docker-build-cache", "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived", "agent-tmp-dirs", "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps"), confirm=False, dry_run=False, manual=False):
+    def execute(self, mode="scheduled", strategies=("package-cache", "rotated-logs", "docker-build-cache", "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived", "agent-tmp-dirs", "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps"), confirm=False, dry_run=False, manual=False, lane_scope=None):
         started = self.monotonic()
         before = self.disk()
         result = {"schema_version": VERSION, "tool": "hoghunter-server-maintenance", "mode": mode,
@@ -1766,8 +1864,14 @@ class Maintenance:
                     or type(manual) is not bool or (manual and mode == "scheduled")):
                 raise ValueError("unknown mode or strategy")
             requested_strategies = tuple(strategies)
+            if lane_scope is not None and (not isinstance(lane_scope, str) or not LANE_SELECTOR.fullmatch(lane_scope)
+                                           or not manual or requested_strategies != ("fleet-lane-deps",)):
+                raise ValueError("a lane selector requires manual fleet-lane-deps")
+            lane_partition = (divmod(int(self.clock() // 86400), LANE_DEPS_SHARDS)
+                              if mode == "scheduled" else None)
             self.removed_file_bytes = 0
             self.removed_file_bytes_by_filesystem = {}
+            self.lane_deps_touched = False
             self.filesystem_mismatches = []
             self._mismatch_keys = set()
             result["started_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
@@ -1777,18 +1881,18 @@ class Maintenance:
             if mode == "run" and not confirm and not dry_run:
                 raise ValueError("explicit run requires --confirm")
             pressure = (before["used_percent"] >= PRESSURE_USED_PERCENT
-                        or before["free_bytes"] < PRESSURE_FREE_BYTES)
+                        or before["free_bytes"] <= PRESSURE_FREE_BYTES)
             extra = self.measure_fleet_extra()
             if extra is not None:
                 extra_pressure = (extra["used_percent"] >= PRESSURE_USED_PERCENT
-                                  or extra["free_bytes"] < PRESSURE_FREE_BYTES)
+                                  or extra["free_bytes"] <= PRESSURE_FREE_BYTES)
                 result["fleet_extra"] = extra
                 result["fleet_extra_pressure"] = extra_pressure
                 pressure = pressure or extra_pressure
             result["pressure"] = pressure
             if not pressure and not manual:
                 healthy_skip = True
-                result["reason"] = "healthy root filesystem; no cleanup inventory needed"
+                result["reason"] = "measured filesystems healthy; no cleanup inventory needed"
                 return result
             if mutating:
                 if self.protected(self.lock.parent):
@@ -1822,7 +1926,15 @@ class Maintenance:
                     elif strategy == "fleet-scratch":
                         candidates = self.scratch_candidates()
                     elif strategy == "fleet-lane-deps":
-                        candidates = self.lane_deps_candidates()
+                        if lane_scope is not None:
+                            item["scope"] = {"kind": "lane", "lane": lane_scope}
+                        elif lane_partition is not None:
+                            cycle, shard = lane_partition
+                            item["scope"] = {"kind": "utc-day-shard", "cycle": cycle,
+                                             "index": shard, "count": LANE_DEPS_SHARDS}
+                        else:
+                            item["scope"] = {"kind": "fleet"}
+                        candidates = self.lane_deps_candidates(lane_scope, lane_partition)
                     else:
                         candidates = self.docker_candidates(strategy)
                     truncated = (strategy == "fleet-lane-deps" and getattr(self, "lane_deps_truncated", False))
@@ -1889,8 +2001,11 @@ class Maintenance:
                         item["removed_count"] = self.remove_dir_trees(strategy, candidates,
                             progress=lambda count: item.update(removed_count=count))
                     elif strategy == "fleet-lane-deps":
+                        self.lane_deps_partial = False
                         item["removed_count"] = self.remove_lane_deps(candidates,
                             progress=lambda count: item.update(removed_count=count))
+                        if self.lane_deps_partial:
+                            item.update(status="partial", reason="files removed but a dependency directory remains")
                         if getattr(self, "lane_deps_truncated", False):
                             if item["removed_count"] == 0:
                                 result["candidate_count"] -= len(candidates)
@@ -1921,7 +2036,8 @@ class Maintenance:
                     if item["status"] != "partial":
                         item.update(status="ran" if item["removed_count"] or item["attempted_count"] else "skipped", reason="completed bounded eligible work")
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
-                    item.update(status="failed", reason=type(exc).__name__)
+                    touched = strategy == "fleet-lane-deps" and (self.lane_deps_touched or item["removed_count"])
+                    item.update(status="partial" if touched else "failed", reason=type(exc).__name__)
                 finally:
                     # Mismatch evidence recorded before an inventory
                     # exception (a walk or directory limit, an OSError)
@@ -2025,18 +2141,22 @@ def main():
     parser.add_argument("--confirm", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--manual", action="store_true", help="explicit scan/plan/run even without disk pressure")
+    parser.add_argument("--lane", metavar="REPO/LANE", help="scope a manual fleet-lane-deps operation")
     args = parser.parse_args()
     if args.mode == "run" and not args.strategy:
         parser.error("run requires one or more --strategy values")
     if args.manual and args.mode == "scheduled":
         parser.error("--manual is only accepted for scan, plan or run")
+    if args.lane is not None and (not args.manual or args.strategy != ["fleet-lane-deps"]
+                                  or not LANE_SELECTOR.fullmatch(args.lane)):
+        parser.error("--lane requires --manual --strategy fleet-lane-deps and a REPO/LANE selector")
     tool = Maintenance()
     for signum in (signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, lambda *_: setattr(tool, "cancelled", True))
     if os.geteuid() != 0:
         parser.error("requires root")
     defaults = tuple(s for s in STRATEGIES if s != "docker-images")
-    result = tool.execute(args.mode, args.strategy or defaults, args.confirm, args.dry_run, args.manual)
+    result = tool.execute(args.mode, args.strategy or defaults, args.confirm, args.dry_run, args.manual, args.lane)
     print(json.dumps(result, separators=(",", ":")))
     return 0 if result["status"] in ("ran", "skipped", "planned") else 1
 
