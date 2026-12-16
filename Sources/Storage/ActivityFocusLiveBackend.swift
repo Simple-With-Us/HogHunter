@@ -161,6 +161,31 @@ enum ActivityFocusLiveBackend {
         }
     }
 
+    /// Whether a Prioritize session could start at all:  every step
+    /// the strength writes must be exactly restorable by this app, or
+    /// the session is refused before it begins rather than at the
+    /// first candidate.
+    enum StartAvailability: Equatable {
+        case available
+        case unavailable(reason: String)
+    }
+
+    /// The start answer for a process running with the given
+    /// privilege, stated apart from the live reads so a test answers
+    /// with production's own derivation.
+    static func startAvailability(
+        strength: ActivityFocus.Strength, privileged: Bool
+    ) -> StartAvailability {
+        .available
+    }
+
+    /// The start answer for this app as it runs.
+    static func startAvailability(
+        strength: ActivityFocus.Strength
+    ) -> StartAvailability {
+        startAvailability(strength: strength, privileged: geteuid() == 0)
+    }
+
     /// Whether the exact restore of one step is available to a process
     /// running with the given privilege, for an identity the check
     /// above has already matched and the block rules have already
