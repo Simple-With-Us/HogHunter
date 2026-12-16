@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from vacuum import commit_audit
 from vacuum import lost_work as lw
 
 
@@ -278,6 +279,277 @@ class LostWorkTests(unittest.TestCase):
                                    suppress=['org/repo:lane-one'])[1], [])
         self.assertEqual(len(lw.record(self.root, 104 + lw.BANNER_EVIDENCE_SECONDS, args(), revision='fixture', known=self.known, banners=True,
                                        suppress=['org/repo:lane-one'])[1]), 1)
+
+
+class ServerCommitAuditTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.code = self.home / 'Code'
+        self.lanes = self.home / 'apps' / 'lanes'
+        self.repo = self.code / 'FixtureRepo'
+        self.repo.mkdir(parents=True)
+        (self.lanes / self.repo.name).mkdir(parents=True)
+        self.git_env = {
+            'HOME': str(self.home),
+            'PATH': os.defpath,
+            'GIT_CONFIG_NOSYSTEM': '1',
+            'GIT_CONFIG_GLOBAL': os.devnull,
+            'GIT_AUTHOR_NAME': 'Fixture',
+            'GIT_AUTHOR_EMAIL': 'fixture@example.invalid',
+            'GIT_COMMITTER_NAME': 'Fixture',
+            'GIT_COMMITTER_EMAIL': 'fixture@example.invalid',
+        }
+        self.git(self.repo, 'init', '-b', 'main')
+        self.git(self.repo, 'remote', 'add', 'origin',
+                 'https://github.com/Simple-With-Us/FixtureRepo.git')
+        self.base = self.commit(self.repo, 'base')
+        self.mirror_main()
+
+    def git(self, path, *args, check=True):
+        return subprocess.run(
+            ['/usr/bin/git', '-C', str(path), *args], env=self.git_env, text=True,
+            capture_output=True, check=check, timeout=5,
+        )
+
+    def commit(self, path, text):
+        (path / 'private-file.txt').write_text(text)
+        self.git(path, 'add', 'private-file.txt')
+        self.git(path, 'commit', '-m', text)
+        return self.git(path, 'rev-parse', 'HEAD').stdout.strip()
+
+    def mirror_main(self):
+        head = self.git(self.repo, 'rev-parse', 'main').stdout.strip()
+        self.git(self.repo, 'update-ref', 'refs/remotes/origin/main', head)
+        return head
+
+    def checkout(self, name):
+        path = self.lanes / self.repo.name / name
+        self.git(self.repo, 'worktree', 'add', '-b', 'private-' + name, str(path), self.base)
+        return path
+
+    def row(self, path, **changes):
+        row = dict(repo=self.repo.name, lane=path.name, host='server', path=None,
+                   state='OK', layout='seat', age_seconds=commit_audit.AGE,
+                   last_commit_seconds=commit_audit.AGE, dirty_files=0,
+                   head=self.git(path, 'rev-parse', 'HEAD').stdout.strip()[:12])
+        return dict(row, **changes)
+
+    def report(self, *rows, at=None, **changes):
+        stamp = datetime.fromtimestamp(time.time() if at is None else at, timezone.utc)
+        report = dict(tool='fleet-server-lanes', host='server', schemaVersion=1,
+                      generatedAt=stamp.strftime('%Y-%m-%dT%H:%M:%SZ'),
+                      truncated=False, totalLanes=len(rows), lanes=dict(state='OK', items=list(rows)))
+        return dict(report, **changes)
+
+    def audit(self, *rows, live=False):
+        return commit_audit.audit(rows, self.code, self.lanes, live=live)
+
+    def relay_result(self, page, more, *branches):
+        payload = dict(page=page, has_more=more, branches=[
+            dict(name=name, sha=sha) for name, sha in branches
+        ])
+        return SimpleNamespace(returncode=0, stdout=json.dumps({'structured': payload}).encode())
+
+    def relay(self, responses):
+        run_process = commit_audit.budget.run_process
+        requests = []
+        def dispatch(argv, **kwargs):
+            if argv[1:3] != ['call', 'gr_wf_branches']:
+                return run_process(argv, **kwargs)
+            requests.append(json.loads(argv[-2]))
+            return next(responses)
+        return requests, patch.object(commit_audit.budget, 'run_process', side_effect=dispatch)
+
+    def test_reachable_and_unpushed_without_upstream(self):
+        old_main = self.checkout('reachable')
+        private_lane = self.checkout('unpublished')
+        private_head = self.commit(private_lane, 'private change')
+        self.assertNotEqual(self.git(private_lane, 'rev-parse', '@{upstream}', check=False).returncode, 0)
+        main_head = self.commit(self.repo, 'main advanced')
+        self.assertEqual(self.mirror_main(), main_head)
+        result = self.audit(self.row(old_main), self.row(private_lane, dirty_files=1))
+        self.assertEqual(result['state'], 'checked')
+        self.assertEqual(result['dirty'], 1)
+        self.assertEqual(result['relations'], {'on_main': 1, 'off_main': 1})
+        reachable, unpublished = result['lanes']
+        self.assertEqual((reachable['head'], reachable['main'], reachable['ahead_of_main']),
+                         (self.base, main_head, 0))
+        self.assertEqual((unpublished['head'], unpublished['ahead_of_main']), (private_head, 1))
+        self.assertNotIn('live_branch_tip', unpublished)
+
+    def test_equivalent_squash_has_different_commit_and_matching_tree(self):
+        lane = self.checkout('squashed')
+        self.commit(lane, 'first change')
+        tip = self.commit(lane, 'second change')
+        self.git(self.repo, 'merge', '--squash', 'private-squashed')
+        self.git(self.repo, 'commit', '-m', 'squashed on main')
+        main = self.mirror_main()
+        self.assertNotEqual(tip, main)
+        result = self.audit(self.row(lane))
+        self.assertEqual(result['state'], 'checked')
+        self.assertEqual(result['relations'], {'tree_on_main': 1})
+        self.assertEqual(result['lanes'][0]['ahead_of_main'], 2)
+
+    def test_live_relay_finds_off_main_tip_on_later_page(self):
+        lane = self.checkout('published')
+        tip = self.commit(lane, 'published change')
+        requests, relay = self.relay(iter([
+            self.relay_result(1, True, ('main', self.base)),
+            self.relay_result(2, False, ('private-published', tip)),
+        ]))
+        with relay:
+            result = self.audit(self.row(lane), live=True)
+        self.assertEqual(result['source'], 'github')
+        self.assertEqual(result['state'], 'checked')
+        self.assertEqual(result['relations'], {'off_main': 1})
+        self.assertTrue(result['lanes'][0]['live_branch_tip'])
+        self.assertEqual(requests, [dict(repo='Simple-With-Us/FixtureRepo', page=page, per_page=50)
+                                    for page in (1, 2)])
+
+    def test_remote_coverage_requires_reachability_and_complete_local_history(self):
+        lane = self.checkout('feature')
+        self.commit(lane, 'first change')
+        row = self.row(lane)
+        newer = self.checkout('newer')
+        self.git(newer, 'merge', '--ff-only', 'private-feature')
+        successor = self.commit(newer, 'later change')
+        for extra, expected in (([], 1), ([('later', successor)], 0), ([('absent', 'f' * 40)], None)):
+            _, relay = self.relay(iter([self.relay_result(1, False, ('main', self.base), *extra)]))
+            with relay:
+                result = self.audit(row, live=True)
+            self.assertEqual(result['lanes'][0]['outside_live_branches'], expected)
+            self.assertEqual(result['state'], 'partial' if expected is None else 'checked')
+            self.assertEqual(result['off_main_without_live_branch'], int(expected == 1))
+
+    def test_squash_with_unrelated_main_changes_compares_changed_paths(self):
+        lane = self.checkout('paths')
+        self.commit(lane, 'lane change')
+        (self.repo / 'other.txt').write_text('main change')
+        self.git(self.repo, 'add', 'other.txt')
+        self.git(self.repo, 'commit', '-m', 'unrelated')
+        self.commit(self.repo, 'lane change')
+        self.mirror_main()
+        self.assertEqual(self.audit(self.row(lane))['relations'], {'paths_on_main': 1})
+
+    def test_live_relay_rejects_missing_page_or_mismatched_mirror(self):
+        lane = self.checkout('live-check')
+        tip = self.commit(lane, 'private publication fixture')
+        first = self.relay_result(1, True, ('main', self.base))
+        cases = {
+            'failed_page': [first, SimpleNamespace(returncode=1, stdout=b'')],
+            'skipped_page': [first, self.relay_result(3, False, ('feature', tip))],
+            'duplicate_branch': [first, self.relay_result(2, False, ('main', self.base))],
+            'no_main': [self.relay_result(1, False, ('feature', tip))],
+            'stale_mirror': [self.relay_result(1, False, ('main', tip))],
+        }
+        for label, responses in cases.items():
+            with self.subTest(label=label):
+                _, relay = self.relay(iter(responses))
+                with relay:
+                    result = self.audit(self.row(lane), live=True)
+                self.assertEqual((result['state'], result['qualified'], result['lanes']),
+                                 ('unchecked', 0, []))
+
+    def test_changed_head_and_invalid_row_do_not_produce_evidence(self):
+        moved = self.checkout('moved')
+        invalid = self.checkout('invalid')
+        healthy = self.checkout('healthy')
+        earlier = self.row(moved)
+        self.commit(moved, 'changed after inventory')
+        result = self.audit(earlier, self.row(invalid, dirty_files=True), self.row(healthy),
+                            self.row(healthy, age_seconds=commit_audit.AGE - 1))
+        self.assertEqual((result['state'], result['expected'], result['qualified'], result['recent']),
+                         ('partial', 3, 1, 1))
+        self.assertEqual([row['lane'] for row in result['lanes']], ['healthy'])
+        self.assertEqual(result['unverified'], [
+            dict(repo=self.repo.name, lane='moved', stage='worktree'),
+            dict(repo=self.repo.name, lane='invalid', stage='inventory')])
+        self.assertEqual(result['unverified_by_stage'], {'inventory': 1, 'worktree': 1})
+
+    def test_partial_report_keeps_only_safe_labels_private_and_accounts_for_every_gap(self):
+        healthy = self.checkout('ready')
+        missing_repo = 'Absent'
+        rows = [self.row(healthy), self.row(healthy, lane='/private/path'),
+                self.row(healthy, repo=missing_repo, lane='one'),
+                self.row(healthy, repo=missing_repo, lane='two')]
+        report = self.home / 'inventory.json'
+        report.write_text(json.dumps(self.report(*rows)))
+        report.chmod(0o600)
+        state = self.home / 'coverage'
+        state.mkdir(mode=0o700)
+        with patch.object(Path, 'home', return_value=self.home):
+            summary = commit_audit.server_tick(report, state)
+        self.assertEqual(summary['state'], 'partial')
+        self.assertEqual(summary['unverified_by_stage'], {'inventory': 1, 'repository': 2})
+        self.assertNotIn('unverified', summary)
+        self.assertNotIn(missing_repo, json.dumps(summary))
+        snapshot = (state / 'mirror-commits.json').read_text()
+        self.assertNotIn('/private/path', snapshot)
+        self.assertEqual(json.loads(snapshot)['unverified'], [
+            dict(stage='inventory'), dict(repo=missing_repo, lane='one', stage='repository'),
+            dict(repo=missing_repo, lane='two', stage='repository')])
+
+    def test_unqualified_inventories_stop_before_git(self):
+        lane = self.checkout('inventory')
+        row = self.row(lane)
+        now = int(time.time())
+        self.assertEqual(commit_audit.server_rows(self.report(row, at=now), now), (now, [row]))
+        cases = {
+            'stale': self.report(row, at=now - commit_audit.MAX_AGE - 1),
+            'future': self.report(row, at=now + 1),
+            'truncated': self.report(row, at=now, truncated=True),
+            'duplicate': self.report(row, row, at=now),
+            'wrong_host': self.report(row, at=now, host='mac'),
+            'wrong_row_host': self.report(dict(row, host='mac'), at=now),
+            'observed_path': self.report(dict(row, path=str(lane)), at=now),
+            'missing_row': self.report(row, at=now, totalLanes=2),
+            'bad_row': self.report(None, at=now),
+        }
+        for label, report in cases.items():
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                commit_audit.server_rows(report, now)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'the server consumer runs on Linux')
+    def test_isolated_cli_writes_private_path_free_snapshot(self):
+        lane = self.checkout('local')
+        report = self.home / '.local' / 'state' / 'fleet-tools' / 'server-lanes.json'
+        report.parent.mkdir(parents=True)
+        report.write_text(json.dumps(self.report(self.row(lane, branch='private-local'))))
+        report.chmod(0o600)
+        state = self.home / 'state'
+        state.mkdir(mode=0o700)
+        poison = self.home / 'untrusted' / 'vacuum'
+        poison.mkdir(parents=True)
+        (poison / '__init__.py').write_text('raise RuntimeError("untrusted import")\n')
+        script = Path(__file__).with_name('hoghunter-lost-work.py')
+        args = [sys.executable, '-I', '-B', str(script), '--server-lanes', '--state-dir', str(state)]
+        env = dict(self.git_env, PYTHONPATH=str(poison.parent), GIT_DIR=str(poison))
+        def invoke():
+            return subprocess.run(args, cwd=poison.parent, env=env, capture_output=True,
+                                  text=True, timeout=8)
+        run = invoke()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        summary = json.loads(run.stdout)
+        self.assertEqual(summary['state'], 'checked')
+        self.assertNotIn('lanes', summary)
+        snapshot = state / 'mirror-commits.json'
+        original = snapshot.read_text()
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(original)['lanes'][0]['head'], self.base)
+        for private in (str(self.home), 'private-local', 'private-file.txt'):
+            self.assertNotIn(private, original + run.stdout)
+        report.chmod(0o644)
+        rejected = invoke()
+        self.assertEqual(rejected.returncode, 2)
+        self.assertEqual(json.loads(rejected.stdout), {'state': 'unchecked'})
+        report.chmod(0o600)
+        state.chmod(0o755)
+        rejected = invoke()
+        self.assertEqual(rejected.returncode, 2)
+        self.assertEqual(json.loads(rejected.stdout), {'state': 'unchecked'})
+        self.assertEqual(snapshot.read_text(), original)
 
 
 if __name__ == '__main__':

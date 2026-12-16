@@ -1,10 +1,40 @@
-# Hog Hunter lost-work monitoring: scheduled dirt
+# Hog Hunter Lost-Work Monitoring
+
+## Server Commit Audit
+
+HH-284 adds a separate read-only comparison for the private `fleet-server-lanes` inventory.  It consumes the existing server status timer’s local report without launching a second inventory.  Only registered, same-path worktrees of the matching Simple-With-Us integration checkout are compared.  Both the directory age and last commit age must reach 24 hours.  These are age signals only.  The report cannot establish inactivity, authorize a deletion or prove that a build deployed.
+
+Run as the inventory owner with a private mode-0700 state directory.
+
+```sh
+python3 -I -B scripts/hoghunter-lost-work.py --server-lanes --state-dir "$HOME/.local/state/hoghunter/commit-audit"
+```
+
+The default comparison uses the local mirror’s `origin/main` without fetching.  Add `--verify-github` on an authenticated seat for a paginated, read-only branch inventory through the managed relay.  The live comparison requires GitHub’s main SHA to equal the mirror SHA.  Neither mode publishes code, merges branches, or runs the cleaner.
+
+Private `mirror-commits.json` and `github-commits.json` snapshots hold separate evidence.  Check `observed_at`, `state`, `expected` and `qualified` before using them.  A stale, truncated or invalid inventory, failed probe or incomplete branch walk cannot certify a clean lane.  A fully unchecked run leaves the previous snapshot dated as it was.  The CLI prints counts only and exits 2 on partial or unchecked coverage.
+
+For partial comparisons, `unverified_by_stage` counts gaps in the source inventory, repository lookup or individual worktree check.  The private snapshot’s separate `unverified` list names affected lanes only when both labels have a safe format.  A missing comparison never appears as a clean worktree.  The command line and scheduled log omit both lane lists.
+
+| Evidence | Meaning |
+| --- | --- |
+| `on_main` | Main’s history contains the exact commit. |
+| `tree_on_main` | The entire tree matches one of the last 2,048 main commits.  This catches equivalent squash merges. |
+| `paths_on_main` | Every path changed relative to the merge base matches the current main tree. |
+| `no_net_change` | The lane has commits but its tree matches the merge base. |
+| `off_main` | At least one changed path differs from main.  Inspect the PR and subsequent edits before deciding whether work is missing. |
+
+`dirty_files` is independent of commit evidence.  In live mode `outside_live_branches` counts commits unreachable from the observed GitHub branch heads, or is null when required objects are unavailable.  Even a positive count can reflect a deleted branch, a squash or a later revision.  Check for an existing PR, confirm its exact head and base, review the remaining differences and preserve unrelated edits.  Never push a stale checkout wholesale.
+
+To attach the local audit to the existing Linux user timer, stage the reviewed script and its sibling `vacuum` package together under `~/.local/lib/hoghunter/audit`.  Install `scripts/server-maintenance/hoghunter-commit-audit.conf` in the user unit’s `fleet-server-status.service.d` directory and reload the user manager.  Verify the next scheduled snapshot against its producer timestamp.  The drop-in runs without credentials or network requests and caps execution independently.  Removing only that drop-in and reloading the manager stops future comparisons.
+
+## Lane Doctor Dirty Episodes
 
 The first slice reports tracked and untracked Git status entries in allowlisted fleet lanes with no checkout process observed and a Lane Doctor commit/HEAD-age signal of at least 24 hours. It does not need a PR to prove local dirt. It does not interpret an upstream ahead count as work off main, decide that an archived session owns a checkout, or send to the author of a PR. Commit/off-main, explicit archive receipts bound to an exact session generation and checkout, verified maker delivery, and remote phone delivery remain separate work.
 
 **Off by default.** No scheduler, app setting, cleanup action, network sender or credentials are installed by this change. On macOS, the existing Maintain scheduler can consume its existing same-home Lane Doctor v2 cache. It does not start another doctor run. Maintain writes new cache files as owner-only (0600), independent of umask. Older or externally written group/world-readable caches return unchecked; wait for an ordinary private refresh. Do not move or broaden access to the old report. A cached observation must be no more than 15 minutes (the Lane Doctor fresh-report limit, not the relaxed cleanup cache limit) old, complete for the lane, including same host/home, no read errors and explicit producer activity/cwd fields, and newer than the last consumed report. Missing, stale or ambiguous data does not clear a finding. Status reports expected and qualified lane counts and distinguishes checked, partial and unchecked. Partial or unchecked is never an all-clear. Findings are open episodes, not a history of past work. No observed checkout process is not proof that a lane is inactive or that no editor is open. Banners are not available in this change. Before any banner rollout, bound gaps between observations, test stale and missing samples, verify the installed producer, and report reserved attempts separately from confirmed delivery.
 
-The host-local Linux CLI has no sender, calls neither SSH nor Git, and never runs a cleanup entry point. It needs a separately verified local Lane Doctor v2 producer in the same account and home, with an owner-only regular report generated using the consumer's default three-day cleaner policy floor. A different floor returns unchecked, not clean. Do not substitute `hh-agent lanes` output or a report fetched from another host. Before scheduling anything on the server, verify the local producer, freshness, owner, roots, and private status readback.
+The original `--report` mode has no sender, calls neither SSH nor Git, and never runs a cleanup entry point.  It needs a separately verified local Lane Doctor v2 producer in the same account and home, with an owner-only regular report generated using the consumer's default three-day cleaner policy floor.  A different floor returns unchecked.  Do not substitute `hh-agent lanes` output or a report fetched from another host.  The server commit audit never touches the allowlist, manual holds or dirty episode ledger.
 
 ## Review and qualification
 

@@ -8,6 +8,7 @@ import json
 import os
 import re
 from pathlib import Path
+from types import SimpleNamespace
 import signal
 import subprocess
 import sys
@@ -37,10 +38,22 @@ class MaintenanceTests(unittest.TestCase):
         self.tool = m.Maintenance(root=self.root, runner=self.runner, disk=lambda: dict(self.pressure),
                                   active_files=lambda: set(), clock=lambda: self.now, audit=lambda _: None)
         self.tool.process_start = lambda pid: 1234
+        self.tool.lane_git_identity = lambda: (os.geteuid(), os.getegid(), [])
 
-    def runner(self, argv):
+    def runner(self, argv, **_):
         self.commands.append(argv)
         return 0, ""
+
+    def linked_lane(self, repo, slug):
+        lane = self.tool.path(f"/mnt/fleet-extra/apps/lanes/{repo}/{slug}")
+        lane_git = self.tool.path(f"/mnt/fleet-extra/Code/{repo}/.git/worktrees/{slug}")
+        lane.mkdir(parents=True, exist_ok=True)
+        lane_git.mkdir(parents=True, exist_ok=True)
+        marker = lane / ".git"
+        marker.write_text(f"gitdir: {lane_git}\n")
+        (lane_git / "gitdir").write_text(f"{marker}\n")
+        (lane_git / "commondir").write_text("../..\n")
+        return lane
 
     def cache(self, name="old.deb"):
         directory = self.root / "var/cache/apt/archives"
@@ -49,6 +62,32 @@ class MaintenanceTests(unittest.TestCase):
         path = directory / name
         path.write_bytes(b"cache")
         return path
+
+    def test_reserved_blocks_cannot_hide_pressure_on_either_device(self):
+        # 76% of the physical blocks used, 80% of user-accessible capacity used.
+        fs = SimpleNamespace(f_blocks=200, f_bfree=48, f_bavail=38, f_frsize=1024**3)
+        with patch.object(m.os, "statvfs", return_value=fs), \
+                patch.object(m.os.path, "ismount", return_value=True), \
+                patch.object(self.tool, "device_of", side_effect=lambda p: 1 if p == self.root else 2):
+            root = self.tool.measure_disk()
+            extra = self.tool.measure_fleet_extra()
+        for disk in (root, extra):
+            self.assertEqual(disk["used_percent"], 80)
+            self.assertEqual(disk["reserved_bytes"], 10 * 1024**3)
+            self.assertEqual(disk["free_bytes"], 38 * 1024**3)
+        self.pressure.update(free_bytes=60 * 1024**3, used_percent=40)
+        self.tool.measure_fleet_extra = lambda: extra
+        self.assertTrue(self.tool.execute(mode="scan")["fleet_extra_pressure"])
+
+    def test_free_space_floor_is_inclusive_on_both_devices(self):
+        self.tool.measure_fleet_extra = lambda: None
+        self.pressure.update(free_bytes=m.PRESSURE_FREE_BYTES, used_percent=40)
+        self.assertTrue(self.tool.execute(mode="scan")["pressure"])
+        extra = dict(self.pressure)
+        self.pressure["free_bytes"] += 1
+        self.assertFalse(self.tool.execute(mode="scan")["pressure"])
+        self.tool.measure_fleet_extra = lambda: extra
+        self.assertTrue(self.tool.execute(mode="scan")["pressure"])
 
     def test_fleet_extra_pressure_triggers_scheduled_run(self):
         # Root healthy, fleet-extra full: the run must not skip, because
@@ -625,9 +664,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result["removed_file_bytes_by_filesystem"], {dev_key: expected_bytes})
 
     def test_fleet_lane_deps_safety_guards_cargo_symlinks_and_hardlinks(self):
-        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-old-lane"
-        lane.mkdir(parents=True)
-        (lane / ".git").write_text("gitdir: /mnt/fleet-extra/Code/BotFleet/.git/worktrees/codex-old-lane\n")
+        lane = self.linked_lane("BotFleet", "codex-old-lane")
         nm_file = lane / "node_modules/pkg/index.js"
         nm_file.parent.mkdir(parents=True)
         nm_file.write_bytes(b"singlelink")
@@ -643,11 +680,9 @@ class MaintenanceTests(unittest.TestCase):
         cargo_obj.parent.mkdir(parents=True)
         cargo_obj.write_bytes(b"bin")
         non_cargo = self.make_file("mnt/fleet-extra/apps/lanes/Other/ag-a/target/data.txt", b"keep")
-        (self.root / "mnt/fleet-extra/apps/lanes/Other/ag-a/.git").write_text("gitdir: x\n")
+        self.linked_lane("Other", "ag-a")
         # Nested .git inside node_modules -> entire dep dir refused
-        bad_lane = self.root / "mnt/fleet-extra/apps/lanes/Other/ag-nested"
-        bad_lane.mkdir(parents=True)
-        (bad_lane / ".git").write_text("gitdir: x\n")
+        bad_lane = self.linked_lane("Other", "ag-nested")
         nested_git = bad_lane / "node_modules/vendor/.git/HEAD"
         nested_git.parent.mkdir(parents=True)
         nested_git.write_text("ref: main\n")
@@ -672,32 +707,200 @@ class MaintenanceTests(unittest.TestCase):
         expected_bytes = len(b"singlelink") + len(b"bin")
         self.assertEqual(result["removed_file_bytes"], expected_bytes)
 
+    def test_interrupted_lane_cleanup_preserves_partial_evidence(self):
+        target = self.linked_lane("App", "interrupted") / "node_modules"
+        target.mkdir()
+        for name in ("a", "z"):
+            (target / name).write_bytes(b"fixture")
+        real_unlink = os.unlink
+
+        def interrupted(name, *args, **kwargs):
+            if name == "a":
+                raise OSError("file changed")
+            return real_unlink(name, *args, **kwargs)
+
+        with patch.object(m.os, "unlink", side_effect=interrupted):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["strategies"][0]["status"], "partial")
+        self.assertEqual(result["removed_file_bytes"], 7)
+        self.assertFalse((target / "z").exists())
+        self.assertTrue((target / "a").exists())
+
+    def test_partial_lane_unlinks_are_not_reported_as_a_skip(self):
+        lane = self.linked_lane("App", "partial")
+        target = lane / "node_modules"
+        target.mkdir()
+        (target / "package").write_bytes(b"fixture")
+        real_rmdir = os.rmdir
+
+        def held(name, *args, **kwargs):
+            if name == "node_modules":
+                raise OSError("directory still in use")
+            return real_rmdir(name, *args, **kwargs)
+
+        with patch.object(m.os, "rmdir", side_effect=held):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["strategies"][0]["status"], "partial")
+        self.assertEqual(result["strategies"][0]["removed_count"], 0)
+        self.assertEqual(result["removed_file_bytes"], 7)
+        self.assertTrue(target.is_dir())
+
+    def test_partial_lane_unlink_and_failed_inventory_still_report_partial(self):
+        target = self.linked_lane("App", "mixed") / "node_modules"
+        target.mkdir()
+        (target / "package").write_bytes(b"fixture")
+        real_rmdir = os.rmdir
+
+        def held(name, *args, **kwargs):
+            if name == "node_modules":
+                raise OSError("directory still in use")
+            return real_rmdir(name, *args, **kwargs)
+
+        with patch.object(m.os, "rmdir", side_effect=held), \
+                patch.object(self.tool, "files", side_effect=OSError("inventory unavailable")):
+            result = self.tool.execute("run", ["rotated-logs", "fleet-lane-deps"], True)
+        self.assertEqual([s["status"] for s in result["strategies"]], ["failed", "partial"])
+        self.assertEqual(result["removed_file_bytes"], 7)
+        self.assertEqual(result["status"], "partial")
+
     def test_fleet_lane_deps_skips_tracked_trees_and_git_probe_failures(self):
-        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-tracked"
-        lane.mkdir(parents=True)
-        (lane / ".git").write_text("gitdir: x\n")
+        lane = self.linked_lane("BotFleet", "codex-tracked")
         tracked = lane / "node_modules/vendor/index.js"
         tracked.parent.mkdir(parents=True)
         tracked.write_bytes(b"tracked")
-        self.tool.runner = lambda argv: (0, "node_modules/vendor/index.js\0")
+        self.tool.runner = lambda argv, **_: (0, "node_modules/vendor/index.js\0")
         self.assertEqual(self.tool.lane_deps_candidates(), [])
-        self.tool.runner = lambda argv: (128, "")
+        self.tool.runner = lambda argv, **_: (128, "")
         self.assertEqual(self.tool.lane_deps_candidates(), [])
-        self.tool.runner = lambda argv: (0, "")
+        self.tool.runner = lambda argv, **_: (0, "")
         self.assertEqual(len(self.tool.lane_deps_candidates()), 1)
 
+    def test_lane_git_requires_reciprocal_binding_and_expected_owner(self):
+        lane = self.linked_lane("App", "first")
+        other_lane = self.linked_lane("App", "second")
+        other_repo = self.linked_lane("Other", "first")
+        marker = lane / ".git"
+        valid = marker.read_text()
+        target = lane / "node_modules"
+        expected_identity = self.tool.lane_git_identity()
+        with patch.object(self.tool, "runner", return_value=(0, "")) as runner:
+            self.assertFalse(self.tool.has_tracked_files(lane, target))
+            self.assertEqual(runner.call_args.kwargs, {"identity": expected_identity})
+            runner.reset_mock()
+            for other in (other_lane, other_repo):
+                marker.write_text((other / ".git").read_text())
+                self.assertTrue(self.tool.has_tracked_files(lane, target))
+            marker.write_text(valid)
+            self.tool.lane_git_identity = lambda: (os.geteuid() + 1, os.getegid(), [])
+            self.assertTrue(self.tool.has_tracked_files(lane, target))
+            runner.assert_not_called()
+
+    def test_lane_git_preserves_non_ascii_literal_paths_and_refuses_failed_recheck(self):
+        lane = self.linked_lane("App", "first")
+        relative = "日本語[docs]/node_modules"
+        dep = self.make_file(f"mnt/fleet-extra/apps/lanes/App/first/{relative}/index.js", b"x")
+        with patch.object(self.tool, "runner", side_effect=[(0, ""), (0, ""), (128, "")]) as runner:
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["candidate_count"], 1)
+        self.assertEqual(result["strategies"][0]["removed_count"], 0)
+        self.assertTrue(dep.exists())
+        self.assertEqual(runner.call_count, 3)
+        for call in runner.call_args_list:
+            self.assertEqual(call.args[0][-2:], ["--", "./" + relative])
+            self.assertEqual(call.kwargs["identity"], self.tool.lane_git_identity())
+
+    def test_real_git_distinguishes_ignored_tracked_and_untracked_work(self):
+        repo = self.tool.path("/mnt/fleet-extra/Code/App")
+        lane = self.tool.path("/mnt/fleet-extra/apps/lanes/App/first")
+        repo.mkdir(parents=True)
+        lane.parent.mkdir(parents=True)
+        def git(root, *args):
+            subprocess.run(["/usr/bin/git", "-C", str(root), "-c", "user.name=Test",
+                            "-c", "user.email=test@example.invalid", *args], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env={"HOME": str(self.root), "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"})
+        git(repo, "init")
+        (repo / ".gitignore").write_text("dist/\nnode_modules/\n")
+        git(repo, "add", ".gitignore")
+        git(repo, "commit", "-m", "fixture")
+        git(repo, "worktree", "add", "--detach", str(lane))
+        # Exercise the production subprocess environment without needing root.
+        self.tool.runner = lambda argv, **_: self.tool.command(argv, identity=(None, None, None))
+        for name in ("dist", ":日本語[docs]/node_modules", ".venv"):
+            target = lane / name
+            target.mkdir(parents=True)
+            (target / "work").write_text("retain unless ignored")
+            self.assertEqual(self.tool.lane_tree_blocked_by_git(lane, target), name == ".venv")
+            git(lane, "--literal-pathspecs", "add", "--force", "--", name + "/work")
+            self.assertTrue(self.tool.lane_tree_blocked_by_git(lane, target))
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires root on Linux")
+    def test_command_drops_uid_gid_and_supplementary_groups(self):
+        account = m.pwd.getpwnam("nobody")
+        code, result = self.tool.command(
+            [sys.executable, "-c", "import os; print(os.getuid(), os.getgid(), os.getgroups())"],
+            identity=(account.pw_uid, account.pw_gid, []),
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(result.strip(), f"{account.pw_uid} {account.pw_gid} []")
+
+    def test_lane_deps_manual_selector_completes_only_that_lane(self):
+        self.linked_lane("App", "ours")
+        self.linked_lane("App", "other")
+        chosen = self.make_file("mnt/fleet-extra/apps/lanes/App/ours/node_modules/a.js", b"1")
+        other = self.make_file("mnt/fleet-extra/apps/lanes/App/other/node_modules/a.js", b"2")
+        with patch.object(m, "LANE_DEPS_WALK_LIMIT", 2):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True, manual=True, lane_scope="App/ours")
+        self.assertEqual(result["status"], "ran")
+        self.assertEqual(result["strategies"][0]["scope"], {"kind": "lane", "lane": "App/ours"})
+        self.assertFalse(chosen.exists())
+        self.assertTrue(other.exists())
+        for scope in ("../ours", "App/missing", "App/other/node_modules"):
+            invalid = self.tool.execute("scan", ["fleet-lane-deps"], manual=True, lane_scope=scope)
+            self.assertEqual(invalid["status"], "failed")
+        self.assertEqual(self.tool.execute("run", ["fleet-lane-deps"], True, lane_scope="App/other")["status"], "failed")
+        self.assertTrue(other.exists())
+
+    def test_lane_deps_scheduled_rotates_through_shards_and_keeps_incomplete_scope(self):
+        selectors = ("App/number-one", "App/number-two")
+        for selector in selectors:
+            self.linked_lane(*selector.split("/"))
+        paths = [self.make_file(f"mnt/fleet-extra/apps/lanes/{selector}/node_modules/a.js", b"1")
+                 for selector in selectors]
+        initial_cycle = self.now // (86400 * m.LANE_DEPS_SHARDS)
+        assignments = []
+        for cycle in (initial_cycle, initial_cycle + 1):
+            indexes = []
+            shards = [self.tool.lane_dep_shard(selector, cycle) for selector in selectors]
+            assignments.append(shards)
+            for shard in range(m.LANE_DEPS_SHARDS):
+                self.now = (cycle * m.LANE_DEPS_SHARDS + shard) * 86400
+                probe = self.tool.execute("scheduled", ["fleet-lane-deps"], dry_run=True)
+                scope = probe["strategies"][0]["scope"]
+                indexes.append(scope["index"])
+                self.assertEqual(scope["cycle"], cycle)
+                self.assertEqual(probe["candidate_count"], shards.count(scope["index"]))
+            self.assertEqual(indexes, list(range(m.LANE_DEPS_SHARDS)))
+        self.assertNotEqual(*assignments)
+        self.now = ((initial_cycle + 1) * m.LANE_DEPS_SHARDS + assignments[-1][0]) * 86400
+        with patch.object(m, "LANE_DEPS_WALK_LIMIT", 1):
+            result = self.tool.execute("scheduled", ["fleet-lane-deps"])
+        self.assertEqual(result["status"], "partial")
+        self.assertFalse(result["strategies"][0]["inventory_complete"])
+        self.assertTrue(all(path.exists() for path in paths))
+
     def test_fleet_lane_deps_matches_lanes_rule_and_requires_git_ignore_for_dist_build(self):
-        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule"
-        lane.mkdir(parents=True)
-        (lane / ".git").write_text("gitdir: x\n")
+        self.linked_lane("BotFleet", "ag-lanes-rule")
         mypy_file = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/.mypy_cache/x.json", b"m")
         ruff_file = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/.ruff_cache/x", b"r")
         untracked_build = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/build/hand.txt", b"h")
         ignored_dist = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/dist/bundle.js", b"d")
 
-        def git_stub(argv):
+        def git_stub(argv, **_):
             if "check-ignore" in argv:
-                return (0, "") if argv[-1] == "dist" else (1, "")
+                return (0, "") if argv[-1] == "./dist" else (1, "")
             return (0, "")
 
         self.tool.runner = git_stub
@@ -713,9 +916,7 @@ class MaintenanceTests(unittest.TestCase):
         # A node_modules or .pnpm subdirectory with >= LIMIT (1000) entries
         # must still delete completely without triggering self.protected()'s
         # 1000-entry directory cap mid-deletion.
-        lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-dense-pnpm"
-        lane.mkdir(parents=True)
-        (lane / ".git").write_text("gitdir: x\n")
+        lane = self.linked_lane("BotFleet", "codex-dense-pnpm")
         pnpm_dir = lane / "node_modules/.pnpm"
         pnpm_dir.mkdir(parents=True)
         for i in range(15):
@@ -725,9 +926,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result["status"], "ran")
         self.assertFalse((lane / "node_modules").exists())
         # Ancestor lane .janitor-keep and nested .janitor-keep inside node_modules still protect
-        keep_lane = self.root / "mnt/fleet-extra/apps/lanes/BotFleet/codex-kept-pnpm"
-        keep_lane.mkdir(parents=True)
-        (keep_lane / ".git").write_text("gitdir: x\n")
+        keep_lane = self.linked_lane("BotFleet", "codex-kept-pnpm")
         kept_file = keep_lane / "node_modules/.pnpm/kept.txt"
         kept_file.parent.mkdir(parents=True)
         kept_file.write_bytes(b"k")
@@ -804,13 +1003,9 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(calls.count(bucket), 1)
 
     def test_fleet_lane_deps_bounds_aggregate_visits_and_marks_incomplete_when_truncated(self):
-        lane1 = self.root / "mnt/fleet-extra/apps/lanes/App/a-first"
-        lane1.mkdir(parents=True)
-        (lane1 / ".git").write_text("gitdir: x\n")
+        self.linked_lane("App", "a-first")
         nm1 = self.make_file("mnt/fleet-extra/apps/lanes/App/a-first/node_modules/a.js", b"1")
-        lane2 = self.root / "mnt/fleet-extra/apps/lanes/App/b-second"
-        lane2.mkdir(parents=True)
-        (lane2 / ".git").write_text("gitdir: x\n")
+        self.linked_lane("App", "b-second")
         nm2 = [self.make_file(f"mnt/fleet-extra/apps/lanes/App/b-second/node_modules/f{i}.js", b"2") for i in range(10)]
         deb = self.cache()
         with patch.object(m, "LANE_DEPS_WALK_LIMIT", 6):
