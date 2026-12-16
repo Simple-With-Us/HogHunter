@@ -149,14 +149,30 @@ enum ActivityFocusLiveBackend {
             ) {
                 return .notReversible(reason: reason)
             }
-            switch step {
-            case .nice:
-                return .reversible
-            case .darwinBackground:
-                return .notReversible(
-                    reason: "macOS cannot read another process's background scheduling class, so the change could not be put back exactly"
-                )
-            }
+            return exactRestore(step: step, privileged: geteuid() == 0)
+        }
+    }
+
+    /// Whether the exact restore of one step is available to a process
+    /// running with the given privilege, for an identity the check
+    /// above has already matched and the block rules have already
+    /// cleared.
+    ///
+    /// It is stated with the privilege as an input, apart from the
+    /// live process reads, so a test can put the same derivation on a
+    /// double at the privilege the shipping app runs with — and the
+    /// answer a double gives is then the answer production gives, not
+    /// a copy of it.
+    static func exactRestore(
+        step: ActivityFocus.Step, privileged: Bool
+    ) -> ActivityFocus.Reversibility {
+        switch step {
+        case .nice:
+            return .reversible
+        case .darwinBackground:
+            return .notReversible(
+                reason: "macOS cannot read another process's background scheduling class, so the change could not be put back exactly"
+            )
         }
     }
 }
