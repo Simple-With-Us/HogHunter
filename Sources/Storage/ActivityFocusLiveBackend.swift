@@ -13,18 +13,27 @@ import Foundation
 /// Two limits of the system are answered honestly here rather than
 /// worked around:
 ///
-///  - The scheduling value (the ordinary priority value) can be read for
-///    another process and put back exactly, by the same setpriority call
-///    the shipped Tame path already uses to restore it.
-///  - The Darwin background scheduling class cannot.  Apple's published
-///    XNU source for the legacy getter reads the caller's own state
-///    rather than the target's, so the class of another process cannot
-///    be read back, and a change that cannot be read back cannot be
-///    proved reversible.  The read therefore reports the class as
-///    unreadable, and the reversibility gate refuses that step:  the
-///    engine then writes only the scheduling value for that process and
-///    says, in the outcome, that the background step was not made.  The
-///    step is skipped per process, never guessed at.
+///  - The scheduling value (the ordinary priority value) can be read
+///    for another process, and this app may raise it — but putting it
+///    back means lowering it, and the kernel refuses that to any
+///    caller that is not the superuser.  Apple's published XNU source
+///    for donice, the function under setpriority, returns EACCES when
+///    the value asked for is lower than the process's current value
+///    and the caller is not privileged — the owner included.  So a
+///    change Focus made at 0 → +5 could not be put back at +5 → 0 by
+///    this app, and the reversibility gate refuses the step before
+///    any write.  (An earlier version of this file claimed the shipped
+///    Restore Priority path proved the value restorable.  It does
+///    not:  that path makes the same call and the kernel refuses it
+///    the same way.  The claim is retracted — see the rollout note.)
+///  - The Darwin background scheduling class cannot be read back
+///    either.  Apple's published XNU source for the legacy getter
+///    reads the caller's own state rather than the target's, so the
+///    class of another process cannot be read back, and a change that
+///    cannot be read back cannot be proved reversible.  The read
+///    therefore reports the class as unreadable, and the reversibility
+///    gate refuses that step too.
+///  - The step is skipped per process, never guessed at.
 enum ActivityFocusLiveBackend {
     /// A controller over the journal on disk, wired to this Mac.
     static func controller(
@@ -130,11 +139,10 @@ enum ActivityFocusLiveBackend {
 
     /// Whether one step of one identity could be put back exactly.
     ///
-    /// The scheduling value can:  the process is the owner's own, its
-    /// identity still matches, and the restore is the same call the
-    /// shipped Restore Priority path makes.  The background class
-    /// cannot, because its current state cannot be read for another
-    /// process — see the header.
+    /// The identity and the block rules are answered here;  whether
+    /// the exact restore itself is available to this app is the
+    /// separate derivation in `exactRestore`, and for the scheduling
+    /// value it turns on privilege, not ownership — see the header.
     static func reversibility(
         _ identity: ActivityFocus.Identity, _ step: ActivityFocus.Step
     ) -> ActivityFocus.Reversibility {
@@ -168,6 +176,20 @@ enum ActivityFocusLiveBackend {
     ) -> ActivityFocus.Reversibility {
         switch step {
         case .nice:
+            // Focus only ever raises the value — the strengths add to
+            // the value the process was found at — so the exact
+            // restore always asks the kernel for a lower value than
+            // the process then holds.  donice refuses exactly that
+            // to a caller that is not the superuser (EACCES), owner
+            // or not, so the restore is available only to a
+            // privileged process.  The shipping app is not one, and
+            // the change is refused before any write rather than
+            // left half-applied at End Priority.
+            guard privileged else {
+                return .notReversible(
+                    reason: "macOS lets this app raise another process's scheduling value, but only a privileged process can lower it back, so the change could not be put back exactly"
+                )
+            }
             return .reversible
         case .darwinBackground:
             return .notReversible(
