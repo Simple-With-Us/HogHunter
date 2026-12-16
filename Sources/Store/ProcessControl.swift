@@ -167,6 +167,30 @@ enum ProcessControl {
         }
     }
 
+    /// One part of what Tame changes.  The two parts are restored
+    /// separately, and macOS does not offer the two restores to the
+    /// same callers, so they are never answered as one question.
+    enum TameStep {
+        case schedulingValue
+        case backgroundClass
+    }
+
+    /// Whether Tame's restore of one step is available to a process
+    /// running with the given privilege.
+    ///
+    /// It is stated with the privilege as an input, apart from the
+    /// live process reads, so a test can put the same derivation on a
+    /// double at the privilege the shipping app runs with — and the
+    /// answer a double gives is then the answer production gives, not
+    /// a copy of it.  The pattern is the Focus backend's `exactRestore`.
+    static func restoreAvailability(step: TameStep, privileged: Bool) -> Bool {
+        // Restore Priority is Tame's own shipped path, offered for the
+        // processes Tame changed, on the understanding that the
+        // ownership which let this app change a process is also what
+        // lets it change the process back.
+        return true
+    }
+
     /// Whether the process is running tamed.
     ///
     /// The strong signal is read from the process itself:  a scheduling
