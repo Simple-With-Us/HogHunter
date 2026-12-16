@@ -22,6 +22,13 @@ final class ActivityFocusSessionTests: XCTestCase {
         var notReversible: [String: String] = [:]
         var savedJournal = ActivityFocus.Journal(bootID: "boot-1", entries: [])
         var bootID = "boot-1"
+        /// Models the machine the shipping app actually runs on:  an
+        /// unprivileged process under the kernel's direction rule,
+        /// where raising a scheduling value is allowed and lowering
+        /// it back is refused.  The write seam enforces the rule, and
+        /// the reversibility seam answers with the production
+        /// backend's own derivation at that privilege.
+        var unprivileged = false
 
         func key(_ identity: ActivityFocus.Identity, _ step: ActivityFocus.Step) -> String {
             "\(identity.pid)-\(step.rawValue)"
@@ -37,6 +44,15 @@ final class ActivityFocusSessionTests: XCTestCase {
                     return .state(state)
                 },
                 write: { identity, step, value in
+                    if machine.unprivileged, step == .nice,
+                       let current = machine.states[identity]?.nice, value < current {
+                        // The kernel's direction rule:  a scheduling
+                        // value lower than the one the process already
+                        // holds is refused for an unprivileged caller,
+                        // so the restore is denied even though the
+                        // change that raised the value was allowed.
+                        return .notPermitted("Operation not permitted")
+                    }
                     if let error = machine.writeErrors[machine.key(identity, step)] {
                         return error
                     }
@@ -55,6 +71,13 @@ final class ActivityFocusSessionTests: XCTestCase {
                     return nil
                 },
                 reversibility: { identity, step in
+                    if machine.unprivileged {
+                        // The production backend's derivation, at the
+                        // privilege the shipping app runs with.
+                        return ActivityFocusLiveBackend.exactRestore(
+                            step: step, privileged: false
+                        )
+                    }
                     if let reason = machine.notReversible[machine.key(identity, step)] {
                         return .notReversible(reason: reason)
                     }
@@ -269,6 +292,60 @@ final class ActivityFocusSessionTests: XCTestCase {
             return XCTFail("expected an applied outcome, got \(outcomes[0])")
         }
         XCTAssertTrue(note?.contains("could not be put back") ?? false)
+    }
+
+    // MARK: - Unprivileged permissions
+
+    /// The machine the shipping app runs on is unprivileged, and the
+    /// kernel's direction rule lets it raise a competitor's scheduling
+    /// value while refusing to lower it back:  a change made at
+    /// 0 → +5 could not be put back at End Priority, even for the
+    /// owner's own process.  This double models that machine — the
+    /// apply write would succeed and the restore write is denied —
+    /// so the only safe behavior is to refuse the change before any
+    /// write, at both strengths, and write nothing at all.
+    func testAnUnprivilegedMachineIsRefusedBeforeAnyWrite() {
+        let (machine, target, alpha, beta) = stockedMachine()
+        machine.unprivileged = true
+        let clock = FakeClock()
+        let focus = session(machine, clock)
+
+        let outcomes = focus.start(
+            target: target, targetName: "Target",
+            candidates: [candidate(alpha, "Alpha"), candidate(beta, "Beta")],
+            settings: ActivityFocusSettings()
+        )
+
+        XCTAssertFalse(focus.isActive)
+        XCTAssertTrue(
+            machine.writes.isEmpty,
+            "a change whose restore is denied must never be written"
+        )
+        XCTAssertEqual(machine.states[alpha]?.nice, 0)
+        XCTAssertEqual(machine.states[beta]?.nice, 2)
+        XCTAssertTrue(machine.savedJournal.entries.isEmpty)
+        XCTAssertEqual(outcomes.count, 2)
+        XCTAssertTrue(outcomes.allSatisfy {
+            if case .notReversible = $0 { return true }
+            return false
+        })
+
+        var moderate = ActivityFocusSettings()
+        moderate.prioritizeStrength = .moderate
+        let moderateOutcomes = focus.start(
+            target: target, targetName: "Target",
+            candidates: [candidate(alpha, "Alpha"), candidate(beta, "Beta")],
+            settings: moderate
+        )
+
+        XCTAssertFalse(focus.isActive)
+        XCTAssertTrue(machine.writes.isEmpty)
+        XCTAssertEqual(machine.states[alpha]?.nice, 0)
+        XCTAssertEqual(machine.states[beta]?.nice, 2)
+        XCTAssertTrue(moderateOutcomes.allSatisfy {
+            if case .notReversible = $0 { return true }
+            return false
+        })
     }
 
     // MARK: - Stopping
