@@ -34,11 +34,13 @@ struct ActivityFocusBar: View {
     }
 
     /// The standing explanation, shown while no session runs:  the
-    /// backend's own refusal, in its own words.  It is a strip, not
-    /// a card — the panel's height is fixed and the process list
-    /// below has a floor the layout tests enforce, so the standing
-    /// state takes the idle controls' own height class rather than
-    /// a session card's.
+    /// backend's own refusal, in its own words.  It is one line,
+    /// not a card — the panel's height is fixed and the process
+    /// list below has a floor the layout tests enforce, so the
+    /// standing state takes a single line of the strip and the
+    /// reason is middle-truncated where the panel is narrow:  its
+    /// operative end ("could not be put back exactly") stays
+    /// visible, and the row menu carries the full text.
     private func unavailableCard(_ reason: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: "bolt.slash")
@@ -47,7 +49,8 @@ struct ActivityFocusBar: View {
             Text("Prioritize unavailable on this Mac: \(reason)")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
+                .lineLimit(1)
+                .truncationMode(.middle)
             Spacer(minLength: 0)
         }
         .accessibilityElement(children: .contain)
