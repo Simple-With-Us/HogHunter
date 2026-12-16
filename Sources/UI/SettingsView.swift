@@ -267,6 +267,11 @@ private struct GeneralSettingsTab: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+
+                Text("Tame lowers a process's priority, and macOS does not let Hog Hunter raise it back:  only a privileged process can do that.\u{00A0} A tamed process stays slowed until it quits, and Restore Priority says plainly when it cannot put a process back.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .formStyle(.grouped)
