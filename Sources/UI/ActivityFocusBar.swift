@@ -53,8 +53,8 @@ struct ActivityFocusBar: View {
                 .truncationMode(.middle)
             Spacer(minLength: 0)
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Prioritize unavailable")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Prioritize unavailable on this Mac: \(reason)")
     }
 
     private func sessionCard(_ active: ActivityFocusSession.Active) -> some View {
