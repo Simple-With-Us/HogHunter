@@ -1510,19 +1510,6 @@ final class HogStore: ObservableObject {
         ActivityFocusSettings.load(from: defaults).tameStrength
     }
 
-    /// The Tame strength as the companion protocol carries it:  the
-    /// adjustment and the class flag as data, from the same saved
-    /// strength the Mac's tame handler applies, so a phone's
-    /// confirmation promises only what this Mac will do.
-    nonisolated static func companionTameSummary(
-        for strength: ProcessControl.TameStrength
-    ) -> CompanionTameSummary {
-        CompanionTameSummary(
-            adjustment: strength.requestedValue,
-            backgroundScheduling: strength.usesBackgroundScheduling
-        )
-    }
-
     /// Whether Prioritize can start on this Mac, from the live
     /// backend's own reversibility derivation at the saved strength —
     /// never a stored flag.  The interface reads this where the
@@ -3345,9 +3332,6 @@ final class HogStore: ObservableObject {
         let actionIssues = CompanionServerStatusBuilder.issues(evaluated, allowed: .init(quit: allowRemoteQuit, clean: allowRemoteClean, refresh: allowRemoteServerStatus))
         let hasActions = actionIssues.contains { $0.action != nil }
         var plain = snapshot
-        // The phone's Tame confirmation renders its claim from the
-        // strength this Mac will actually apply.
-        plain.macTame = Self.companionTameSummary(for: currentTameStrength)
         if plain.storage != nil {
             plain.storage?.tempFileMinimumHours = remoteTempPolicy().minimumUntouchedHours
             if let cleanable = standardCleanableForPhone(now: now) {
