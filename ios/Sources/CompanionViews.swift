@@ -1065,7 +1065,7 @@ struct DashboardView: View {
         } message: {
             Text(pendingTameAction == "untame"
                 ? "Restores normal CPU scheduling priority for \(pendingTameRow?.name ?? "this app") on \(snapshot.hostName)."
-                : "Lowers CPU priority (renices to +10) for \(pendingTameRow?.name ?? "this app") so it does not starve other apps on \(snapshot.hostName).")
+                : "Lowers CPU priority for \(pendingTameRow?.name ?? "this app") so it does not starve other apps on \(snapshot.hostName).\u{00A0} CPU scheduling adjustment: +20 (lower priority) · macOS background scheduling.")
         }
         .alert(
             lastTameOutcome?.result.error != nil
