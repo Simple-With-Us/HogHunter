@@ -210,12 +210,27 @@ Two acceptance items from the same review:
 - **The iPhone Tame confirmation no longer hard-codes the
   strength.**  It rendered "+20 · macOS background scheduling"
   while the Mac applied its saved strength (Gentle is +10, no
-  class).  The snapshot now carries the saved strength as data
-  (`CompanionTameSummary`:  adjustment + class flag), the phone
-  renders its technical line from that data, and when an older
-  Mac sends no summary the confirmation makes no numeric or
-  class claim at all.  Fixtures pin Gentle, Moderate, Strong,
-  the strength→summary mapping, and the unknown case.
+  class).  The first fix carried the saved strength in the
+  snapshot as data and rendered the claim from it; Jet's seq 651
+  review then named the deeper problem — the Mac rereads its
+  setting when the command arrives, and the setting can change
+  between the phone's snapshot and that moment, so a named
+  strength is a promise the protocol cannot keep.  The shipped
+  form is his option (a):  the confirmation states that the
+  action uses the Mac's current Tame setting and names no
+  strength at all.  Option (b) — the request carries the
+  displayed setting and the host refuses a changed one — was
+  not taken:  the tame request carries no setting today, so
+  (b) is new protocol surface, which his ordering reserves.
+  The snapshot carries no strength either; a stale payload from
+  the superseded build decodes as an unread field.  Fixtures
+  pin the claim-free text and that a stale Gentle or Strong
+  payload cannot put a claim into it — under (a) the unknown
+  case and the changed-setting case are the same case.  The
+  phone's Restore Priority confirmation was aligned in the
+  same pass:  it no longer states the priority will be
+  restored; it says the restore may be refused and the result
+  will say what happened.
 - **Prioritize shows its unavailable state.**  Disabled-with-
   explanation, in the row menu (the item stays visible, disabled,
   with the reason beside it) and in the Focus bar (a standing
