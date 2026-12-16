@@ -150,8 +150,10 @@ struct MacProcessActions<RowContent: View>: View {
         } message: {
             if pending?.action == .prioritize {
                 Text(prioritizeMessage)
-            } else if pending?.action == .tame || pending?.action == .untame {
-                Text("This changes scheduling priority and may affect response times.\u{00A0} Hog Hunter rechecks the process identity and its protections before acting.")
+            } else if pending?.action == .tame {
+                Text("This lowers the app's CPU priority so other apps get CPU time first.\u{00A0} Hog Hunter cannot raise the priority back afterwards — macOS only lets a privileged process do that — so the app stays slowed until it quits.\u{00A0} Hog Hunter rechecks the process identity and its protections before acting.")
+            } else if pending?.action == .untame {
+                Text("This asks macOS to put the app's priority back.\u{00A0} For a process Hog Hunter slowed, macOS refuses — only a privileged process can raise a priority back — so it may stay slowed until it quits, and Hog Hunter will say so plainly if it cannot put it back.")
             } else if pending?.action == .forceQuit {
                 let count = max(1, pending?.row.keys.count ?? row.keys.count)
                 let ends = count == 1
@@ -207,6 +209,14 @@ struct MacProcessActions<RowContent: View>: View {
                 // This row is the running session's target:  the one
                 // active session ends here, explicitly.
                 Button("End Priority") { store.endPriority() }
+            } else if case .unavailable(let reason) = store.focusStartAvailability {
+                // Prioritize stays visible but disabled, with the
+                // backend's own reason beside it:  the feature and
+                // its blocker are both on the menu, and the action is
+                // never offered only to be refused at click time.
+                Button("Prioritize…") { }
+                    .disabled(true)
+                Text("Prioritize is unavailable: \(reason)")
             } else {
                 Button("Prioritize…") { pending = PendingAction(action: .prioritize, row: row) }
                     .disabled(!actions.contains("prioritize") || store.focus.isActive)
