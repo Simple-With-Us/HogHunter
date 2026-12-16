@@ -722,3 +722,52 @@ final class ActivityFocusSessionTests: XCTestCase {
         }
     }
 }
+
+/// Whether Prioritize may be offered at all, answered by the live
+/// backend's own derivation:  the interface's unavailable state is
+/// rendered from `startAvailability`, and `startAvailability` is
+/// `exactRestore` read over the strength's own steps, so the state
+/// tested here is the state the app presents — not a copy of it.
+final class FocusStartAvailabilityTests: XCTestCase {
+    /// The shipping app is unprivileged, and the value step cannot be
+    /// put back by an unprivileged caller, so neither strength may
+    /// read as startable.
+    func testAnUnprivilegedAppCannotStartEitherStrength() {
+        for strength in ActivityFocus.Strength.allCases {
+            guard case .unavailable = ActivityFocusLiveBackend.startAvailability(
+                strength: strength, privileged: false
+            ) else {
+                return XCTFail("\(strength) must read unavailable to the unprivileged app")
+            }
+        }
+    }
+
+    /// The reason the interface shows is the backend's own refusal
+    /// for the step that blocks the start — the same words the
+    /// engine would refuse a candidate with.
+    func testTheUnavailableReasonIsTheBackendsOwnRefusal() {
+        guard case .unavailable(let reason) = ActivityFocusLiveBackend.startAvailability(
+            strength: .mild, privileged: false
+        ), case .notReversible(let refusal) = ActivityFocusLiveBackend.exactRestore(
+            step: .nice, privileged: false
+        ) else {
+            return XCTFail("expected both derivations to refuse the unprivileged start")
+        }
+        XCTAssertEqual(reason, refusal)
+    }
+
+    /// Privilege repairs the value step but not the class step:  its
+    /// baseline cannot be read for another process at any privilege,
+    /// so Moderate still cannot start exactly-restorable.
+    func testAPrivilegedAppCanStartMildButNotModerate() {
+        XCTAssertEqual(
+            ActivityFocusLiveBackend.startAvailability(strength: .mild, privileged: true),
+            .available
+        )
+        guard case .unavailable = ActivityFocusLiveBackend.startAvailability(
+            strength: .moderate, privileged: true
+        ) else {
+            return XCTFail("moderate must stay unavailable: the class step has no exact restore")
+        }
+    }
+}
