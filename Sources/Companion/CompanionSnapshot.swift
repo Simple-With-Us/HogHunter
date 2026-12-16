@@ -949,33 +949,18 @@ struct CompanionSnapshot: Codable, Equatable {
     /// block.  True says the Mac will listen, not that this link will be
     /// accepted: the routes also need a Tailscale connection.
     var remoteServerControlAllowed: Bool? = nil
-    /// What the Mac's saved Tame strength will do, as data, so the phone's
-    /// Tame confirmation renders its claim from the strength the Mac will
-    /// actually apply.  Nil from an older Mac, and the phone then makes no
-    /// numeric or scheduling-class claim at all.
-    var macTame: CompanionTameSummary? = nil
-
-    /// The technical line for the phone's Tame confirmation, or nil when
-    /// this snapshot does not say what the Mac will apply — an older
-    /// Mac — so the confirmation claims nothing it does not know.
-    var tameConfirmationDetail: String? { macTame?.technicalDetail }
-}
-
-/// The Mac's saved Tame strength, carried as data:  the scheduling
-/// adjustment it asks for, and whether it also moves a process to the
-/// background scheduling class.  The phone renders the confirmation's
-/// technical line from these two facts, in the same form the Mac's own
-/// settings use, so the words cannot drift from the behavior the way a
-/// copied sentence did.
-struct CompanionTameSummary: Codable, Equatable {
-    var adjustment: Int
-    var backgroundScheduling: Bool
-
-    /// The technical line under the confirmation's plain-English lead.
-    var technicalDetail: String {
-        backgroundScheduling
-            ? "CPU scheduling adjustment: +\(adjustment) (lower priority) · macOS background scheduling."
-            : "CPU scheduling adjustment: +\(adjustment) (lower priority)."
+    /// The phone's Tame confirmation text.  It names no strength, on
+    /// purpose:  the Mac's handler rereads its saved setting when the
+    /// command arrives, and the setting can change between this
+    /// snapshot and that moment — a confirmation naming a strength
+    /// would promise behavior the protocol cannot guarantee (Jet,
+    /// seq 651).  The text says only what is always true:  the
+    /// action uses the Mac's current Tame setting, and the app
+    /// cannot raise the priority back afterwards.
+    static func macTameConfirmation(appName: String, hostName: String) -> String {
+        "Lowers CPU priority for \(appName) so it does not starve other apps on \(hostName)."
+            + "\u{00A0} This uses the Mac's current Tame setting."
+            + "\u{00A0} Hog Hunter cannot raise its priority back afterwards; it stays slowed until it quits."
     }
 }
 
