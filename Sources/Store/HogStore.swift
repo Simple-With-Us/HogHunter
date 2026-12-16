@@ -325,6 +325,13 @@ final class HogStore: ObservableObject {
     /// What the phone's server control routes run, on the two shared
     /// controls above — the same instances the Mac's UI uses.
     let serverActions: CompanionServerActions
+    /// The one Activity Focus session for this run of the app, over the
+    /// live backend.  Creating it only reads the journal; nothing is
+    /// changed until the owner prioritizes something.
+    let focus: ActivityFocusSession
+    /// Set at launch only, when the Focus journal could not be read:
+    /// the one Focus fact the session itself has no outcome to carry.
+    @Published private(set) var focusLaunchNote: String?
     private var maintainObservers = Set<AnyCancellable>()
     private var serverStatusMemo = CompanionServerStatusMemo()
 
@@ -356,6 +363,12 @@ final class HogStore: ObservableObject {
         static let companionCode = "companionCode"
         static let companionPeerID = "companionPeerID"
         static let settingsTab = "settingsTab"
+        static let focusTameStrength = "focusTameStrength"
+        static let focusPrioritizeStrength = "focusPrioritizeStrength"
+        /// Minutes a Prioritize session may run; 0 is No Limit.
+        static let focusDurationMinutes = "focusDurationMinutes"
+        static let focusRemindersEnabled = "focusRemindersEnabled"
+        static let focusReminderIntervalMinutes = "focusReminderIntervalMinutes"
 
         /// Settings keys renamed with the Vacuum -> Maintain rename, mapped
         /// old -> new.  The stored opt-in and the persisted tab selection both
@@ -545,7 +558,20 @@ final class HogStore: ObservableObject {
             isMaintainRunning: { [weak maintainStore] in maintainStore?.isRunningNow ?? false },
             audit: serverAudit ?? CompanionServerActions.defaultAudit
         )
+        self.focus = ActivityFocusSession(
+            controller: ActivityFocusLiveBackend.controller(),
+            clock: ActivityFocusLiveBackend.systemClock()
+        )
         loadSettings()
+        if startImmediately {
+            recoverFocusJournal()
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(applicationWillTerminate),
+                name: NSApplication.willTerminateNotification,
+                object: nil
+            )
+        }
         setupCompanionHandlers()
         observeMaintain()
         tempPolicyObserver = NotificationCenter.default.publisher(for: .tempFileSafetyPolicyChanged)
@@ -709,6 +735,10 @@ final class HogStore: ObservableObject {
         }
 
         samples = Dictionary(uniqueKeysWithValues: snapshot.processes.map { ($0.key, $0) })
+        // A Focus target that has exited ends its session on this tick,
+        // so what was lowered for it is put back promptly rather than
+        // whenever somebody happens to notice.
+        focus.checkTarget()
         // The running-app table is the most expensive thing Hog Hunter does on
         // the main actor (NSWorkspace.shared.runningApplications enumerates
         // ~250 apps and reading four properties off each costs ~40 ms), so it
@@ -1444,7 +1474,9 @@ final class HogStore: ObservableObject {
     func tame(_ row: HogRow) {
         lastError = nil
         lastNotice = nil
-        let outcome = ProcessControl.tame(members: row.keys, fallbackName: row.name)
+        let outcome = ProcessControl.tame(
+            members: row.keys, fallbackName: row.name, strength: currentTameStrength
+        )
         if outcome.actedOn > 0 {
             lastNotice = "Slowed down \(row.name) so it uses less of the Mac."
         } else {
@@ -1467,6 +1499,133 @@ final class HogStore: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             self?.tick()
         }
+    }
+
+    // MARK: - Activity Focus
+
+    /// The Tame strength Settings currently holds.  It is read at the
+    /// moment Tame is used, so changing it never reapplies anything to a
+    /// process that is already slowed.
+    var currentTameStrength: ProcessControl.TameStrength {
+        ActivityFocusSettings.load(from: defaults).tameStrength
+    }
+
+    /// Prioritizes this row's app:  eligible competing processes are
+    /// lowered through the Focus engine, for this one target only.  The
+    /// row's own processes are never changed — Prioritize gives the
+    /// target its edge by lowering the competition, never by raising
+    /// the target.
+    func prioritize(_ row: HogRow) {
+        lastError = nil
+        lastNotice = nil
+        guard let primary = row.keys.first, let targetSample = samples[primary] else {
+            lastError = "That row has no live process to prioritize."
+            return
+        }
+        let settings = ActivityFocusSettings.load(from: defaults)
+        let target = ActivityFocus.Identity(
+            pid: primary.pid, startTime: primary.startTime, uid: targetSample.uid
+        )
+        let outcomes = focus.start(
+            target: target, targetName: row.name,
+            candidates: focusCandidates(excluding: row), settings: settings
+        )
+        if focus.isActive {
+            lastNotice = "Prioritizing \(row.name).\u{00A0} Eligible competing processes were lowered; \(row.name) itself was not changed."
+        } else if outcomes.isEmpty {
+            lastError = "Nothing could be lowered for \(row.name)."
+        } else {
+            lastError = Self.focusLine(for: outcomes[0])
+        }
+    }
+
+    /// Ends the running session:  only this session's changes are put
+    /// back, and the report says plainly about any that could not be.
+    func endPriority() {
+        let outcomes = focus.stop()
+        if outcomes.isEmpty {
+            lastNotice = "Prioritize ended."
+        }
+    }
+
+    /// Dismisses the Focus report once the owner has read it.
+    func clearFocusReport() {
+        focusLaunchNote = nil
+        focus.acknowledgeReport()
+    }
+
+    /// The bounded competitor set for one target:  the heaviest current
+    /// processes, each marked excluded when a protection applies.  The
+    /// engine skips an excluded candidate and names the reason, so the
+    /// report shows the whole scope that was considered.
+    private func focusCandidates(excluding targetRow: HogRow) -> [ActivityFocus.Candidate] {
+        let targetKeys = Set(targetRow.keys)
+        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let heavy = lastProcesses
+            .filter { $0.hasBaseline && $0.cpuPercent >= 10 }
+            .sorted { $0.cpuPercent > $1.cpuPercent }
+            .prefix(12)
+        return heavy.map { sample in
+            var reason: String?
+            if targetKeys.contains(sample.key) {
+                reason = "the chosen app or one of its helpers"
+            } else if sample.key.pid == frontmostPID {
+                reason = "the foreground app"
+            } else if let block = ProcessControl.blockReason(
+                pid: sample.key.pid, uid: sample.uid, name: sample.name
+            ) {
+                reason = block
+            } else if sample.isTamed {
+                reason = "already slowed by Tame; Focus never changes a Tame setting"
+            }
+            return ActivityFocus.Candidate(
+                identity: ActivityFocus.Identity(
+                    pid: sample.key.pid, startTime: sample.key.startTime, uid: sample.uid
+                ),
+                name: sample.name,
+                isExcluded: reason != nil,
+                exclusionReason: reason
+            )
+        }
+    }
+
+    /// One outcome as one report line.  The engine's own words carry the
+    /// restores, the skips and the refusals; an applied change is
+    /// described from its record.
+    static func focusLine(for outcome: ActivityFocus.Outcome) -> String {
+        switch outcome {
+        case .applied(let change, let note):
+            var line = "\(change.name): \(ActivityFocusSession.summary(of: change))."
+            if let note, !note.isEmpty { line += "\u{00A0} \(note)" }
+            return line
+        case .restored(let text), .skipped(let text), .failed(let text),
+             .notReversible(let text):
+            return text
+        }
+    }
+
+    /// Puts back what a crashed or quit run of Focus left changed, once,
+    /// at launch.  A session never resumes:  recovery only reconciles
+    /// the journal, and its outcomes become the report.
+    private func recoverFocusJournal() {
+        switch ActivityFocusJournalStore().contents() {
+        case .journal(let journal) where !journal.entries.isEmpty:
+            _ = focus.recoverOnLaunch()
+        case .unreadable:
+            // The controller refuses every change while the journal
+            // cannot be read; say so where the owner will see it.
+            focusLaunchNote = "The Focus record could not be read, so Focus changed nothing.\u{00A0} A previous session may have changes that were never put back."
+        case .missing, .journal(_):
+            break
+        }
+    }
+
+    /// Quitting ends a running session the same way stopping it does:
+    /// only this session's changes are put back.  A quit that is forced
+    /// past this is covered by the journal and the next launch's
+    /// recovery instead.
+    @objc private func applicationWillTerminate() {
+        _ = focus.stop()
     }
 
     func toggleLoginItem() {
@@ -2445,7 +2604,10 @@ final class HogStore: ObservableObject {
         }
         let isTame = normalized == "tame"
         let outcome = isTame
-            ? ProcessControl.tame(members: target.members, fallbackName: target.name)
+            ? ProcessControl.tame(
+                members: target.members, fallbackName: target.name,
+                strength: ActivityFocusSettings.load(from: defaults).tameStrength
+            )
             : ProcessControl.untame(members: target.members, fallbackName: target.name)
         let acted = outcome.actedOn
         let skipped = outcome.results.count - acted
