@@ -40,10 +40,18 @@ struct ActivityFocusBar: View {
     /// state takes the idle controls' own height class rather than
     /// a session card's.
     private func unavailableCard(_ reason: String) -> some View {
-        // BISECT PROBE (not the shipped form):  renders nothing, to
-        // isolate whether the standing state's height is what costs
-        // the Activity lists their floor in the layout tests.
-        EmptyView()
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "bolt.slash")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Text("Prioritize unavailable on this Mac: \(reason)")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Prioritize unavailable")
     }
 
     private func sessionCard(_ active: ActivityFocusSession.Active) -> some View {
