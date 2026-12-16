@@ -40,7 +40,11 @@ struct ActivityFocusBar: View {
     /// standing state takes a single line of the strip and the
     /// reason is middle-truncated where the panel is narrow:  its
     /// operative end ("could not be put back exactly") stays
-    /// visible, and the row menu carries the full text.
+    /// visible, and the row menu carries the full text.  The
+    /// negative vertical padding is deliberate:  the panel's
+    /// height budget predates a standing state in this strip, so
+    /// the line borrows the section gaps around the strip rather
+    /// than the lists' floor.
     private func unavailableCard(_ reason: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: "bolt.slash")
@@ -53,6 +57,7 @@ struct ActivityFocusBar: View {
                 .truncationMode(.middle)
             Spacer(minLength: 0)
         }
+        .padding(.vertical, -4)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Prioritize unavailable on this Mac: \(reason)")
     }
