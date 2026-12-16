@@ -155,3 +155,93 @@ as tamed.
 - The engine's own outcome wording is slice 1's, surfaced as written.
 - The phone cannot start a Prioritize; HH-278 is a Mac Activity
   feature, and the only phone change is the corrected Tame copy.
+
+## Follow-On — Dec 16, 2026 (Jet, after verifying the seq 639 fix): Tame's own irreversibility
+
+Jet verified the Focus side of the seq 639 blocker at a643eb65 and
+named the remaining gap:  Tame writes priority directly, and what it
+writes has the same irreversibility Focus had.  The audit (XNU
+source read directly — bsd/kern/kern_resource.c):
+
+- The scheduling value:  Tame raises it (lands, unprivileged), and
+  the restore lowers it, which `donice` refuses to any
+  non-superuser (EACCES).  **The value cannot be restored by this
+  app, at any strength.**  Tame also recorded no baseline, so even
+  a permitted restore aimed at 0 rather than the found value.
+- The background class:  its setter (`do_background_proc`) checks
+  ownership only, in both directions, so the write is restorable;
+  but its getter reads the caller's own task, so the class a
+  process held before Tame is unreadable, and the shipped restore
+  cleared the class unconditionally — including for tames that
+  never set it.
+- A denied restore reported the raw system error ("Nothing was
+  restored: <Name>: Operation not permitted.") even when the class
+  step had in fact landed, and multi-step writes were
+  uncompensated in both directions:  a class change left by a
+  failed tame was not even recorded, and a class clear left by a
+  refused restore was reported as total failure.
+
+The treatment, per component, under the issue's own term —
+"surface unsupported/skipped rather than quietly leaving a process
+tamed":
+
+- **Value:  explicit restore-unavailable handling.**  Refusing the
+  write would retire a shipped feature whose slow-down is the
+  product; what was missing was the honesty.  The Mac and iPhone
+  confirmations and Settings now state before applying that Hog
+  Hunter cannot raise a priority back and the slow-down lasts
+  until the process quits.  TameRecord entries (v2) record the
+  baseline read before the change, the value applied, whether this
+  tame set the class, and whether the value can be put back.  A
+  refused restore reports the plain-language reason, a partial
+  restore reports as `.partial`, and the record is rewritten to
+  the true remaining state after every attempt.
+- **Class:  record-gated restore + compensation.**  Restore
+  Priority clears the class only when the record says this app
+  set it (a member with no record keeps the shipped attempt).  In
+  tame, a value failure after the class landed triggers a class
+  rollback, and whatever remains is recorded.
+- The derivation is stated once, apart from the live reads:
+  `ProcessControl.restoreAvailability(step:privileged:)` —
+  value:  privileged only;  class:  available to the owner.
+
+Two acceptance items from the same review:
+
+- **The iPhone Tame confirmation no longer hard-codes the
+  strength.**  It rendered "+20 · macOS background scheduling"
+  while the Mac applied its saved strength (Gentle is +10, no
+  class).  The snapshot now carries the saved strength as data
+  (`CompanionTameSummary`:  adjustment + class flag), the phone
+  renders its technical line from that data, and when an older
+  Mac sends no summary the confirmation makes no numeric or
+  class claim at all.  Fixtures pin Gentle, Moderate, Strong,
+  the strength→summary mapping, and the unknown case.
+- **Prioritize shows its unavailable state.**  Disabled-with-
+  explanation, in the row menu (the item stays visible, disabled,
+  with the reason beside it) and in the Focus bar (a standing
+  unavailable card with the reason).  The state is derived —
+  `ActivityFocusLiveBackend.startAvailability` is `exactRestore`
+  read over the strength's own steps — and `HogStore.prioritize`
+  refuses with the same explanation.  Unprivileged, both
+  strengths are unavailable; privileged, Mild is available and
+  Moderate is not (the class step has no exact restore at any
+  privilege).
+
+Named corners, on the record:  (1) `isTamed`'s background term
+still reads the legacy getter, which answers with Hog Hunter's
+own class rather than the target's; the value signal and the
+record carry the read, and this change makes the restore consult
+the record — the predicate is left as the seq 639 lane left it.
+(2) If a value restore lands while its class clear fails, the
+record keeps the class entry, but the tamed read's stale-record
+drop can still retire that entry when the process reads at its
+baseline; the corner needs a privileged value restore and a
+failed class clear in the same attempt.  (3) Compensation in tame
+puts back the steps the tame itself landed; a process that was
+already in the background class before the tame is
+indistinguishable from one the tame moved, because the class
+cannot be read back.
+
+The pull request remains a held draft, unarmed; nothing here was
+run against a real process outside the repo's own CI test
+pattern, and nothing was installed or run on Jay's Mac.
