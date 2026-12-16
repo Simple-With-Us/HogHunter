@@ -747,6 +747,24 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result["removed_file_bytes"], 7)
         self.assertTrue(target.is_dir())
 
+    def test_partial_lane_unlink_and_failed_inventory_still_report_partial(self):
+        target = self.linked_lane("App", "mixed") / "node_modules"
+        target.mkdir()
+        (target / "package").write_bytes(b"fixture")
+        real_rmdir = os.rmdir
+
+        def held(name, *args, **kwargs):
+            if name == "node_modules":
+                raise OSError("directory still in use")
+            return real_rmdir(name, *args, **kwargs)
+
+        with patch.object(m.os, "rmdir", side_effect=held), \
+                patch.object(self.tool, "files", side_effect=OSError("inventory unavailable")):
+            result = self.tool.execute("run", ["rotated-logs", "fleet-lane-deps"], True)
+        self.assertEqual([s["status"] for s in result["strategies"]], ["failed", "partial"])
+        self.assertEqual(result["removed_file_bytes"], 7)
+        self.assertEqual(result["status"], "partial")
+
     def test_fleet_lane_deps_skips_tracked_trees_and_git_probe_failures(self):
         lane = self.linked_lane("BotFleet", "codex-tracked")
         tracked = lane / "node_modules/vendor/index.js"

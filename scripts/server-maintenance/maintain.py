@@ -2047,7 +2047,8 @@ class Maintenance:
                         item.setdefault("filesystem_mismatches", []).extend(rest)
                         result["filesystem_mismatches"].extend(rest)
             statuses = [s["status"] for s in result["strategies"]]
-            worked = any(s["removed_count"] or s["attempted_count"] for s in result["strategies"])
+            worked = self.lane_deps_touched or any(
+                s["removed_count"] or s["attempted_count"] for s in result["strategies"])
             if "failed" in statuses:
                 result.update(status="partial" if worked else "failed", reason="one or more strategies failed closed")
             elif "partial" in statuses:
