@@ -583,6 +583,24 @@ struct SampleOutcome: Identifiable {
 struct DashboardView: View {
     let snapshot: CompanionSnapshot
     @Bindable var model: CompanionModel
+
+    /// What the Tame confirmation says.  The technical line comes
+    /// from the snapshot's own summary of the Mac's saved Tame
+    /// strength — the strength the Mac will actually apply — and
+    /// when an older Mac does not send one, the line is omitted
+    /// entirely:  the confirmation makes no numeric or
+    /// scheduling-class claim it does not know.  The last sentence
+    /// is there because the Mac cannot undo a tame:  its priority
+    /// can be lowered from here, and only a privileged process can
+    /// raise it back.
+    private var tameConfirmationText: String {
+        var text = "Lowers CPU priority for \(pendingTameRow?.name ?? "this app") so it does not starve other apps on \(snapshot.hostName)."
+        if let detail = snapshot.tameConfirmationDetail {
+            text += "\u{00A0} \(detail)"
+        }
+        text += "\u{00A0} Hog Hunter cannot raise its priority back afterwards; it stays slowed until it quits."
+        return text
+    }
     /// The screenshot lane's flags keep their old names (HH-212) and land
     /// on the tab that now owns the surface: the Mac's three viewing panes
     /// on the Mac tab, Maintenance and the Disk Cleaner on Upkeep, and
@@ -1065,7 +1083,7 @@ struct DashboardView: View {
         } message: {
             Text(pendingTameAction == "untame"
                 ? "Restores normal CPU scheduling priority for \(pendingTameRow?.name ?? "this app") on \(snapshot.hostName)."
-                : "Lowers CPU priority for \(pendingTameRow?.name ?? "this app") so it does not starve other apps on \(snapshot.hostName).\u{00A0} CPU scheduling adjustment: +20 (lower priority) · macOS background scheduling.")
+                : tameConfirmationText)
         }
         .alert(
             lastTameOutcome?.result.error != nil
