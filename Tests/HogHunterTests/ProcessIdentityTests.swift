@@ -44,10 +44,35 @@ final class ProcessIdentityTests: XCTestCase {
         let outcome = ProcessControl.tame(members: [key], fallbackName: "sleep")
         XCTAssertEqual(outcome.actedOn, 1)
         XCTAssertEqual(nice(key), 20)
-        XCTAssertTrue(ProcessControl.isTamed(pid: key.pid))
+        XCTAssertTrue(ProcessControl.isTamed(key))
         // Restoring is not asserted: lowering a nice value needs root on
         // macOS (EACCES), so untame cannot succeed for an ordinary user.
         // Filed as a follow-up on the board; it is outside this batch.
+    }
+
+    /// Gentle asks for 10 and changes no scheduling class — below the
+    /// strong signal the tamed read used to require (a value of 15 or
+    /// the background class), so a Gentle-tamed process read as
+    /// untamed and its row offered Tame again instead of Restore
+    /// Priority.  It reads as tamed now, from Tame's own record.
+    func testGentleTameReadsAsTamed() throws {
+        let key = try spawnSleeper()
+        let outcome = ProcessControl.tame(members: [key], fallbackName: "sleep", strength: .gentle)
+        XCTAssertEqual(outcome.actedOn, 1)
+        XCTAssertEqual(nice(key), 10)
+        XCTAssertTrue(ProcessControl.isTamed(key))
+    }
+
+    /// The record must not widen the read:  a process lowered to the
+    /// same value by something other than Tame is not Tame's to
+    /// restore, and does not read as tamed.
+    func testAProcessLoweredOutsideTameDoesNotReadAsTamed() throws {
+        let key = try spawnSleeper()
+        errno = 0
+        let result = setpriority(PRIO_PROCESS, id_t(key.pid), 10)
+        XCTAssertEqual(result, 0, String(cString: strerror(errno)))
+        XCTAssertEqual(nice(key), 10)
+        XCTAssertFalse(ProcessControl.isTamed(key))
     }
 
     func testTameLeavesARecycledPidAlone() throws {
@@ -124,6 +149,53 @@ final class ProcessIdentityTests: XCTestCase {
     func testAnEmptyRowSaysItIsOnlyInHistory() {
         let outcome = ProcessControl.quit(members: [], fallbackName: "Gone", force: false)
         XCTAssertEqual(outcome.message, "That hog is only in history.\u{00A0} Switch to Now to act on a live process.")
+    }
+}
+
+/// Tame's own record, and the tamed decision it feeds:  the record is
+/// keyed by the full identity, and the decision takes Gentle's value
+/// as tamed only when the record says this app put it there.
+final class TameRecordTests: XCTestCase {
+    private func suite() -> UserDefaults {
+        UserDefaults(suiteName: "tame-record-\(UUID().uuidString)")!
+    }
+
+    func testTheRecordRoundTripsByIdentity() {
+        let defaults = suite()
+        let key = ProcessKey(pid: 4242, startTime: 99)
+        XCTAssertFalse(ProcessControl.TameRecord.contains(key, in: defaults))
+        ProcessControl.TameRecord.record([key], in: defaults)
+        XCTAssertTrue(ProcessControl.TameRecord.contains(key, in: defaults))
+        // The same pid with another start time is another process.
+        XCTAssertFalse(ProcessControl.TameRecord.contains(
+            ProcessKey(pid: 4242, startTime: 100), in: defaults
+        ))
+        ProcessControl.TameRecord.forget([key], in: defaults)
+        XCTAssertFalse(ProcessControl.TameRecord.contains(key, in: defaults))
+    }
+
+    func testTheTamedDecision() {
+        // The strong signal stands on its own.
+        XCTAssertTrue(ProcessControl.isTamed(
+            schedulingValue: 20, backgroundClass: false, recordedByTame: false
+        ))
+        XCTAssertTrue(ProcessControl.isTamed(
+            schedulingValue: 0, backgroundClass: true, recordedByTame: false
+        ))
+        // Gentle's 10 reads as tamed only from Tame's own record.
+        XCTAssertTrue(ProcessControl.isTamed(
+            schedulingValue: 10, backgroundClass: false, recordedByTame: true
+        ))
+        XCTAssertFalse(ProcessControl.isTamed(
+            schedulingValue: 10, backgroundClass: false, recordedByTame: false
+        ))
+        // A recorded process restored elsewhere no longer reads as tamed.
+        XCTAssertFalse(ProcessControl.isTamed(
+            schedulingValue: 0, backgroundClass: false, recordedByTame: true
+        ))
+        XCTAssertFalse(ProcessControl.isTamed(
+            schedulingValue: nil, backgroundClass: false, recordedByTame: true
+        ))
     }
 }
 
