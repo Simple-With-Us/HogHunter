@@ -2617,7 +2617,7 @@ final class HogStore: ObservableObject {
             if case .blocked = $0.outcome { return false }
             return true
         }
-        let isNowTamed = !tameable.isEmpty && tameable.allSatisfy { ProcessControl.isTamed(pid: $0.key.pid) }
+        let isNowTamed = !tameable.isEmpty && tameable.allSatisfy { ProcessControl.isTamed($0.key) }
         let verb = isTame ? "tamed" : "restored"
         let response = CompanionTameResponse(
             status: acted > 0 ? "ok" : Self.failureStatus(outcome),
