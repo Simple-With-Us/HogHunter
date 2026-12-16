@@ -45,9 +45,12 @@ final class ProcessIdentityTests: XCTestCase {
         XCTAssertEqual(outcome.actedOn, 1)
         XCTAssertEqual(nice(key), 20)
         XCTAssertTrue(ProcessControl.isTamed(key))
-        // Restoring is not asserted: lowering a nice value needs root on
-        // macOS (EACCES), so untame cannot succeed for an ordinary user.
-        // Filed as a follow-up on the board; it is outside this batch.
+        // Restoring is not asserted here: lowering a scheduling value
+        // needs root on macOS (EACCES), so untame cannot succeed for
+        // an ordinary user.  What the refused restore must do —
+        // report itself plainly and leave the record stating the
+        // true remaining state — is asserted in
+        // testUntameOfAGentleTameReportsTheRestoreRefusalPlainly.
     }
 
     /// Gentle asks for 10 and changes no scheduling class — below the
@@ -189,11 +192,22 @@ final class TameRecordTests: XCTestCase {
         UserDefaults(suiteName: "tame-record-\(UUID().uuidString)")!
     }
 
+    private func entry(
+        _ key: ProcessKey, baseline: Int? = 0, applied: Int? = 10,
+        backgroundClass: Bool = false, restoreAvailable: Bool = false
+    ) -> ProcessControl.TameRecord.Entry {
+        ProcessControl.TameRecord.Entry(
+            key: key, baselineValue: baseline, appliedValue: applied,
+            appliedBackgroundClass: backgroundClass,
+            valueRestoreAvailable: restoreAvailable
+        )
+    }
+
     func testTheRecordRoundTripsByIdentity() {
         let defaults = suite()
         let key = ProcessKey(pid: 4242, startTime: 99)
         XCTAssertFalse(ProcessControl.TameRecord.contains(key, in: defaults))
-        ProcessControl.TameRecord.record([key], in: defaults)
+        ProcessControl.TameRecord.record([entry(key)], in: defaults)
         XCTAssertTrue(ProcessControl.TameRecord.contains(key, in: defaults))
         // The same pid with another start time is another process.
         XCTAssertFalse(ProcessControl.TameRecord.contains(
@@ -201,6 +215,53 @@ final class TameRecordTests: XCTestCase {
         ))
         ProcessControl.TameRecord.forget([key], in: defaults)
         XCTAssertFalse(ProcessControl.TameRecord.contains(key, in: defaults))
+    }
+
+    /// The entry carries the attempt and its restore state — what
+    /// was found, what was applied, whether this tame set the class,
+    /// and whether the value can be put back — because the restore
+    /// and the tamed read both work from the record, not from a
+    /// re-read of state the system will not give back.
+    func testAnEntryCarriesTheAttemptAndItsRestoreState() {
+        let defaults = suite()
+        let key = ProcessKey(pid: 4242, startTime: 99)
+        let written = entry(
+            key, baseline: 3, applied: 20, backgroundClass: true, restoreAvailable: false
+        )
+        ProcessControl.TameRecord.record([written], in: defaults)
+        XCTAssertEqual(ProcessControl.TameRecord.entry(for: key, in: defaults), written)
+    }
+
+    /// A later record for the same process replaces the earlier
+    /// one:  after a partial restore, the entry states what remains,
+    /// not what the tame first applied.
+    func testALaterEntryReplacesTheEarlierOne() {
+        let defaults = suite()
+        let key = ProcessKey(pid: 4242, startTime: 99)
+        ProcessControl.TameRecord.record(
+            [entry(key, applied: 20, backgroundClass: true)], in: defaults
+        )
+        let remaining = entry(key, applied: 20, backgroundClass: false)
+        ProcessControl.TameRecord.record([remaining], in: defaults)
+        XCTAssertEqual(ProcessControl.TameRecord.entry(for: key, in: defaults), remaining)
+    }
+
+    /// Records written by the identity-only record carry over:  the
+    /// Tame they came from was the strong one, so a bare key decodes
+    /// as a value of 20 with the class set and no baseline.
+    func testTheIdentityOnlyRecordCarriesOver() throws {
+        let defaults = suite()
+        let key = ProcessKey(pid: 4242, startTime: 99)
+        let legacy = try JSONEncoder().encode([key])
+        defaults.set(legacy, forKey: "ProcessControl.tamedProcesses")
+        let carried = try XCTUnwrap(
+            ProcessControl.TameRecord.entry(for: key, in: defaults)
+        )
+        XCTAssertEqual(carried.appliedValue, 20)
+        XCTAssertTrue(carried.appliedBackgroundClass)
+        XCTAssertNil(carried.baselineValue)
+        XCTAssertFalse(carried.valueRestoreAvailable)
+        XCTAssertNil(defaults.data(forKey: "ProcessControl.tamedProcesses"))
     }
 
     func testTheTamedDecision() {
