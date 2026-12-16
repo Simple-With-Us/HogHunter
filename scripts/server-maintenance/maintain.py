@@ -93,11 +93,10 @@ LANE_DEPS_ROOT = "/mnt/fleet-extra/apps/lanes"
 LANE_DEPS_AGE = 3 * 86400
 # Mirrors scripts/vacuum/lanes.py REGENERABLE_NAMES.  The fleet's dependency
 # step never deletes removal-only .mypy_cache/.ruff_cache on its own, and
-# dist/build folders are deleted only when git check-ignore confirms ignored.
+# every directory must be both untracked and explicitly ignored by Git.
 LANE_DEPS_NAMES = frozenset(("node_modules", ".next", ".turbo", "dist", "build",
                              ".gradle", "DerivedData", "Pods", "__pycache__",
                              ".venv", ".pytest_cache"))
-LANE_DEPS_IGNORED_ONLY_NAMES = frozenset(("dist", "build"))
 LANE_DEPS_WALK_LIMIT = 300000
 LANE_DEPS_SHARDS = 7
 LANE_SELECTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -296,7 +295,7 @@ class Maintenance:
         if identity is not None:
             uid, gid, groups = identity
             child_env.update(HOME="/nonexistent", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
-                             GIT_LITERAL_PATHSPECS="1", GIT_OPTIONAL_LOCKS="0")
+                             GIT_OPTIONAL_LOCKS="0")
             credentials.update(user=uid, group=gid, extra_groups=groups)
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 start_new_session=True, env=child_env, **credentials)
@@ -920,8 +919,12 @@ class Maintenance:
         identity = self.lane_git_identity()
         if not self.lane_git_binding(lane_path, identity[0]):
             return 128, ""
+        # check-ignore rejects Git's literal pathspec magic, even when set
+        # through the environment.  It takes filenames.  Prefix relative
+        # paths so a leading colon cannot be parsed as pathspec magic.
+        options = ["--literal-pathspecs"] if args[0] == "ls-files" else []
         return self.runner(["/usr/bin/git", "-c", "core.fsmonitor=false", "-C", str(lane_path),
-                            *args, "--", relative], identity=identity)
+                            *options, *args, "--", "./" + relative], identity=identity)
 
     def has_tracked_files(self, lane_path, target_path):
         """Return True (fail closed) if git tracks any file under target_path or if git fails."""
@@ -942,14 +945,10 @@ class Maintenance:
         return code == 0
 
     def lane_tree_blocked_by_git(self, lane_path, target_path):
-        """Fail closed if git tracks anything inside target_path, if a dist/build
-        folder is not git-ignored, or if git probes fail."""
+        """A familiar directory name alone does not establish that it is disposable."""
         target = Path(target_path)
-        if self.has_tracked_files(lane_path, target):
-            return True
-        if target.name in LANE_DEPS_IGNORED_ONLY_NAMES:
-            return not self.is_git_ignored(lane_path, target)
-        return False
+        return self.has_tracked_files(lane_path, target) or not self.is_git_ignored(lane_path, target)
+
     @staticmethod
     def lane_dep_shard(selector, cycle):
         # A new assignment each cycle avoids permanently colliding large lanes.

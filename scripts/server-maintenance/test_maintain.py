@@ -783,15 +783,40 @@ class MaintenanceTests(unittest.TestCase):
         lane = self.linked_lane("App", "first")
         relative = "日本語[docs]/node_modules"
         dep = self.make_file(f"mnt/fleet-extra/apps/lanes/App/first/{relative}/index.js", b"x")
-        with patch.object(self.tool, "runner", side_effect=[(0, ""), (128, "")]) as runner:
+        with patch.object(self.tool, "runner", side_effect=[(0, ""), (0, ""), (128, "")]) as runner:
             result = self.tool.execute("run", ["fleet-lane-deps"], True)
         self.assertEqual(result["candidate_count"], 1)
         self.assertEqual(result["strategies"][0]["removed_count"], 0)
         self.assertTrue(dep.exists())
-        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(runner.call_count, 3)
         for call in runner.call_args_list:
-            self.assertEqual(call.args[0][-2:], ["--", relative])
+            self.assertEqual(call.args[0][-2:], ["--", "./" + relative])
             self.assertEqual(call.kwargs["identity"], self.tool.lane_git_identity())
+
+    def test_real_git_distinguishes_ignored_tracked_and_untracked_work(self):
+        repo = self.tool.path("/mnt/fleet-extra/Code/App")
+        lane = self.tool.path("/mnt/fleet-extra/apps/lanes/App/first")
+        repo.mkdir(parents=True)
+        lane.parent.mkdir(parents=True)
+        def git(root, *args):
+            subprocess.run(["/usr/bin/git", "-C", str(root), "-c", "user.name=Test",
+                            "-c", "user.email=test@example.invalid", *args], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env={"HOME": str(self.root), "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"})
+        git(repo, "init")
+        (repo / ".gitignore").write_text("dist/\nnode_modules/\n")
+        git(repo, "add", ".gitignore")
+        git(repo, "commit", "-m", "fixture")
+        git(repo, "worktree", "add", "--detach", str(lane))
+        # Exercise the production subprocess environment without needing root.
+        self.tool.runner = lambda argv, **_: self.tool.command(argv, identity=(None, None, None))
+        for name in ("dist", ":日本語[docs]/node_modules", ".venv"):
+            target = lane / name
+            target.mkdir(parents=True)
+            (target / "work").write_text("retain unless ignored")
+            self.assertEqual(self.tool.lane_tree_blocked_by_git(lane, target), name == ".venv")
+            git(lane, "--literal-pathspecs", "add", "--force", "--", name + "/work")
+            self.assertTrue(self.tool.lane_tree_blocked_by_git(lane, target))
 
     @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "requires root on Linux")
     def test_command_drops_uid_gid_and_supplementary_groups(self):
@@ -857,7 +882,7 @@ class MaintenanceTests(unittest.TestCase):
 
         def git_stub(argv, **_):
             if "check-ignore" in argv:
-                return (0, "") if argv[-1] == "dist" else (1, "")
+                return (0, "") if argv[-1] == "./dist" else (1, "")
             return (0, "")
 
         self.tool.runner = git_stub
