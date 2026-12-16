@@ -54,12 +54,17 @@ enum ProcessControl {
         case changed
         /// Blocked by ownership, the denylist, or being Hog Hunter itself.
         case blocked(String)
+        /// Part of the change was put back; the rest could not be.
+        /// Only a restore produces this:  its steps are separate, and
+        /// one landing while another is refused is reported as what
+        /// it is — not rounded down to a failure or up to a success.
+        case partial(String)
         case failed(String)
 
         var isAction: Bool {
             switch self {
             case .asked, .forced: return true
-            case .changed, .blocked, .failed: return false
+            case .changed, .blocked, .partial, .failed: return false
             }
         }
     }
@@ -87,6 +92,7 @@ enum ProcessControl {
                 switch result.outcome {
                 case .changed: reasons.append("\(result.name) changed since sampling")
                 case .blocked(let why): reasons.append("\(result.name) is \(why)")
+                case .partial(let why): reasons.append("\(result.name): \(why)")
                 case .failed(let why): reasons.append("\(result.name): \(why)")
                 case .asked, .forced: continue
                 }
@@ -94,7 +100,16 @@ enum ProcessControl {
             guard !reasons.isEmpty else { return nil }
             let listed = reasons.prefix(3).joined(separator: ", ")
             let extra = reasons.count > 3 ? ", and \(reasons.count - 3) more" : ""
-            if actedOn == 0 { return "Nothing was \(pastTense): \(listed)\(extra)." }
+            if actedOn == 0 {
+                // A partial restore put part of a change back:  the
+                // line must not claim nothing happened.
+                let anyPartial = results.contains {
+                    if case .partial = $0.outcome { return true }
+                    return false
+                }
+                if anyPartial { return "Partly \(pastTense): \(listed)\(extra)." }
+                return "Nothing was \(pastTense): \(listed)\(extra)."
+            }
             return "\(pastTense.capitalized) \(actedOn), skipped \(listed)\(extra)."
         }
     }
@@ -184,12 +199,39 @@ enum ProcessControl {
     /// answer a double gives is then the answer production gives, not
     /// a copy of it.  The pattern is the Focus backend's `exactRestore`.
     static func restoreAvailability(step: TameStep, privileged: Bool) -> Bool {
-        // Restore Priority is Tame's own shipped path, offered for the
-        // processes Tame changed, on the understanding that the
-        // ownership which let this app change a process is also what
-        // lets it change the process back.
-        return true
+        switch step {
+        case .schedulingValue:
+            // Putting the value back always means lowering it — Tame
+            // only ever raises it — and donice, the function under
+            // setpriority in Apple's published XNU source, refuses
+            // exactly that to any caller that is not the superuser
+            // (EACCES), the owner included.  The restore is available
+            // only to a privileged process; the shipping app is not
+            // one, so a value Tame sets stays set until the process
+            // quits.  That is stated to the owner before Tame is
+            // applied, recorded with the tame, and reported plainly
+            // when a restore is refused — never discovered from a
+            // raw system error after the fact.
+            return privileged
+        case .backgroundClass:
+            // The class setter (do_background_proc in the same
+            // source) checks ownership only, in both directions:
+            // the app that moved its owner's process into the
+            // background class may move it back out.  What no caller
+            // can do is read the class the process held before —
+            // the getter reads the caller's own state — so this
+            // restore is gated on Tame's record of having set the
+            // class, not on a read.
+            return true
+        }
     }
+
+    /// Why a restore of the scheduling value was refused, in the
+    /// owner's words.  The raw system error ("Operation not
+    /// permitted") names the refusal without explaining it; this is
+    /// the explanation every restore report uses instead.
+    static let restoreUnavailableReason =
+        "macOS will not let Hog Hunter raise its priority back — only a privileged process can do that, so it stays slowed until it quits"
 
     /// Whether the process is running tamed.
     ///
@@ -234,25 +276,66 @@ enum ProcessControl {
         return schedulingValue > 0
     }
 
-    /// The processes Tame itself changed and has not restored, by the
-    /// identity each was sampled with.
+    /// The record of what Tame itself changed and has not put back.
     ///
-    /// The record is kept across launches because a tame is:  it is
-    /// written when a tame lands and removed when its restore lands,
-    /// and the read above drops a record whose process no longer
-    /// holds the lowered value.  Nothing but Tame's own landed actions
-    /// ever writes it.
+    /// An entry is written when a tame lands — in full, or in part:
+    /// a class change left behind by a failed value step is recorded
+    /// too, once its compensation has been attempted, so the record
+    /// never denies a change Tame made.  An entry is removed when
+    /// its restore lands in full, and rewritten to what remains
+    /// when a restore lands in part or is refused, so the record
+    /// always states the true remaining state.  The record is kept
+    /// across launches because a tame is.
+    ///
+    /// Records written by the identity-only record (a bare list of
+    /// keys, from before the entries) are carried over on first
+    /// read:  the Tame they came from was the strong one, so each
+    /// key decodes as that tame — a value of 20 with the class set
+    /// and no baseline recorded.
     enum TameRecord {
-        private static let defaultsKey = "ProcessControl.tamedProcesses"
+        /// One process Tame changed, and what remains of the change.
+        struct Entry: Codable, Equatable {
+            var key: ProcessKey
+            /// The scheduling value the process held when Tame
+            /// changed it, read just before the change.  Nil when it
+            /// could not be read, and for carried-over records.
+            var baselineValue: Int?
+            /// The scheduling value this tame asked for, when that
+            /// step landed.  Nil when the value step did not land.
+            var appliedValue: Int?
+            /// Whether this tame moved the process to the background
+            /// scheduling class.  Restore Priority clears the class
+            /// only for entries that say so:  the class a process
+            /// held before Tame cannot be read back, so the record
+            /// is the only proof of whose change it is.
+            var appliedBackgroundClass: Bool
+            /// Whether this app can put the scheduling value back,
+            /// from `restoreAvailability` at the moment of the tame:
+            /// the restore state travels with the record instead of
+            /// being re-guessed when the restore is attempted.
+            var valueRestoreAvailable: Bool
+        }
+
+        private static let defaultsKey = "ProcessControl.tamedProcessEntries"
+        private static let legacyDefaultsKey = "ProcessControl.tamedProcesses"
         private static let lock = NSLock()
         private static let cap = 200
 
-        static func record(_ keys: [ProcessKey], in defaults: UserDefaults = .standard) {
-            guard !keys.isEmpty else { return }
+        /// Records entries, replacing any entry for the same
+        /// process:  a later attempt's remaining state supersedes
+        /// an earlier record of the same change.
+        static func record(_ entries: [Entry], in defaults: UserDefaults = .standard) {
+            guard !entries.isEmpty else { return }
             lock.lock()
             defer { lock.unlock() }
             var stored = load(from: defaults)
-            for key in keys where !stored.contains(key) { stored.append(key) }
+            for entry in entries {
+                if let index = stored.firstIndex(where: { $0.key == entry.key }) {
+                    stored[index] = entry
+                } else {
+                    stored.append(entry)
+                }
+            }
             save(Array(stored.suffix(cap)), to: defaults)
         }
 
@@ -261,27 +344,51 @@ enum ProcessControl {
             lock.lock()
             defer { lock.unlock() }
             let drop = Set(keys)
-            save(load(from: defaults).filter { !drop.contains($0) }, to: defaults)
+            save(load(from: defaults).filter { !drop.contains($0.key) }, to: defaults)
+        }
+
+        static func entry(for key: ProcessKey, in defaults: UserDefaults = .standard) -> Entry? {
+            lock.lock()
+            defer { lock.unlock() }
+            return load(from: defaults).first { $0.key == key }
         }
 
         static func contains(_ key: ProcessKey, in defaults: UserDefaults = .standard) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return load(from: defaults).contains(key)
+            entry(for: key, in: defaults) != nil
         }
 
-        private static func load(from defaults: UserDefaults) -> [ProcessKey] {
-            guard let data = defaults.data(forKey: defaultsKey),
-                  let keys = try? JSONDecoder().decode([ProcessKey].self, from: data)
-            else { return [] }
-            return keys
+        private static func load(from defaults: UserDefaults) -> [Entry] {
+            if let data = defaults.data(forKey: defaultsKey),
+               let entries = try? JSONDecoder().decode([Entry].self, from: data) {
+                return entries
+            }
+            // The identity-only record from before the entries.
+            // Its tames were the strong behavior, so each key
+            // carries over as that tame, with no baseline.
+            if let data = defaults.data(forKey: legacyDefaultsKey),
+               let keys = try? JSONDecoder().decode([ProcessKey].self, from: data) {
+                let carried = keys.map {
+                    Entry(
+                        key: $0, baselineValue: nil, appliedValue: 20,
+                        appliedBackgroundClass: true,
+                        valueRestoreAvailable: restoreAvailability(
+                            step: .schedulingValue, privileged: geteuid() == 0
+                        )
+                    )
+                }
+                save(carried, to: defaults)
+                defaults.removeObject(forKey: legacyDefaultsKey)
+                return carried
+            }
+            return []
         }
 
-        private static func save(_ keys: [ProcessKey], to defaults: UserDefaults) {
-            guard let data = try? JSONEncoder().encode(keys) else { return }
+        private static func save(_ entries: [Entry], to defaults: UserDefaults) {
+            guard let data = try? JSONEncoder().encode(entries) else { return }
             defaults.set(data, forKey: defaultsKey)
         }
     }
+
 
     /// Throttles every live member at the strength Tame has always used:
     /// the background scheduling class and nice level 20.
@@ -292,51 +399,175 @@ enum ProcessControl {
 
     /// Throttles every live member to the given strength.
     ///
-    /// At Strong both calls must land: a nice change without the matching
-    /// background scheduling class would report success for a half-tamed
-    /// process.  The gentler strengths ask for the scheduling value only
-    /// and leave the process's scheduling class as it was found.
+    /// The value the process was found at is read before anything is
+    /// written and recorded with the tame:  it is the value a
+    /// restore aims for.  The steps land in order — the background
+    /// class first at Strong, then the scheduling value — and a
+    /// step that fails after an earlier one landed is compensated:
+    /// the landed step is put back before the failure is reported,
+    /// and whatever could not be put back is recorded, so a partial
+    /// tame is never left invisible.  The gentler strengths ask for
+    /// the scheduling value only and leave the process's scheduling
+    /// class as it was found.
     @discardableResult
     static func tame(
         members: [ProcessKey], fallbackName: String, strength: TameStrength
     ) -> QuitOutcome {
+        // What landed per member, by pid:  the baseline read before
+        // the change, and the steps still in place when the action
+        // finished, after any compensation.
+        var landed: [pid_t: (baseline: Int?, value: Bool, backgroundClass: Bool)] = [:]
         let outcome = apply(to: members, fallbackName: fallbackName, pastTense: "tamed") { pid in
+            let baseline = schedulingValue(of: pid)
+            var classLanded = false
             if strength.usesBackgroundScheduling {
                 errno = 0
                 let darwinRes = setpriority(PRIO_DARWIN_PROCESS, id_t(pid), PRIO_DARWIN_BG)
                 let darwinErr = errno
                 guard darwinRes == 0 else {
+                    landed[pid] = (baseline, false, false)
                     return .failed(String(cString: strerror(darwinErr)))
                 }
+                classLanded = true
             }
             errno = 0
             let niceRes = setpriority(PRIO_PROCESS, id_t(pid), Int32(strength.requestedValue))
             let niceErr = errno
-            guard niceRes == 0 else { return .failed(String(cString: strerror(niceErr))) }
+            guard niceRes == 0 else {
+                // Compensate:  put the class back before reporting,
+                // so the failure leaves the process as it was found.
+                // If the compensation itself is refused, what remains
+                // is recorded below — never silently left.
+                var classRemains = false
+                if classLanded {
+                    errno = 0
+                    classRemains = setpriority(PRIO_DARWIN_PROCESS, id_t(pid), 0) != 0
+                }
+                landed[pid] = (baseline, false, classRemains)
+                return .failed(String(cString: strerror(niceErr)))
+            }
+            landed[pid] = (baseline, true, classLanded)
             return .asked
         }
         // The record of what Tame itself changed is what lets the
-        // gentler strengths read as tamed later — see isTamed.
-        TameRecord.record(outcome.results.filter { $0.outcome == .asked }.map(\.key))
+        // gentler strengths read as tamed later — see isTamed — and
+        // what the restore works from.  A partial landing that
+        // survived compensation is recorded too.
+        let valueRestoreAvailable = restoreAvailability(
+            step: .schedulingValue, privileged: geteuid() == 0
+        )
+        var entries: [TameRecord.Entry] = []
+        for result in outcome.results {
+            guard let state = landed[result.key.pid] else { continue }
+            guard result.outcome == .asked || state.backgroundClass else { continue }
+            entries.append(TameRecord.Entry(
+                key: result.key,
+                baselineValue: state.baseline,
+                appliedValue: state.value ? strength.requestedValue : nil,
+                appliedBackgroundClass: state.backgroundClass,
+                valueRestoreAvailable: valueRestoreAvailable
+            ))
+        }
+        TameRecord.record(entries)
         return outcome
     }
 
-    /// Restores standard scheduling priority to every live member.
+    /// Puts back what Tame changed, per member, step by step.
+    ///
+    /// The value goes back to the one the process was found at (the
+    /// record's baseline), or to 0 when no baseline was recorded.
+    /// The background class is cleared only when the record says
+    /// this app set it — a member with no record keeps the shipped
+    /// behavior and is attempted, because the record cannot speak
+    /// for it — and never for a tame that did not set it:  clearing
+    /// a class this app did not set would change the process in a
+    /// way Tame never made, and the class cannot be read back to
+    /// check whose it is.
+    ///
+    /// A refused step is reported as what it is.  The value's
+    /// refusal is the expected one for this app — the kernel will
+    /// not let an unprivileged process lower a value back — and it
+    /// is reported with `restoreUnavailableReason`, not the raw
+    /// system error.  When one step lands and the other is refused
+    /// the outcome is `.partial`, and the record is rewritten to
+    /// what remains, so the state the record states is the state
+    /// the process is in.
     @discardableResult
     static func untame(members: [ProcessKey], fallbackName: String) -> QuitOutcome {
+        let byPid = Dictionary(
+            members.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first }
+        )
+        var restoredKeys: [ProcessKey] = []
+        var remainingEntries: [TameRecord.Entry] = []
         let outcome = apply(to: members, fallbackName: fallbackName, pastTense: "restored") { pid in
+            guard let key = byPid[pid] else {
+                return .failed("the process could not be identified")
+            }
+            let entry = TameRecord.entry(for: key)
+            let clearClass = entry?.appliedBackgroundClass ?? true
+            var classLanded = false
+            var classErr: Int32 = 0
+            if clearClass {
+                errno = 0
+                classLanded = setpriority(PRIO_DARWIN_PROCESS, id_t(pid), 0) == 0
+                classErr = errno
+            }
+            let target = entry?.baselineValue ?? 0
             errno = 0
-            let darwinRes = setpriority(PRIO_DARWIN_PROCESS, id_t(pid), 0)
-            let darwinErr = errno
-            errno = 0
-            let niceRes = setpriority(PRIO_PROCESS, id_t(pid), 0)
-            let niceErr = errno
-            guard darwinRes == 0 else { return .failed(String(cString: strerror(darwinErr))) }
-            guard niceRes == 0 else { return .failed(String(cString: strerror(niceErr))) }
-            return .asked
+            let valueLanded = setpriority(PRIO_PROCESS, id_t(pid), Int32(target)) == 0
+            let valueErr = errno
+            if valueLanded {
+                if clearClass && !classLanded {
+                    // The value is back; the class is not.  The
+                    // record keeps the class as this app's remaining
+                    // change.
+                    remainingEntries.append(TameRecord.Entry(
+                        key: key,
+                        baselineValue: entry?.baselineValue,
+                        appliedValue: nil,
+                        appliedBackgroundClass: true,
+                        valueRestoreAvailable: entry?.valueRestoreAvailable ?? true
+                    ))
+                    return .partial(
+                        "its priority was put back, but its background scheduling could not be changed back (\(String(cString: strerror(classErr))))"
+                    )
+                }
+                restoredKeys.append(key)
+                return .asked
+            }
+            // The value step was refused or failed.  Record what
+            // remains:  the value is still applied, and the class
+            // remains only when this tame set it and the clear did
+            // not land.
+            let classRemains = (entry?.appliedBackgroundClass ?? false)
+                && !(clearClass && classLanded)
+            remainingEntries.append(TameRecord.Entry(
+                key: key,
+                baselineValue: entry?.baselineValue,
+                appliedValue: entry?.appliedValue ?? schedulingValue(of: pid),
+                appliedBackgroundClass: classRemains,
+                valueRestoreAvailable: false
+            ))
+            let reason = (valueErr == EPERM || valueErr == EACCES)
+                ? restoreUnavailableReason
+                : String(cString: strerror(valueErr))
+            if entry?.appliedBackgroundClass == true && clearClass && classLanded {
+                return .partial("its background scheduling was put back, but \(reason)")
+            }
+            return .failed(reason)
         }
-        TameRecord.forget(outcome.results.filter { $0.outcome == .asked }.map(\.key))
+        TameRecord.forget(restoredKeys)
+        TameRecord.record(remainingEntries)
         return outcome
+    }
+
+    /// The scheduling value a live process currently holds, or nil
+    /// when it cannot be read.  Unlike the background class, the
+    /// value read names the target itself.
+    private static func schedulingValue(of pid: pid_t) -> Int? {
+        errno = 0
+        let value = getpriority(PRIO_PROCESS, id_t(pid))
+        return errno == 0 ? Int(value) : nil
     }
 
     /// The one place an action reaches a process.  Per member: the pid must
