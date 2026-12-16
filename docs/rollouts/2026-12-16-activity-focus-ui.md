@@ -95,6 +95,58 @@ made, never guessed at.  The cost slice 1 named is surfaced, not
 hidden:  any restore the engine refuses stays in the journal and in
 the session report until something resolves it.
 
+## Correction — Dec 16, 2026 (Jet, seq 639)
+
+The section above, "The Backend Decision Slice 1 Left Open", is
+**retracted** in its central claim.  It said:  "The ordinary
+scheduling value can be read for another process and restored
+exactly — the shipped Restore Priority path is the proof — so that
+step is reversible for the owner's own processes."  That is wrong.
+
+Focus only ever raises a competitor's scheduling value (the baseline
+plus 5 or 10), so the exact restore always asks the kernel for a
+lower value than the process then holds.  In Apple's published XNU
+source, donice — the function under setpriority — returns EACCES for
+exactly that when the caller is not the superuser:  `if (n <
+chgp->p_nice && suser(...))` (bsd/kern/kern_resource.c).  The owner
+is not exempt.  A change made at 0 → +5 could not be put back at
++5 → 0 by this app, even for the owner's own process.  The shipped
+Restore Priority path is not proof otherwise:  it makes the same
+call and the kernel refuses it the same way — the repo's own
+ProcessIdentityTests had already recorded that restoring needs root,
+and this slice's backend claim contradicted it.
+
+The backend now derives reversibility from the exact restore, not
+from ownership (`ActivityFocusLiveBackend.exactRestore`):  a step is
+reversible only when its restore is available to the shipping app.
+The scheduling-value step requires a privileged process, so in the
+app as shipped the live backend refuses every Focus change **before
+any write**, at both strengths, with the reason in the outcome — and
+the sentence above saying Moderate through the live backend applies
+its +10 scheduling yield is retracted with it:  through the live
+backend, Moderate applies nothing, because neither of its steps
+passes the gate.  The background-class answer stands as written
+(its baseline cannot be read, so it cannot be proved reversible).
+The engine, the session, and the interface are unchanged and remain
+proved by doubles; the doubles that apply changes now state the
+privileged machine they model, and a new unprivileged-permission
+double — apply would succeed, restore would be denied — proves the
+refusal happens with zero writes.  Against the pre-fix backend that
+test failed exactly as the defect predicts (the competitors were
+left at +5 and +7); with the fix it passes.  The live writer was
+already disabled by the held draft; it is now also incapable of
+writing until a privileged path exists and is reviewed.
+
+The same review found a second, smaller defect, fixed in the same
+change:  Gentle Tame asks for a scheduling value of 10 and changes
+no class, which is below the tamed read's strong signal (15 or the
+background class) — so a Gentle-tamed process read as untamed, and
+its row offered Tame again instead of Restore Priority.  Tame now
+keeps a record of the processes it itself changed, and the read
+consults it:  every Tame this app applied, at any strength, offers
+its restore, and a process lowered by anything else does not read
+as tamed.
+
 ## What Is Not In This Slice
 
 - No live activation, anywhere.  The writer is wired but the pull
