@@ -2092,6 +2092,457 @@ def test_xcode_artifacts_reads_a_failed_build_probe_as_busy(hh):
         shutil.rmtree(home, ignore_errors=True)
 
 
+# --- Xcode's DerivedData setting (HH-285) ---------------------------------
+# The owner's Mac keeps DerivedData where Xcode's Locations setting names, a
+# folder on the external volume: six project folders and four shared caches,
+# 24.6 GB on 2026-12-16, while the default folder was empty.
+
+ROOT_MOUNT = "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n"
+
+
+@contextlib.contextmanager
+def xcode_setting_gates(hh, home, table=ROOT_MOUNT, **overrides):
+    """Quiet gates for the setting's folder: no build, nothing open, nothing
+    recent, and a mount table that names the path's volume as a local disk."""
+    quiet = {
+        "proc_count": {"return_value": 0},
+        "proc_count_exact": {"return_value": 0},
+        "tree_in_use": {"return_value": False},
+        "touched_since": {"return_value": False},
+        "newest_file_age_min": {"return_value": 10.0 ** 9},
+        "dir_bytes": {"return_value": 4 * 1024 ** 3},
+        "_mount_table": {"return_value": table},
+    }
+    quiet.update(overrides)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(hh, "HOME", home))
+        for name, how in quiet.items():
+            stack.enter_context(mock.patch.object(hh, name, **how))
+        yield
+
+
+def _xcode_setting_home(hh, root):
+    """A fake home whose Xcode setting names `root` for DerivedData, with an
+    empty default folder."""
+    home = Path(os.path.realpath(tempfile.mkdtemp(prefix="hhclean-home-")))
+    (home / "Library/Preferences").mkdir(parents=True)
+    (home / "Library/Developer/Xcode/DerivedData").mkdir(parents=True)
+    _xcode_setting_write(hh, home, root)
+    return home
+
+
+def _xcode_setting_write(hh, home, root):
+    with open(home / hh._XCODE_PREFS, "wb") as fh:
+        hh.plistlib.dump({hh._XCODE_DERIVED_DATA_KEY: str(root)}, fh)
+
+
+def _xcode_location_project(root, name, built=True):
+    """What Xcode writes for one project at a DerivedData location.  A
+    resolution that never reached a build leaves Logs and SourcePackages."""
+    tree = root / name
+    (tree / "Logs/Build").mkdir(parents=True)
+    (tree / "SourcePackages/checkouts").mkdir(parents=True)
+    (tree / "SourcePackages/workspace-state.json").write_text("{}", encoding="utf-8")
+    if built:
+        (tree / "Build/Products").mkdir(parents=True)
+        (tree / "Build/Intermediates.noindex").mkdir()
+        (tree / "info.plist").write_text(INFO_PLIST, encoding="utf-8")
+    return tree
+
+
+def _xcode_setting_scratch():
+    """A DerivedData location outside the home folder, as the owner's is."""
+    return Path(os.path.realpath(tempfile.mkdtemp(prefix="hhclean-xcode-"))) / "DerivedData"
+
+
+def _setting_found(hh, home, table=ROOT_MOUNT, **overrides):
+    with xcode_setting_gates(hh, home, table, **overrides):
+        return hh.rule_xcode_artifacts()
+
+
+def test_xcode_artifacts_follows_xcodes_setting_to_another_folder(hh):
+    root = _xcode_setting_scratch()
+    try:
+        built = _xcode_location_project(root, "App-abc")
+        resolved = _xcode_location_project(root, "App-def", built=False)
+        cache = root / "ModuleCache.noindex/SDKStat"
+        cache.mkdir(parents=True)
+        home = _xcode_setting_home(hh, root)
+        try:
+            found = _setting_found(hh, home)
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+        assert sorted(c.path for c in found) == [str(built), str(resolved), str(cache.parent)]
+        assert {c.category for c in found} == {"xcode-artifacts"}
+        assert {c.tier for c in found} == {"safe"}, "the tier the default folder's children have"
+        assert {c.op for c in found} == {"delete"}
+        assert all(c.recheck is not None for c in found), "each delete asks its gates again"
+        assert all(c.keep_verdict is None for c in found), "apply_delete walks for a marker itself"
+        for c in found:
+            assert c.pinned == hh.pin_path(root, Path(c.path)), c
+            assert c.pinned.root[0] == str(root), c
+            assert [p[0] for p in c.pinned.parts] == [Path(c.path).name], c
+        assert "shared cache" in next(c.reason for c in found if c.path == str(cache.parent))
+    finally:
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_folder_on_a_share_is_never_read(hh):
+    """Nothing on a network volume is a cache this Mac can rebuild, and the
+    share a local disk has mounted inside it counts as the share."""
+    root = _xcode_setting_scratch()
+    try:
+        _xcode_location_project(root, "App-abc")
+        home = _xcode_setting_home(hh, root)
+        try:
+            share = f"//jay@fileserver.local/share on {root.parent} (smbfs, nodev, nosuid)\n"
+            with xcode_setting_gates(hh, home, share + ROOT_MOUNT):
+                assert hh._xcode_setting_root_refusal(root) == "on a network volume"
+            with xcode_setting_gates(hh, home, ""):
+                assert hh._xcode_setting_root_refusal(root) == "its volume is not in the mount table"
+            with xcode_setting_gates(hh, home, "devfs on /dev (devfs, local, nobrowse)\n"):
+                assert hh._xcode_setting_root_refusal(root) == "its volume is not in the mount table"
+            for table in (share + ROOT_MOUNT, "", "devfs on /dev (devfs, local, nobrowse)\n"):
+                assert not [c for c in _setting_found(hh, home, table) if c.path.startswith(str(root))], table
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+    finally:
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_folder_inside_the_fleets_trees_is_never_read(hh):
+    """The forbid lists read a path as it is spelled under the home folder, so
+    the setting's folder is asked by its real path against the trees that hold
+    lanes, checkouts, botfleet work and Muse worktrees."""
+    for place in ("apps/lanes/HogHunter/some-lane/DerivedData", "Code/DerivedData",
+                  "apps/botfleet-x/DerivedData", "Code/App/.muse/worktrees/DerivedData"):
+        home = Path(os.path.realpath(tempfile.mkdtemp(prefix="hhclean-home-")))
+        try:
+            root = home / place
+            _xcode_location_project(root, "App-abc")
+            (home / "Library/Preferences").mkdir(parents=True)
+            _xcode_setting_write(hh, home, root)
+            found = _setting_found(hh, home)
+            assert not [c for c in found if c.path.startswith(str(root))], place
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+
+
+def test_xcode_setting_folder_behind_a_link_or_under_a_marker_is_never_read(hh):
+    root = _xcode_setting_scratch()
+    try:
+        _xcode_location_project(root, "App-abc")
+        link = root.parent / "Link"
+        link.symlink_to(root, target_is_directory=True)
+        home = _xcode_setting_home(hh, link)
+        try:
+            with xcode_setting_gates(hh, home):
+                assert hh._xcode_setting_root_refusal(link) == "not a real folder"
+            found = _setting_found(hh, home)
+            assert found == [], [c.path for c in found]
+            (root / ".janitor-keep").write_text("", encoding="utf-8")
+            _xcode_setting_write(hh, home, root)
+            with xcode_setting_gates(hh, home):
+                assert hh._xcode_setting_root_refusal(root) == "forbidden by policy, or marked to keep"
+            assert _setting_found(hh, home) == []
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+    finally:
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_child_that_is_not_positively_xcodes_is_left_alone(hh):
+    """The folder is outside the home volume, so a child goes only on proof:
+    nothing at its top that Xcode did not write, nothing inside Build and
+    SourcePackages that Xcode and SwiftPM did not write, and Xcode's info.plist
+    beside a Build."""
+    root = _xcode_setting_scratch()
+    try:
+        good = _xcode_location_project(root, "App-good")
+        stray = _xcode_location_project(root, "App-stray")
+        (stray / "notes.txt").write_text("mine", encoding="utf-8")
+        build_stray = _xcode_location_project(root, "App-buildstray")
+        (build_stray / "Build/scratch.bin").write_bytes(b"x")
+        no_output = _xcode_location_project(root, "App-nooutput")
+        shutil.rmtree(no_output / "Build/Products")
+        shutil.rmtree(no_output / "Build/Intermediates.noindex")
+        package_stray = _xcode_location_project(root, "App-pkgstray", built=False)
+        (package_stray / "SourcePackages/MyEditedPackage").mkdir()
+        no_plist = _xcode_location_project(root, "App-noplist")
+        (no_plist / "info.plist").unlink()
+        shutil.rmtree(_xcode_location_project(root, "App-nologs", built=False) / "Logs")
+        (_xcode_location_project(root, "App-nostate", built=False) / "SourcePackages/workspace-state.json").unlink()
+        (root / "App-empty").mkdir()
+        (root / "App-link").symlink_to(good, target_is_directory=True)
+        kept = _xcode_location_project(root, "App-kept")
+        (kept / ".janitor-keep").write_text("", encoding="utf-8")
+        (root / "plain-file").write_text("x", encoding="utf-8")
+        home = _xcode_setting_home(hh, root)
+        try:
+            assert [c.path for c in _setting_found(hh, home)] == [str(good)]
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+    finally:
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_children_wait_until_quiet(hh):
+    root = _xcode_setting_scratch()
+    try:
+        project = _xcode_location_project(root, "App-abc")
+        home = _xcode_setting_home(hh, root)
+        real_newest = hh.newest_file_age_min
+        try:
+            under = lambda found: [c.path for c in found if c.path.startswith(str(root))]  # noqa: E731
+            assert len(under(_setting_found(hh, home))) == 1
+            fresh = project / "Logs/Build/fresh.xcactivitylog"
+            fresh.write_bytes(b"x")
+            assert under(_setting_found(hh, home, newest_file_age_min={"new": real_newest})) == [], \
+                "the capped walk saw a file written just now"
+            fresh.unlink()
+            for busy in ({"touched_since": {"return_value": True}}, {"tree_in_use": {"return_value": True}}):
+                assert under(_setting_found(hh, home, **busy)) == [], busy
+            assert len(under(_setting_found(hh, home))) == 1, "quiet again"
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+    finally:
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_delete_is_asked_again_right_before_it_happens(hh):
+    """Minutes pass between the scan and the delete, and this is a folder
+    outside the home volume, so the recheck asks every gate again."""
+    root = _xcode_setting_scratch()
+    try:
+        project = _xcode_location_project(root, "App-abc")
+        home = _xcode_setting_home(hh, root)
+        try:
+            found = [c for c in _setting_found(hh, home) if c.path == str(project)]
+            assert len(found) == 1, [c.path for c in found]
+            c = found[0]
+            with xcode_setting_gates(hh, home):
+                assert c.recheck() is None
+            with xcode_setting_gates(hh, home, proc_count_exact={"side_effect": lambda name: int(name == "xcodebuild")}):
+                assert c.recheck() == "a build is running"
+            _xcode_setting_write(hh, home, root.parent / "Elsewhere")
+            with xcode_setting_gates(hh, home):
+                assert c.recheck() == "Xcode's setting no longer names its folder"
+            _xcode_setting_write(hh, home, root)
+            with xcode_setting_gates(hh, home, tree_in_use={"return_value": True}):
+                assert c.recheck() == "used in the last 90 minutes, or held open"
+            with xcode_setting_gates(hh, home, touched_since={"return_value": True}):
+                assert c.recheck() == "used in the last 90 minutes, or held open"
+            (project / "Build/scratch.bin").write_bytes(b"x")
+            with xcode_setting_gates(hh, home):
+                assert c.recheck() == "Build holds something Xcode did not write"
+            (project / "Build/scratch.bin").unlink()
+            with xcode_setting_gates(hh, home, _mount_table={"return_value": ""}):
+                assert c.recheck() == "its volume is not in the mount table"
+            shutil.rmtree(project)
+            project.mkdir()
+            with xcode_setting_gates(hh, home):
+                assert c.recheck() == "the path now holds something else"
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+    finally:
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_delete_is_pinned_to_the_folders_the_scan_saw(hh):
+    """The scan pins the setting's folder and the child by device and inode,
+    and the delete goes through descriptors checked against that pin.  The
+    setting's folder swapped for a link after the recheck, right before the
+    delete, is refused and nothing outside is touched (Kody's finding on
+    PR 485: a recheck by path, then a delete by path, deletes whatever holds
+    the path by then)."""
+    root = _xcode_setting_scratch()
+    try:
+        project = _xcode_location_project(root, "App-abc")
+        home = _xcode_setting_home(hh, root)
+        try:
+            [c] = [c for c in _setting_found(hh, home) if c.path == str(project)]
+            pin = hh.pin_path(root, project)
+            assert c.pinned == pin and hh.pinned_path_refusal(pin) is None, c
+            real_recheck, real_marker = c.recheck, hh.has_keep_sentinel
+            rechecked, swapped = [], []
+
+            def recheck_then_note():
+                answer = real_recheck()
+                rechecked.append(answer)
+                return answer
+
+            outside = home / "apps" / "lanes" / "App" / "claude-xcode-swap"
+            (outside / "App-abc").mkdir(parents=True)
+            (outside / "App-abc" / "work.swift").write_text("mine\n", encoding="utf-8")
+
+            def link_after_the_recheck(path):
+                if rechecked and not swapped:
+                    os.rename(root, root.with_name(root.name + ".real"))
+                    root.symlink_to(outside)
+                    swapped.append(path)
+                return real_marker(path)
+
+            c.recheck = recheck_then_note
+            with xcode_setting_gates(hh, home), \
+                    mock.patch.object(hh, "has_keep_sentinel", side_effect=link_after_the_recheck):
+                hh.apply_candidate(c)
+            assert rechecked == [None] and swapped, "the recheck passed and the swap came after it"
+            assert not c.applied and "not the one the scan saw; nothing was deleted" in c.error, \
+                (c.refused, c.error)
+            assert (outside / "App-abc" / "work.swift").is_file(), "nothing outside goes"
+            assert (root.with_name(root.name + ".real") / "App-abc" / "info.plist").is_file()
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+    finally:
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_delete_refuses_a_real_folder_put_in_the_projects_place(hh):
+    """No link anywhere: a new folder under the project's name, with work of
+    its own, is not the folder the scan judged, so nothing in it goes."""
+    root = _xcode_setting_scratch()
+    try:
+        project = _xcode_location_project(root, "App-abc")
+        home = _xcode_setting_home(hh, root)
+        try:
+            [c] = [c for c in _setting_found(hh, home) if c.path == str(project)]
+            real_recheck, real_marker = c.recheck, hh.has_keep_sentinel
+            rechecked, swapped = [], []
+
+            def recheck_then_note():
+                answer = real_recheck()
+                rechecked.append(answer)
+                return answer
+
+            def replace_after_the_recheck(path):
+                if rechecked and not swapped:
+                    os.rename(project, project.with_name(project.name + ".real"))
+                    (project / "mine").mkdir(parents=True)
+                    (project / "mine" / "work.swift").write_text("mine\n", encoding="utf-8")
+                    swapped.append(path)
+                return real_marker(path)
+
+            c.recheck = recheck_then_note
+            with xcode_setting_gates(hh, home), \
+                    mock.patch.object(hh, "has_keep_sentinel", side_effect=replace_after_the_recheck):
+                hh.apply_candidate(c)
+            assert swapped and not c.applied and "not the one the scan saw" in c.error, (c.refused, c.error)
+            assert (project / "mine" / "work.swift").is_file(), "the folder put in its place keeps its work"
+            assert (project.with_name(project.name + ".real") / "info.plist").is_file()
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+    finally:
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_folder_replaced_after_its_gate_offers_nothing(hh):
+    """The setting's folder is pinned before its gate and must still be that
+    folder when each child is pinned.  A folder put in its place after the
+    gate, or after the listing, offers nothing even when it holds Xcode-shaped
+    children: the gate judged the folder that was there, not this one (Kody's
+    second finding on PR 485)."""
+    for moment in ("gate", "listing"):
+        root = _xcode_setting_scratch()
+        try:
+            _xcode_location_project(root, "App-abc")
+            home = _xcode_setting_home(hh, root)
+            try:
+                swapped = []
+
+                def put_another_in_its_place():
+                    os.rename(root, root.with_name(root.name + ".real"))
+                    _xcode_location_project(root, "App-abc")
+                    (root / "App-abc" / "Build" / "Products" / "mine.bin").write_bytes(b"mine\n")
+                    swapped.append(moment)
+
+                real_gate = hh._xcode_setting_root_refusal
+                real_iterdir = Path.iterdir
+
+                def gate_then_swap(path):
+                    answer = real_gate(path)
+                    if not swapped:
+                        put_another_in_its_place()
+                    return answer
+
+                def iterdir_then_swap(self):
+                    names = list(real_iterdir(self))
+                    if self == root and not swapped:
+                        put_another_in_its_place()
+                    return iter(names)
+
+                where = (mock.patch.object(hh, "_xcode_setting_root_refusal", side_effect=gate_then_swap)
+                         if moment == "gate" else
+                         mock.patch.object(Path, "iterdir", iterdir_then_swap))
+                with xcode_setting_gates(hh, home), where:
+                    found = hh.rule_xcode_artifacts()
+                assert swapped, moment
+                assert not [c for c in found if c.path.startswith(str(root))], (moment, [c.path for c in found])
+                assert (root / "App-abc" / "Build" / "Products" / "mine.bin").is_file(), moment
+                assert (root.with_name(root.name + ".real") / "App-abc" / "info.plist").is_file(), moment
+            finally:
+                shutil.rmtree(home, ignore_errors=True)
+        finally:
+            shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_reads_only_an_absolute_path_and_otherwise_keeps_the_default(hh):
+    home = Path(os.path.realpath(tempfile.mkdtemp(prefix="hhclean-home-")))
+    try:
+        default = home / "Library/Developer/Xcode/DerivedData"
+        default.mkdir(parents=True)
+        with mock.patch.object(hh, "HOME", home):
+            assert hh.xcode_derived_data_setting() is None, "no preferences file"
+            (home / "Library/Preferences").mkdir(parents=True)
+            for value in ("relative/DerivedData", "", 42, None):
+                _xcode_setting_write(hh, home, value)
+                assert hh.xcode_derived_data_setting() is None, value
+            with mock.patch.object(hh.plistlib, "load", return_value={hh._XCODE_DERIVED_DATA_KEY: "/Volumes/X/\x00y"}):
+                assert hh.xcode_derived_data_setting() is None, "a path with a null in it"
+            (home / hh._XCODE_PREFS).write_bytes(b"bplist00garbage")
+            assert hh.xcode_derived_data_setting() is None, "a file that does not read"
+            (home / hh._XCODE_PREFS).write_bytes(b"x" * (hh._XCODE_PREFS_MAX_BYTES + 1))
+            assert hh.xcode_derived_data_setting() is None, "too big to be Xcode's preferences"
+            _xcode_setting_write(hh, home, f"{default}/")
+            assert hh.xcode_derived_data_roots() == [(default, False)], "the default spelled another way"
+            elsewhere = Path("/Volumes/External/Excluded/Xcode/DerivedData")
+            _xcode_setting_write(hh, home, f"{elsewhere}/../DerivedData/.")
+            assert hh.xcode_derived_data_roots() == [(default, False), (elsewhere, True)]
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+
+
+def test_volume_refusal_reads_the_longest_mount_point_and_decodes_its_escapes(hh):
+    external = "/dev/disk5s1 on /Volumes/External (apfs, local, nodev, nosuid, journaled, noowners)\n"
+    spaced = "/dev/disk9 on /Volumes/My\\040Book (apfs, local)\n"
+    share = "//jay@fileserver.local/share on /Volumes/External/share (smbfs, nodev, nosuid)\n"
+    table = ROOT_MOUNT + external + spaced + share
+    ask = hh._volume_refusal
+    assert ask("/Volumes/External/Excluded/Xcode/DerivedData", table) is None
+    assert ask("/Volumes/My Book/DerivedData", table) is None, "an escaped space is one folder"
+    assert ask("/Volumes/External/share/x", table) == "on a network volume", "the share inside the local disk"
+    assert ask("/Volumes/External/share", table) == "on a network volume"
+    assert ask("/Volumes/Externalized", table) is None, "a longer name is not that volume"
+    assert ask("/Volumes/External/x", f"{share.split(' on ')[0]} on /Volumes/External (smbfs)\n" + ROOT_MOUNT) \
+        == "on a network volume"
+    assert ask("/Volumes/External/x", "") == "its volume is not in the mount table"
+    assert ask("/Volumes/External/x", "devfs on /dev (devfs, local, nobrowse)\n") == "its volume is not in the mount table"
+    if sys.platform != "darwin":
+        assert hh._mount_table() == "", "nothing but a Mac has /sbin/mount's table"
+
+
+def test_xcode_policy_row_says_where_the_setting_folder_is_read(hh):
+    import json
+    policy = json.loads((ENGINE.parent.parent / "config" / "reclaim-policy.json").read_text(encoding="utf-8"))
+    rows = [r for r in policy["rules"] if r.get("name") == "xcode-artifacts"]
+    assert len(rows) == 1, rows
+    row = rows[0]
+    assert row["tier"] == "safe" and row["op"] == "delete", row
+    assert "IDECustomDerivedDataLocation" in row["$rationale"]
+    proof = " ".join(row["positiveIdentification"])
+    assert "local disk" in proof and "~/apps" in proof and "~/Code" in proof, proof
+    assert any("right before the delete" in s for s in row["skipWhenAny"]), row["skipWhenAny"]
+
+
 def _lanes_found_with_open_gates(hh, home, **patches):
     with mock.patch.object(hh, "HOME", home), \
          mock.patch.object(hh, "proc_count", return_value=0), \

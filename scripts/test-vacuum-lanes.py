@@ -2057,6 +2057,41 @@ class TestLegacyFullSteps(unittest.TestCase):
         self.assertIn("DerivedData path missing", reason)
         self.assertTrue(idle_in_home.exists())
 
+    def test_xcodes_setting_is_not_hidden_by_an_empty_default_folder(self) -> None:
+        """Xcode leaves the default folder in place, empty, when its setting names another one, so a default that
+        exists must not win.  On the owner's Mac the step answered "cleared 0, kept 0" on every full run while
+        24.6 GB sat in the folder Xcode's setting names (HH-285)."""
+        self.dd.mkdir(parents=True)
+        stale_default = self.folder(self.dd, "Idle-old", 3 * 3600)
+        custom = self.home / "Volumes" / "External" / "Excluded" / "Xcode" / "DerivedData"
+        idle = self.folder(custom, "App-abc", 3 * 3600)
+        live = self.folder(custom, "Live-def", 0)
+        reported = subprocess.CompletedProcess([], 0, stdout=str(custom) + "\n", stderr="")
+        with patch("vacuum.engine.work.run_process", return_value=reported) as ask:
+            _freed, reason, status = self.engine()._xcode_derived_data()
+        self.assertEqual(status, StepStatus.RAN, reason)
+        self.assertIn("cleared 1 DerivedData project folder, kept 1", reason)
+        self.assertFalse(idle.exists())
+        self.assertTrue(live.exists())
+        self.assertTrue(stale_default.exists(), "only the folder Xcode uses is this step's; the reclaim step reads the default")
+        self.assertEqual(ask.call_count, 1)
+
+    def test_the_default_folder_is_used_when_xcode_names_no_usable_other_folder(self) -> None:
+        self.dd.mkdir(parents=True)
+        for reported in (
+            subprocess.CompletedProcess([], 1, stdout="", stderr=""),  # no setting
+            subprocess.CompletedProcess([], 0, stdout=str(self.home) + "\n", stderr=""),  # not a DerivedData folder
+            subprocess.CompletedProcess([], 0, stdout="relative/DerivedData\n", stderr=""),  # not absolute
+        ):
+            idle = self.folder(self.dd, "Idle-def", 3 * 3600)
+            with patch("vacuum.engine.work.run_process", return_value=reported):
+                _freed, reason, status = self.engine()._xcode_derived_data()
+            self.assertEqual((status, idle.exists()), (StepStatus.RAN, False), reported.stdout)
+        with patch("vacuum.engine.work.run_process", side_effect=OSError("defaults is missing")):
+            idle = self.folder(self.dd, "Idle-def", 3 * 3600)
+            _freed, _reason, status = self.engine()._xcode_derived_data()
+        self.assertEqual((status, idle.exists()), (StepStatus.RAN, False), "a failed look at Xcode's setting")
+
     def test_device_support_is_off_by_default_and_keeps_versions_used_within_seven_days(self) -> None:
         self.assertFalse(step_enabled(self.cfg, "xcode_device_support"))
         self.assertNotIn("xcode_device_support", steps_for_trigger(self.cfg, "full"))

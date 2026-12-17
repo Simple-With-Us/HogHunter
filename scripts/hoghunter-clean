@@ -2442,6 +2442,7 @@ def rule_xcode_artifacts() -> list[Candidate]:
                 category="xcode-artifacts", path=str(d), bytes=dir_bytes(str(d)),
                 reason="Xcode DerivedData project, no build running",
             ))
+    cands.extend(_xcode_setting_candidates())
     lanes_root = HOME / _HOGHUNTER_DERIVED_DATA
     if lanes_root.is_dir() and not lanes_root.is_symlink():
         try:
@@ -4442,6 +4443,334 @@ def _workspace_path_refusal(tree: Path) -> str | None:
     if not isinstance(workspace, str) or not workspace.strip():
         return "info.plist names no WorkspacePath"
     return None
+
+
+# --------------------------------------------------------------------------
+# Where Xcode keeps DerivedData (HH-285)
+# --------------------------------------------------------------------------
+
+# Xcode's Locations > Derived Data setting, when it names a folder other than
+# the default ~/Library/Developer/Xcode/DerivedData.  Xcode then writes
+# everything there and the default stays empty, so a rule that reads only the
+# default offers nothing.  Measured on the owner's Mac, 2026-12-16: the setting
+# named a folder on the external volume with 24.6 GB in six project folders and
+# four shared caches, the default was empty, and `xcode-artifacts` had offered
+# nothing from there.
+_XCODE_PREFS = "Library/Preferences/com.apple.dt.Xcode.plist"
+_XCODE_DERIVED_DATA_KEY = "IDECustomDerivedDataLocation"
+_XCODE_PREFS_MAX_BYTES = 4 * 1024 * 1024
+_XCODE_DEFAULT_DERIVED_DATA = "Library/Developer/Xcode/DerivedData"
+# The caches Xcode keeps beside the project folders, by exact name.  They hold
+# no Build and no info.plist, so a project folder's proof does not fit them.
+_XCODE_SHARED_CACHES = frozenset({
+    "CompilationCache.noindex", "ModuleCache.noindex",
+    "SDKExplicitPrecompiledModules", "SDKStatCaches.noindex",
+})
+_MOUNT_LINE = re.compile(r"^(?P<device>\S.*?) on (?P<point>.+?) \((?P<options>[^()]*)\)$")
+_MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+def _mount_unescape(text: str) -> str:
+    """A mount point as /sbin/mount prints it: `/Volumes/My\\040Book` is one folder."""
+    if "\\" not in text:
+        return text
+    out = bytearray()
+    i = 0
+    while i < len(text):
+        found = _MOUNT_ESCAPE.match(text, i)
+        if found:
+            out.append(int(found.group(1), 8))
+            i = found.end()
+        else:
+            out.extend(text[i].encode("utf-8"))
+            i += 1
+    return out.decode("utf-8", "replace")
+
+
+def _mount_table() -> str:
+    """The system's mount table as /sbin/mount prints it, or "" when it cannot be read."""
+    if sys.platform != "darwin":
+        return ""
+    return _run(["/sbin/mount"], timeout=probe_timeout(15.0))
+
+
+def _volume_refusal(path: str, table: str) -> str | None:
+    """Why this path is not on a local disk, or None.
+
+    The mount line whose point is the longest prefix of the path is the volume
+    the path is on.  macOS lists a local disk with the `local` option and says
+    no such thing for an SMB or NFS share, so a share is refused.  So are an
+    unreadable table and a path no line names: a volume nobody can name is not
+    one whose caches this Mac can rebuild.
+    """
+    target = path.casefold()
+    best: tuple[int, list[str]] | None = None
+    for line in table.splitlines():
+        found = _MOUNT_LINE.match(line.strip())
+        if not found:
+            continue
+        point = _mount_unescape(found.group("point")).casefold().rstrip("/") or "/"
+        under = point if point == "/" else point + "/"
+        if target == point or target.startswith(under):
+            if best is None or len(point) > best[0]:
+                best = (len(point), [o.strip() for o in found.group("options").split(",")])
+    if best is None:
+        return "its volume is not in the mount table"
+    if "local" not in best[1]:
+        return "on a network volume"
+    return None
+
+
+def xcode_derived_data_setting() -> str | None:
+    """The folder Xcode's own setting names for DerivedData, or None.
+
+    Read from Xcode's preferences file with no process, because under load a
+    `defaults read` can wait longer than a scan has.  Only an absolute path is
+    an answer: no setting, a relative path, a value that is not text and a
+    file that does not read all mean the default folder.
+    """
+    try:
+        prefs_path = HOME / _XCODE_PREFS
+        if os.lstat(prefs_path).st_size > _XCODE_PREFS_MAX_BYTES:
+            return None
+        with open(prefs_path, "rb") as fh:
+            prefs = plistlib.load(fh)
+    except (OSError, ValueError, plistlib.InvalidFileException, xml.parsers.expat.ExpatError):
+        return None
+    value = prefs.get(_XCODE_DERIVED_DATA_KEY) if isinstance(prefs, dict) else None
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value.startswith("/") or "\x00" in value:
+        return None
+    return os.path.normpath(value)
+
+
+def xcode_derived_data_roots() -> list[tuple[Path, bool]]:
+    """(folder, is_the_setting_folder) for each DerivedData folder Xcode uses.
+
+    The default folder is always first.  Xcode's setting adds a second only
+    when it names a different folder: Xcode writes there alone, but a project
+    last built before the setting changed can still be in the default.
+    """
+    default = HOME / _XCODE_DEFAULT_DERIVED_DATA
+    roots: list[tuple[Path, bool]] = [(default, False)]
+    setting = xcode_derived_data_setting()
+    if setting is None or os.path.realpath(setting) == os.path.realpath(str(default)):
+        return roots
+    roots.append((Path(setting), True))
+    return roots
+
+
+def _fleet_tree_refusal(path: str) -> str | None:
+    """Why this real path lies in a tree that holds the fleet's work, or None.
+
+    is_forbidden reads a path against the home folder as it is spelled, and a
+    folder on another volume is spelled from /Volumes.  So ~/apps (the lanes
+    and the botfleet trees) and ~/Code are asked by their real paths: a
+    DerivedData folder that sits inside either is not a cache of Xcode's to take.
+    """
+    real = os.path.realpath(path)
+    for name in ("apps", "Code"):
+        tree = os.path.realpath(str(HOME / name))
+        if real == tree or real.startswith(tree.rstrip("/") + "/"):
+            return f"inside ~/{name}"
+    if ".muse" in Path(real).parts:
+        return "inside a .muse folder"
+    return None
+
+
+def _xcode_setting_root_refusal(root: Path) -> str | None:
+    """Why the folder Xcode's setting names for DerivedData is not read, or None.
+
+    It is a folder no rule has read before, on a volume the engine was never
+    pointed at, so every gate here is a thing that must be true of Xcode's own
+    folder: the path is the real one with no link in it, a folder of this
+    user's that is not a mount point, on a local disk, outside the lanes, the
+    checkouts and the apps, with no keep marker above it.
+    """
+    s = str(root)
+    try:
+        st = os.lstat(s)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return "not a real folder"
+        if os.path.realpath(s) != s:
+            return "its path runs through a link"
+        if st.st_uid != os.getuid():
+            return "owned by someone else"
+        if st.st_dev != os.lstat(os.path.dirname(s)).st_dev:
+            return "a mount point"
+    except OSError as exc:
+        return f"could not read it ({type(exc).__name__})"
+    volume = _volume_refusal(s, _mount_table())
+    if volume is not None:
+        return volume
+    fleet = _fleet_tree_refusal(s)
+    if fleet is not None:
+        return fleet
+    if is_forbidden(s) or has_keep_sentinel(s):
+        return "forbidden by policy, or marked to keep"
+    return None
+
+
+def _xcode_setting_child_refusal(tree: Path) -> str | None:
+    """Why one child of the folder Xcode's setting names is not positively
+    Xcode's, or None.
+
+    A project folder there holds what Xcode writes: Build, Logs, Index,
+    SourcePackages and an info.plist naming the workspace.  A resolution that
+    never reached a build leaves Logs and SourcePackages alone, and three of
+    the owner's six project folders held just that (2026-12-16), so that is
+    Xcode's too.  The proof is that every entry at the top is one Xcode
+    writes, none a link or another user's, and that Build and SourcePackages
+    hold nothing but Xcode's and SwiftPM's own parts.  A folder with anything
+    else at the top is left alone, whatever it is called.  The shared caches
+    Xcode keeps beside the project folders are known by their exact names.
+    """
+    s = str(tree)
+    try:
+        st = os.lstat(s)
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return "not a real folder"
+        if st.st_uid != os.getuid() or st.st_dev != os.lstat(os.path.dirname(s)).st_dev:
+            return "owned by someone else, or a mount point"
+        names = set(os.listdir(s))
+        shared = tree.name in _XCODE_SHARED_CACHES
+        for name in names:
+            if not shared and name not in _DERIVED_DATA_ENTRIES:
+                return "holds something Xcode did not write"
+            child = os.lstat(os.path.join(s, name))
+            if stat.S_ISLNK(child.st_mode) or child.st_uid != os.getuid():
+                return "holds a link or another owner's entry"
+        if shared:
+            return None
+        built = "Build" in names
+        resolved = "SourcePackages" in names
+        if built:
+            if not stat.S_ISDIR(os.lstat(tree / "Build").st_mode):
+                return "Build is not a directory"
+            outputs = os.listdir(tree / "Build")
+            if any(n not in _BUILD_CHILDREN and n != ".DS_Store" for n in outputs):
+                return "Build holds something Xcode did not write"
+            if not any(stat.S_ISDIR(os.lstat(tree / "Build" / n).st_mode) for n in outputs):
+                return "Build has none of Xcode's output folders"
+        if resolved:
+            if not stat.S_ISDIR(os.lstat(tree / "SourcePackages").st_mode):
+                return "SourcePackages is not a directory"
+            if any(n not in _SOURCE_PACKAGE_CHILDREN for n in os.listdir(tree / "SourcePackages")):
+                return "SourcePackages holds something SwiftPM did not write"
+        if "info.plist" in names:
+            refusal = _workspace_path_refusal(tree)
+            if refusal is not None:
+                return refusal
+        if built:
+            return None if "info.plist" in names else "no info.plist beside Build"
+        if resolved and "Logs" in names and os.path.lexists(tree / "SourcePackages" / "workspace-state.json"):
+            return None
+        return "nothing here says Xcode built or resolved a project"
+    except OSError as exc:
+        return f"could not read it ({type(exc).__name__})"
+
+
+def _xcode_setting_candidates() -> list[Candidate]:
+    """Idle project folders and shared caches in the folder Xcode's setting
+    names for DerivedData, when that is not the default folder.
+
+    Every gate the scan asks is asked again right before each delete, because
+    minutes can pass between the two and this is a folder outside the home
+    volume: the scan is evidence, not permission (playbook rule 5).  The
+    setting's folder and the child are pinned as found, by device and inode,
+    and the delete goes through descriptors checked against that pin, so a
+    folder put in either's place after the gates leads nowhere (HH-258).
+    """
+    global _SCAN_BUDGET_EXHAUSTED
+    cands: list[Candidate] = []
+    for dd, by_setting in xcode_derived_data_roots():
+        if not by_setting:
+            continue
+        # The setting's folder is pinned as found, before its gate reads the
+        # path by name, and must still be that folder once the gate has
+        # passed and again when each child is pinned: a folder put in its
+        # place after the gate is not the one the gate judged, so nothing
+        # under it is offered, whatever it holds.
+        root_pin = pin_path(dd, dd)
+        refusal = _xcode_setting_root_refusal(dd)
+        if refusal is None and (root_pin is None or pinned_path_refusal(root_pin) is not None):
+            refusal = "it changed while it was read"
+        if refusal is not None:
+            log(f"xcode-artifacts left {dd} alone: {refusal}")
+            continue
+        try:
+            children = sorted(dd.iterdir())
+        except OSError as exc:
+            log(f"xcode-artifacts skipped {dd}: {type(exc).__name__}: {exc}")
+            continue
+        for d in children:
+            if _SCAN_DEADLINE is not None and scan_budget_left() <= 0:
+                _SCAN_BUDGET_EXHAUSTED = True
+                return cands
+            # Pinned as found, before any gate reads the path by name (the
+            # terms of the nested caches in HH-258): a folder on it replaced
+            # while the slow gates run fails the pin, rather than having been
+            # judged part old and part new.  None: not a chain of real folders.
+            # The pin must hang from the folder the gate judged, not from
+            # whatever holds the setting's path by now.
+            pin = pin_path(dd, d)
+            identity = path_identity(str(d))
+            if pin is None or identity is None or pin.root != root_pin.root:
+                continue
+            s = str(d)
+            if has_keep_sentinel(s):
+                continue
+            refusal = _xcode_setting_child_refusal(d)
+            if refusal is not None:
+                log(f"xcode-artifacts left {s} alone: {refusal}")
+                continue
+            if _xcode_setting_in_use(s):
+                continue
+            shared = d.name in _XCODE_SHARED_CACHES
+
+            def recheck(s: str = s, root: str = str(dd), pin: PinnedPath = pin,
+                        identity=identity) -> str | None:
+                if path_identity(s) != identity:
+                    return "the path now holds something else"
+                if _build_running():
+                    return "a build is running"
+                if not any(str(r) == root and by for r, by in xcode_derived_data_roots()):
+                    return "Xcode's setting no longer names its folder"
+                refusal = _xcode_setting_root_refusal(Path(root))
+                if refusal is None:
+                    refusal = _xcode_setting_child_refusal(Path(s))
+                if refusal is None and _xcode_setting_in_use(s):
+                    refusal = "used in the last 90 minutes, or held open"
+                # Last, after the slow probes: the gates above read the path
+                # by name, and a folder on it swapped for a link meanwhile
+                # would have had them judge the link's target.
+                if refusal is None:
+                    refusal = pinned_path_refusal(pin)
+                return refusal
+
+            cands.append(Candidate(
+                category="xcode-artifacts", path=s, bytes=dir_bytes(s),
+                reason=("Xcode's shared cache where Xcode's setting keeps DerivedData, no build running"
+                        if shared else
+                        "Xcode DerivedData project where Xcode's setting keeps it, no build running"),
+                recheck=recheck,
+                pinned=pin,
+            ))
+    return cands
+
+
+def _xcode_setting_in_use(path: str) -> bool:
+    """True when something in this tree changed in the last 90 minutes, a
+    process holds it open, or nobody can tell.  The capped walk answers first
+    because it is cheap; a tree it calls idle is asked again with find, which
+    stops at the first recent file and reads a failed look as in use."""
+    if newest_file_age_min(path) < IDLE_MIN_OK:
+        return True
+    if touched_since(path, IDLE_MIN_OK / (24 * 60)):
+        return True
+    return tree_in_use(path)
 
 
 def _derived_data_identity_refusal(tree: Path) -> str | None:
