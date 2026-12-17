@@ -3193,6 +3193,15 @@ _AGENT_HOMES = (".codex", ".claude", ".grok", ".minimax", ".cursor", ".config", 
 # marketplace source, and that folder has no `.git`.  It is on the report instead.
 _AGENT_TRANSIENT = ("logs", "log", "tmp", "temp", "cache", "caches", "debug", "shell-snapshots")
 _AGENT_HISTORY = ("sessions", "projects", "history", "conversations")
+# Z Code records every model request and response of a chat in one log,
+# model-io-<session>.jsonl, under ~/.zcode/cli/rollout (a development build
+# writes cli/debug).  Seven of them held 24 GB on the internal drive, and no
+# rule knew the folder (HH-285).  A log is a debug recording.  The chat's own
+# history is not in these folders, and nothing here reads a log's contents.
+_ZCODE_MODEL_IO_DIRS = (".zcode/cli/rollout", ".zcode/cli/debug")
+_ZCODE_MODEL_IO_PREFIX = "model-io-"
+_ZCODE_MODEL_IO_SUFFIX = ".jsonl"
+ZCODE_MODEL_IO_IDLE_MIN = 24 * 60  # a day since the log was last written
 # A `.project_root` file marks a directory as some agent's working copy of a
 # real project -- it holds the path to the project the agent is running
 # against.  `~/.gemini/tmp` carries one per project it has opened, so the
@@ -3255,6 +3264,30 @@ def _agent_transient_dirs(root: Path) -> list[Path]:
         except OSError:
             continue
         out += [g for g in grand if g.name.lower() in wanted]
+    return out
+
+
+def _zcode_model_io_files() -> list[Path]:
+    """The Z Code model-io logs on this Mac: plain files with the name the
+    recorder gives them.  Nothing else under those two folders qualifies,
+    because their names are all the layout promises."""
+    out: list[Path] = []
+    for rel in _ZCODE_MODEL_IO_DIRS:
+        root = HOME / rel
+        if root.is_symlink() or not root.is_dir():
+            continue
+        try:
+            with os.scandir(root) as it:
+                for entry in it:
+                    name = entry.name
+                    if not (name.startswith(_ZCODE_MODEL_IO_PREFIX) and name.endswith(_ZCODE_MODEL_IO_SUFFIX)
+                            and len(name) > len(_ZCODE_MODEL_IO_PREFIX) + len(_ZCODE_MODEL_IO_SUFFIX)):
+                        continue
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    out.append(Path(entry.path))
+        except OSError:
+            continue
     return out
 
 
@@ -3475,6 +3508,43 @@ def rule_agent_state() -> list[Candidate]:
                 ))
         except OSError:
             pass
+    # Z Code's per-chat model-io logs (HH-285).  A chat that is still
+    # recording writes its log on every turn, so a log idle for a day belongs
+    # to a chat nobody is recording.  It goes when nothing holds it open.
+    for target in _zcode_model_io_files():
+        if _SCAN_DEADLINE is not None and scan_budget_left() <= 0:
+            _SCAN_BUDGET_EXHAUSTED = True
+            return cands
+        s = str(target)
+        identity = path_identity(s)
+        if identity is None:
+            continue
+        if is_forbidden(s) or has_keep_sentinel(s) or not claim(target):
+            continue
+        if not idle_for(s, ZCODE_MODEL_IO_IDLE_MIN) or open_handles(s):
+            continue
+        try:
+            size = _counted_bytes(target.lstat())
+        except OSError:
+            continue
+        if size < MIN_CANDIDATE_BYTES:
+            continue
+
+        def _model_io_recheck(target: Path = target, identity=identity) -> str | None:
+            now = path_identity(str(target))
+            if now is None or now[:2] != identity[:2]:
+                return "the path now holds something else"
+            if not idle_for(str(target), ZCODE_MODEL_IO_IDLE_MIN):
+                return "the log was written since the scan"
+            if open_handles(str(target)):
+                return "the log is held open"
+            return None
+
+        cands.append(Candidate(
+            category="agent-state", path=s, bytes=size,
+            reason="Z Code model-io debug log, idle over a day, no open handles",
+            recheck=_model_io_recheck,
+        ))
     # Muse subagent worktrees under ~/Code/<repo>/.muse/worktrees/subagent-*
     # accumulate multi-GB .next build caches while unmerged work keeps the
     # worktree itself.  Prune only idle .next caches; never touch sources or git.
