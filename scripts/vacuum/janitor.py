@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional
 
+from . import budget
 from . import lanes
 from .config import expand_path
 
@@ -23,6 +24,10 @@ Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 DETAIL_LIMIT = 600
 NEVER_MATCH = r"(?!)"
+# The wait one `git worktree remove` is given (lanes.call).  A removal is not
+# started with less than this left of the budget, because a removal killed
+# midway can leave a lane half deleted.
+REMOVAL_SECONDS = 120.0
 
 
 class RetireOutcome(NamedTuple):
@@ -30,6 +35,15 @@ class RetireOutcome(NamedTuple):
     bytes_freed: int
     detail: str
     actions: list
+    # True when lanes were left for the next run because the time ran short
+    # (HH-285).  What was retired stands; the step reports itself incomplete.
+    incomplete: bool = False
+
+
+def _seconds_left() -> Optional[float]:
+    """What remains of the current work budget, or None when no budget is in force."""
+    current = budget.current()
+    return None if current is None else current.remaining()
 
 
 @dataclass
@@ -126,9 +140,14 @@ def apply_retire_worktrees(
     dry_run: bool = False,
     clock: Callable[[], float] = time.time,
     data_dir: Optional[Path] = None,
+    on_action: Optional[Callable[[dict[str, Any], int, int], None]] = None,
 ) -> RetireOutcome:
     """Remove the planned lanes.  Each one is re-checked immediately before its removal, so a lane that
-    changed since planning is skipped and logged.  Dry run returns what would happen and removes nothing."""
+    changed since planning is skipped and logged.  Dry run returns what would happen and removes nothing.
+
+    on_action (if given) hears every action as it is recorded, with the lanes
+    retired and the bytes freed so far, so a caller can report a run that the
+    budget stops midway with what it had already done (HH-285)."""
     actions: list[dict[str, Any]] = []
     if not plan.ok:
         reason = plan.reason or "unknown reason"
@@ -140,14 +159,29 @@ def apply_retire_worktrees(
     ctx = lanes.LaneContext(home, keep_regex(cfg), lanes.lane_settings(cfg, home), runner, clock)
     retired = 0
     freed = 0
+    incomplete = False
     parts: list[str] = []
 
     def record(entry: dict[str, Any]) -> None:
         actions.append(entry)
         if data_dir is not None and not dry_run:
             lanes.append_action_log(data_dir, {"step_id": "janitor_worktree_retire", **entry})
+        if on_action is not None:
+            on_action(entry, retired, freed)
 
-    for choice in plan.choices:
+    for index, choice in enumerate(plan.choices):
+        # A removal gets its whole wait or none (REMOVAL_SECONDS).  With less
+        # than that left of the budget the lanes that remain are left whole
+        # for the next run, which plans them again from a fresh report.
+        left_seconds = _seconds_left() if not dry_run else None
+        if left_seconds is not None and left_seconds < REMOVAL_SECONDS:
+            left = len(plan.choices) - index
+            note = (f"{left} lane{'s' if left != 1 else ''} left for the next run: {left_seconds:.0f}s of the time "
+                    f"left, less than the {REMOVAL_SECONDS:.0f}s a removal may take")
+            record({"action": "deferred", "count": left, "reason": note})
+            parts.append(note)
+            incomplete = True
+            break
         size_text = lanes.format_size(choice.size_bytes)
         if dry_run:
             record({"action": "would-retire", **choice.as_dict()})
@@ -196,7 +230,7 @@ def apply_retire_worktrees(
             }
         )
         parts.append(f"retired {choice.path} ({size_text}) via {command}")
-    return RetireOutcome(retired, freed, _clip(parts) if parts else "no worktrees retired", actions)
+    return RetireOutcome(retired, freed, _clip(parts) if parts else "no worktrees retired", actions, incomplete)
 
 
 def retire_worktrees(
@@ -209,6 +243,7 @@ def retire_worktrees(
     doctor_runner: Optional[lanes.DoctorRunner] = None,
     clock: Callable[[], float] = time.time,
     data_dir: Optional[Path] = None,
+    on_action: Optional[Callable[[dict[str, Any], int, int], None]] = None,
 ) -> RetireOutcome:
     """Plan (unless a plan is passed in) and apply.  With dry_run true nothing is removed and the outcome
     lists what would happen, command and size included."""
@@ -219,7 +254,9 @@ def retire_worktrees(
         plan = plan_retire_worktrees(
             cfg, home, runner, report=report, doctor_runner=doctor_runner, clock=clock, dry_run=dry_run
         )
-    return apply_retire_worktrees(plan, cfg, home, runner, dry_run=dry_run, clock=clock, data_dir=data_dir)
+    return apply_retire_worktrees(
+        plan, cfg, home, runner, dry_run=dry_run, clock=clock, data_dir=data_dir, on_action=on_action
+    )
 
 
 def data_dir_for(cfg: dict[str, Any], home: Path) -> Optional[Path]:

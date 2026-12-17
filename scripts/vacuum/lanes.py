@@ -433,12 +433,18 @@ def load_report(
     clock: Callable[[], float] = time.time,
     cache_file: Optional[Path] = None,
     cache_write: bool = True,
+    max_seconds: Optional[float] = None,
 ) -> LaneReport:
     """Run the doctor and validate its report.  Never raises; any problem is a fail-closed LaneReport.
     When cache_file is given, a validated report is saved there on success, and a failed run falls back
     to the cached report when one is young enough (CACHED_REPORT_MAX_AGE_SECONDS).  Only a report that
     passes every gate may overwrite the cache, so a bad run can never poison it.  cache_write=False
-    (dry runs) reads the cache but never writes it: planning persists no state."""
+    (dry runs) reads the cache but never writes it: planning persists no state.
+
+    max_seconds (HH-285) caps the wait below what the adaptive timeout would give, so a caller can keep
+    part of the run's time for the work that follows the doctor.  A doctor that overruns the cap is
+    stopped like any other slow one and the cached report is used; only the run's own budget ending
+    still raises, exactly as before."""
     argv, argv_error = _doctor_argv(settings)
     if argv_error:
         return _fail(argv_error, command=tuple(argv))
@@ -458,7 +464,10 @@ def load_report(
                      command=tuple(argv))
     runner = doctor_runner or run_doctor_process
     started = clock()
-    timeout = budget.timeout(adaptive_doctor_timeout(settings, cache_file))
+    wanted = adaptive_doctor_timeout(settings, cache_file)
+    if max_seconds is not None:
+        wanted = min(wanted, max(0.0, float(max_seconds)))
+    timeout = budget.timeout(wanted)
     try:
         res = runner(argv, timeout)
     except subprocess.TimeoutExpired:
