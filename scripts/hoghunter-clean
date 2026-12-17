@@ -4688,7 +4688,15 @@ def _xcode_setting_candidates() -> list[Candidate]:
     for dd, by_setting in xcode_derived_data_roots():
         if not by_setting:
             continue
+        # The setting's folder is pinned as found, before its gate reads the
+        # path by name, and must still be that folder once the gate has
+        # passed and again when each child is pinned: a folder put in its
+        # place after the gate is not the one the gate judged, so nothing
+        # under it is offered, whatever it holds.
+        root_pin = pin_path(dd, dd)
         refusal = _xcode_setting_root_refusal(dd)
+        if refusal is None and (root_pin is None or pinned_path_refusal(root_pin) is not None):
+            refusal = "it changed while it was read"
         if refusal is not None:
             log(f"xcode-artifacts left {dd} alone: {refusal}")
             continue
@@ -4705,9 +4713,11 @@ def _xcode_setting_candidates() -> list[Candidate]:
             # terms of the nested caches in HH-258): a folder on it replaced
             # while the slow gates run fails the pin, rather than having been
             # judged part old and part new.  None: not a chain of real folders.
+            # The pin must hang from the folder the gate judged, not from
+            # whatever holds the setting's path by now.
             pin = pin_path(dd, d)
             identity = path_identity(str(d))
-            if pin is None or identity is None:
+            if pin is None or identity is None or pin.root != root_pin.root:
                 continue
             s = str(d)
             if has_keep_sentinel(s):

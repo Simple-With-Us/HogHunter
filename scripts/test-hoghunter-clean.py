@@ -2435,6 +2435,56 @@ def test_xcode_setting_delete_refuses_a_real_folder_put_in_the_projects_place(hh
         shutil.rmtree(root.parent, ignore_errors=True)
 
 
+def test_xcode_setting_folder_replaced_after_its_gate_offers_nothing(hh):
+    """The setting's folder is pinned before its gate and must still be that
+    folder when each child is pinned.  A folder put in its place after the
+    gate, or after the listing, offers nothing even when it holds Xcode-shaped
+    children: the gate judged the folder that was there, not this one (Kody's
+    second finding on PR 485)."""
+    for moment in ("gate", "listing"):
+        root = _xcode_setting_scratch()
+        try:
+            _xcode_location_project(root, "App-abc")
+            home = _xcode_setting_home(hh, root)
+            try:
+                swapped = []
+
+                def put_another_in_its_place():
+                    os.rename(root, root.with_name(root.name + ".real"))
+                    _xcode_location_project(root, "App-abc")
+                    (root / "App-abc" / "Build" / "Products" / "mine.bin").write_bytes(b"mine\n")
+                    swapped.append(moment)
+
+                real_gate = hh._xcode_setting_root_refusal
+                real_iterdir = Path.iterdir
+
+                def gate_then_swap(path):
+                    answer = real_gate(path)
+                    if not swapped:
+                        put_another_in_its_place()
+                    return answer
+
+                def iterdir_then_swap(self):
+                    names = list(real_iterdir(self))
+                    if self == root and not swapped:
+                        put_another_in_its_place()
+                    return iter(names)
+
+                where = (mock.patch.object(hh, "_xcode_setting_root_refusal", side_effect=gate_then_swap)
+                         if moment == "gate" else
+                         mock.patch.object(Path, "iterdir", iterdir_then_swap))
+                with xcode_setting_gates(hh, home), where:
+                    found = hh.rule_xcode_artifacts()
+                assert swapped, moment
+                assert not [c for c in found if c.path.startswith(str(root))], (moment, [c.path for c in found])
+                assert (root / "App-abc" / "Build" / "Products" / "mine.bin").is_file(), moment
+                assert (root.with_name(root.name + ".real") / "App-abc" / "info.plist").is_file(), moment
+            finally:
+                shutil.rmtree(home, ignore_errors=True)
+        finally:
+            shutil.rmtree(root.parent, ignore_errors=True)
+
+
 def test_xcode_setting_reads_only_an_absolute_path_and_otherwise_keeps_the_default(hh):
     home = Path(os.path.realpath(tempfile.mkdtemp(prefix="hhclean-home-")))
     try:
