@@ -85,11 +85,12 @@ def isolate_process_environment() -> str:
 FAKE_HOME = isolate_process_environment()
 
 from vacuum import alerts  # noqa: E402
+from vacuum import budget  # noqa: E402
 from vacuum import lanes  # noqa: E402
 from vacuum.config import default_keep_worktree_regex, load_config, step_enabled, steps_for_trigger  # noqa: E402
 from vacuum.engine import VacuumEngine  # noqa: E402
 from vacuum.janitor import apply_retire_worktrees, plan_retire_worktrees, retire_worktrees  # noqa: E402
-from vacuum.models import StepStatus, TriggerKind  # noqa: E402
+from vacuum.models import RunRecord, StepResult, StepStatus, TriggerKind  # noqa: E402
 from vacuum import budget as _vacuum_budget  # noqa: E402
 
 # The lane check asks ps once per process whether the host already has stuck lsof
@@ -2492,6 +2493,209 @@ class TestEngineRun(unittest.TestCase):
         self.assertTrue(cleaned)
         self.assertTrue(self.lane.exists())
         self.assertTrue(all(a["action"] != "retired" for a in engine.plan))
+
+
+class TestLaneStepShares(unittest.TestCase):
+    """HH-285: one lane step may not take the run's whole work budget, and a slow lane doctor may not take the step's.
+
+    On 2026-12-16 the Mac sat at load 215.  The lane doctor over 308 checkouts ran for everything the tick
+    had left, the dependency step ended "maintenance work budget exhausted", and lane retirement behind it
+    was recorded "step not started", on every tick of the day."""
+
+    WORK_BUDGET = 780.0  # what a 900 s tick leaves its steps (engine: watchdog minus the reserve)
+
+    def setUp(self) -> None:
+        self.sb = Sandbox(self)
+        self.cfg = self.sb.cfg()
+        self.lane = self.sb.lane("claude-merged")
+        self.ticks = [0.0]
+        self.doctor_waits: list = []
+
+    def enable_only(self, *step_ids: str) -> None:
+        for sid in list(self.cfg["steps"]):
+            self.cfg["steps"][sid] = {"enabled": sid in step_ids}
+
+    def doctor(self, rows=None, **top):
+        rows = [self.sb.row(self.lane)] if rows is None else rows
+        return doctor_returning(self.sb.report(rows, **top))
+
+    def slow_doctor(self):
+        """A doctor slower than any wait it is given: it uses the whole wait, then is stopped."""
+        def run(argv, timeout):
+            self.doctor_waits.append(timeout)
+            self.ticks[0] += timeout
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        return run
+
+    def seed_cache(self, last_doctor_seconds=None) -> Path:
+        """The last good report on disk, as a finished doctor run leaves it, with its recorded duration."""
+        cache = Path(self.cfg["data_dir"]) / lanes.DOCTOR_CACHE_NAME
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(self.sb.report([self.sb.row(self.lane)])), encoding="utf-8")
+        if last_doctor_seconds is not None:
+            lanes.record_doctor_duration(cache, last_doctor_seconds)
+        return cache
+
+    def run_full(self, doctor) -> RunRecord:
+        """A full run under pressure: the one cadence that has a step behind the dependency step."""
+        sample = {"disk_free_gb": 100.0, "swap_used_pct": 0.0, "swap_used_gb": 0.0, "load1": 0.0}
+        engine = VacuumEngine(self.cfg, self.sb.home, runner=Runner(), doctor_runner=doctor,
+                              monotonic=lambda: self.ticks[0], work_budget_seconds=self.WORK_BUDGET)
+        with patch("vacuum.engine.sample_mac", return_value=sample), patch(
+            "vacuum.engine.janitor_pressure_mode", return_value="normal"
+        ), patch.object(sys, "platform", "darwin"):
+            return engine.run(TriggerKind.FULL, pressure=True)
+
+    @staticmethod
+    def step(record: RunRecord, step_id: str) -> StepResult:
+        return next(s for s in record.steps if s.step_id == step_id)
+
+    def test_retirement_runs_first(self) -> None:
+        cfg = load_config()
+        pressure = steps_for_trigger(cfg, "pressure", pressure=True)
+        self.assertLess(pressure.index("janitor_worktree_retire"), pressure.index("pressure_apps_deps"))
+        janitor = steps_for_trigger(cfg, "janitor")
+        self.assertLess(janitor.index("janitor_worktree_retire"), janitor.index("janitor_cache_reclaim"))
+
+    def test_the_doctor_wait_is_capped_and_the_cap_is_all_a_slower_doctor_gets(self) -> None:
+        cache = self.seed_cache()
+        rep = lanes.load_report(self.sb.settings(), self.sb.home, self.slow_doctor(), cache_file=cache, max_seconds=30)
+        self.assertEqual(self.doctor_waits, [30])
+        self.assertTrue(rep.ok, rep.reason)
+        self.assertTrue(rep.cached)
+        # The cap shortens the adaptive wait and never lengthens it: with no slow last run on record that is 420 s.
+        self.doctor_waits.clear()
+        rep = lanes.load_report(self.sb.settings(), self.sb.home, self.slow_doctor(), cache_file=cache, max_seconds=9000)
+        self.assertEqual(self.doctor_waits, [420])
+        self.assertTrue(rep.cached)
+
+    def test_a_capped_doctor_without_a_cache_fails_closed(self) -> None:
+        rep = lanes.load_report(self.sb.settings(), self.sb.home, self.slow_doctor(), max_seconds=30)
+        self.assertFalse(rep.ok)
+        self.assertIn("timed out after 30s", rep.reason)
+        self.assertEqual(lanes.removable_lanes(rep, self.sb.ctx()).choices, [])
+
+    def test_a_doctor_slower_than_the_whole_run_no_longer_takes_it(self) -> None:
+        self.enable_only("janitor_worktree_retire", "pressure_apps_deps", "coolify_remote")
+        # The day's state: a last doctor run slow enough that the adaptive wait is its 900 s maximum,
+        # more than the whole work budget, and a last good report an hour old.
+        self.seed_cache(last_doctor_seconds=700)
+        record = self.run_full(self.slow_doctor())
+        # Half of the run for the retirement step, half of that for its doctor.
+        self.assertEqual(self.doctor_waits, [self.WORK_BUDGET / 4])
+        retire = self.step(record, "janitor_worktree_retire")
+        self.assertEqual(retire.status, StepStatus.RAN, retire.reason)
+        self.assertGreater(retire.bytes_freed, 0)
+        self.assertFalse(self.lane.exists())
+        self.assertIn("doctor report from cache", retire.reason)
+        deps = self.step(record, "pressure_apps_deps")
+        self.assertEqual(deps.status, StepStatus.SKIPPED, deps.reason)
+        self.assertIn("doctor report from cache", deps.reason)
+        after = self.step(record, "coolify_remote")
+        self.assertEqual(after.reason, "No remote servers are set up")  # started, not "step not started"
+        self.assertLess(self.ticks[0], self.WORK_BUDGET)
+
+    def test_a_dependency_sweep_that_never_finishes_leaves_time_for_the_steps_after_it(self) -> None:
+        merged = self.lane
+        open_lanes = [self.sb.lane(f"claude-open-{n}") for n in range(8)]
+        rows = [self.sb.row(merged)] + [self.sb.row(l, pr_state="NONE", safety="NEEDS-REVIEW") for l in open_lanes]
+        self.enable_only("janitor_worktree_retire", "pressure_apps_deps", "coolify_remote")
+        checked: list = []
+
+        def slow_evaluate(path, co, ctx):
+            # Each lane's live check takes 150 s on the loaded host and finds nothing to clear.
+            self.ticks[0] += 150
+            checked.append(path)
+            return None, ""
+
+        with patch("vacuum.lanes.evaluate_dependency_lane", side_effect=slow_evaluate):
+            record = self.run_full(self.doctor(rows))
+        retire = self.step(record, "janitor_worktree_retire")
+        self.assertEqual(retire.status, StepStatus.RAN, retire.reason)
+        self.assertFalse(merged.exists())
+        deps = self.step(record, "pressure_apps_deps")
+        self.assertEqual(deps.status, StepStatus.RAN, deps.reason)
+        self.assertTrue(deps.incomplete)
+        self.assertEqual(len(checked), 3)  # half the run is 390 s, and each lane took 150 s
+        self.assertIn(f"checked {len(checked)} of {len(rows)} lanes", deps.reason)
+        self.assertIn("stopped at its share of the time so the steps after it can run", deps.reason)
+        self.assertLess(len(checked), len(rows))  # the sweep was stopped, and says so
+        after = self.step(record, "coolify_remote")
+        self.assertEqual(after.reason, "No remote servers are set up")
+        self.assertFalse(any(s.status == StepStatus.FAILED for s in record.steps),
+                         [s.reason for s in record.steps if s.status == StepStatus.FAILED])
+        self.assertLess(self.ticks[0], self.WORK_BUDGET)
+        self.assertTrue(all(lane.exists() for lane in open_lanes))
+
+    def test_a_step_that_spends_the_runs_own_budget_still_fails(self) -> None:
+        self.enable_only("janitor_worktree_retire", "pressure_apps_deps")
+        other = self.sb.lane("claude-other")
+        doctor = self.doctor([self.sb.row(self.lane), self.sb.row(other)])
+        checked: list = []
+
+        def advance(path, co, ctx):
+            self.ticks[0] += 20
+            checked.append(path)
+            return None, ""
+
+        with budget.scope(budget.WorkBudget(10, lambda: self.ticks[0])), patch(
+            "vacuum.lanes.evaluate_dependency_lane", side_effect=advance
+        ), patch.object(sys, "platform", "darwin"):
+            engine = VacuumEngine(self.cfg, self.sb.home, runner=Runner(), doctor_runner=doctor,
+                                  monotonic=lambda: self.ticks[0])
+            result = engine._run_step("pressure_apps_deps", True, "cheap", {}, "normal", False, time_share=0.5)
+        self.assertEqual(len(checked), 1)  # the second lane's check is where the run's own budget is seen as spent
+        self.assertEqual(result.status, StepStatus.FAILED)
+        self.assertEqual(result.reason, "maintenance work budget exhausted")
+        self.assertFalse(result.incomplete)
+
+    def test_a_removal_is_not_started_with_less_than_its_whole_wait_left(self) -> None:
+        lane = self.sb.lane("claude-wait")
+        plan = plan_retire_worktrees(self.cfg, self.sb.home, Runner(), doctor_runner=self.doctor([self.sb.row(lane)]))
+        self.assertEqual([c.path for c in plan.choices], [str(lane)])
+        with budget.scope(budget.WorkBudget(100, lambda: self.ticks[0])):
+            runner = Runner()
+            outcome = apply_retire_worktrees(plan, self.cfg, self.sb.home, runner)
+        self.assertEqual((outcome.retired, outcome.incomplete), (0, True))
+        self.assertIn("1 lane left for the next run", outcome.detail)
+        self.assertIn("less than the 120s a removal may take", outcome.detail)
+        self.assertEqual(runner.removals(), [])
+        self.assertEqual([a["action"] for a in outcome.actions], ["deferred"])
+        self.assertTrue(lane.exists())
+        # With the whole wait to spend, the same plan retires the lane.
+        with budget.scope(budget.WorkBudget(121, lambda: self.ticks[0])):
+            outcome = apply_retire_worktrees(plan, self.cfg, self.sb.home, Runner())
+        self.assertEqual((outcome.retired, outcome.incomplete), (1, False))
+        self.assertFalse(lane.exists())
+
+    def test_a_retirement_the_budget_stops_midway_keeps_the_lanes_it_had_retired(self) -> None:
+        first = self.sb.lane("claude-one")
+        second = self.sb.lane("claude-two")
+        self.enable_only("janitor_worktree_retire")
+        real_recheck = lanes.recheck_for_removal
+        calls: list = []
+
+        def recheck(path, co, ctx, notes=None):
+            # The fourth check is the second lane's, right before its removal.
+            if len(calls) == 3:
+                self.ticks[0] += 900
+            calls.append(path)
+            return real_recheck(path, co, ctx, notes)
+
+        with budget.scope(budget.WorkBudget(self.WORK_BUDGET, lambda: self.ticks[0])), patch(
+            "vacuum.lanes.recheck_for_removal", side_effect=recheck
+        ), patch.object(sys, "platform", "darwin"):
+            engine = VacuumEngine(self.cfg, self.sb.home, runner=Runner(),
+                                  doctor_runner=self.doctor([self.sb.row(first), self.sb.row(second)]),
+                                  monotonic=lambda: self.ticks[0])
+            result = engine._run_step("janitor_worktree_retire", True, "cheap", {}, "normal", False)
+        self.assertEqual(calls, [str(first), str(second), str(first), str(second)])
+        self.assertEqual(result.status, StepStatus.FAILED)
+        self.assertEqual(result.reason, "maintenance work budget exhausted")
+        self.assertGreater(result.bytes_freed, 0)  # the first lane's bytes, kept
+        self.assertFalse(first.exists())
+        self.assertTrue(second.exists())
 
 
 # --------------------------------------------------------------------------- CLI dry run

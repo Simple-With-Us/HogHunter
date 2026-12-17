@@ -138,7 +138,7 @@
       "tier": "safe",
       "op": "delete",
       "title": "Transient state left behind by coding agents",
-      "$rationale": "The agents are the fleet's own workers and they write logs, scratch files and caches beside their state. Those rebuild; the sessions and transcripts beside them do not. So the transient parts (logs, tmp, cache, debug, shell-snapshots, stale >3d MiniMax background-tasks, >7d MiniMax SQLite migration backups, and idle Muse subagent worktree .next build caches under ~/Code/*/.muse/worktrees/subagent-*) are deleted and the session history (sessions, projects, history, conversations) is reported ask-first instead of deleted.  .tmp is not a delete target: ~/.codex/config.toml names a folder in ~/.codex/.tmp with no .git as a live marketplace source, so it is reported.",
+      "$rationale": "The agents are the fleet's own workers and they write logs, scratch files and caches beside their state. Those rebuild; the sessions and transcripts beside them do not. So the transient parts (logs, tmp, cache, debug, shell-snapshots, stale >3d MiniMax background-tasks, >7d MiniMax SQLite migration backups, Z Code model-io debug logs idle over a day (model-io-*.jsonl under ~/.zcode/cli/rollout and cli/debug; a chat's history is not in them), and idle Muse subagent worktree .next build caches under ~/Code/*/.muse/worktrees/subagent-*) are deleted and the session history (sessions, projects, history, conversations) is reported ask-first instead of deleted.  .tmp is not a delete target: ~/.codex/config.toml names a folder in ~/.codex/.tmp with no .git as a live marketplace source, so it is reported.",
       "skipWhenAny": [
         "a file under the path was touched in the last 90 minutes",
         "any process holds the path open",

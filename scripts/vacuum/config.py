@@ -96,6 +96,16 @@ STEP_CATALOG: dict[str, dict[str, Any]] = {
         "title": "Prune old Antigravity brain folders",
         "triggers": ["full"],
     },
+    # Retirement goes before the dependency step (HH-285).  Under pressure a
+    # merged lane is the better thing to clear first: the whole folder goes,
+    # for good, and nothing in it ever has to be built again.  Clearing build
+    # folders in lanes that are still open frees space too, but someone has to
+    # reinstall what it removed.  Both steps are bounded to a share of the
+    # run's time (engine._LANE_STEP_SHARE), so each still gets its turn.
+    "janitor_worktree_retire": {
+        "title": "Retire old merged git worktrees",
+        "triggers": ["janitor", "pressure"],
+    },
     "pressure_apps_deps": {
         "title": "Clear idle app build folders under pressure",
         "triggers": ["pressure"],
@@ -103,10 +113,6 @@ STEP_CATALOG: dict[str, dict[str, Any]] = {
     "coolify_remote": {
         "title": "Remote server maintenance",
         "triggers": ["full"],
-    },
-    "janitor_worktree_retire": {
-        "title": "Retire old merged git worktrees",
-        "triggers": ["janitor", "pressure"],
     },
     "janitor_cache_reclaim": {
         "title": "Reclaim caches when disk is low",

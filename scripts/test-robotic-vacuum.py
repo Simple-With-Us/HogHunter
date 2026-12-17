@@ -2891,16 +2891,87 @@ class TestTickWatchdog(unittest.TestCase):
         """The tick that prompted the watchdog sat in PyImport_ImportModule for
         17 minutes -- during the module-level vacuum imports, before main()
         exists.  A watchdog armed down in main() cannot see that wedge, and
-        launchd still refuses to start the next tick."""
-        import maintain
+        launchd still refuses to start the next tick.
 
-        source = (REPO / "scripts" / "maintain.py").read_text()
-        arm_at = source.index("_start_tick_watchdog(_tick_timeout)")
-        first_vacuum_import = source.index("from vacuum.alerts import")
-        self.assertLess(
-            arm_at, first_vacuum_import,
-            "the watchdog has to be armed before the imports that wedged",
+        HH-285: "before the vacuum imports" has to mean every one of them.  The
+        test used to look for the first `from vacuum.alerts import` and passed
+        while three other imports of the same package sat above the arm.  A
+        tick wedged in one of those, on 2026-12-16, had no watchdog at all.
+        The arm is read from the syntax tree, so a comment that names it
+        cannot stand in for it."""
+        import ast
+
+        source = (REPO / "scripts" / "maintain.py").read_text(encoding="utf-8")
+        stdlib = {"__future__", "argparse", "json", "os", "re", "stat", "subprocess", "sys",
+                  "threading", "time", "pathlib"}
+        arm_line = None
+        other_imports: list[tuple[int, str]] = []
+        for node in ast.parse(source).body:
+            names: list[str] = []
+            if isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            elif isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            other_imports += [(node.lineno, name) for name in names if name.split(".")[0] not in stdlib]
+            if arm_line is None and any(
+                    isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+                    and inner.func.id == "_start_tick_watchdog" for inner in ast.walk(node)):
+                arm_line = node.lineno
+        self.assertIsNotNone(arm_line, "the module no longer arms the watchdog at import time")
+        self.assertTrue(other_imports, "the module no longer imports anything of its own")
+        above_the_arm = [name for line, name in other_imports if line < arm_line]
+        self.assertEqual(
+            above_the_arm, [],
+            "every import of this repository's code must come after the watchdog is armed",
         )
+
+    def test_a_tick_that_hangs_in_its_first_repo_import_is_stopped_by_the_watchdog(self):
+        """The wedge of 2026-12-16, as it happened.  The Maintain runtime sits
+        on the external drive, and with the host at load 215 and its swap full
+        a launchd tick spent 45 minutes and more inside its first import from
+        that folder.  Nothing could stop it: the watchdog was armed only after
+        three such imports.  Here the first import never returns, and the tick
+        has to die at its limit with exit 3, the way every other overrun does,
+        so launchd can start the next one.
+
+        The module runs from a copy beside a `vacuum` package that sleeps, so
+        the real package is never imported and the real data folder is never
+        touched."""
+        with tempfile.TemporaryDirectory() as td:
+            scripts = Path(td) / "scripts"
+            scripts.mkdir()
+            shutil.copyfile(REPO / "scripts" / "maintain.py", scripts / "maintain.py")
+            (scripts / "vacuum").mkdir()
+            (scripts / "vacuum" / "__init__.py").write_text("import time\ntime.sleep(10 ** 6)\n", encoding="utf-8")
+            try:
+                child = subprocess.run(
+                    [sys.executable, str(scripts / "maintain.py"), "--tick", "scheduler", "--tick-timeout", "1"],
+                    capture_output=True, text=True, timeout=30,
+                    env={"PATH": os.environ.get("PATH", ""), "HOME": td, "LC_ALL": "C",
+                         NO_NOTIFY: "1", "PYTHONDONTWRITEBYTECODE": "1"},
+                )
+            except subprocess.TimeoutExpired as exc:
+                self.fail(f"the tick was still running after {exc.timeout}s: {exc.stderr!r}")
+        self.assertEqual(child.returncode, 3, child.stderr)
+        self.assertIn("[hoghunter] scheduler tick exceeded 1s; exiting so the next tick can run", child.stderr)
+        self.assertIn("could not check the alerts: the tick never finished its imports", child.stderr)
+        self.assertNotIn("waiting for owned cleanup processes", child.stderr)
+        self.assertEqual(child.stdout, "")
+
+    def test_the_early_copies_match_the_modules_they_stand_in_for(self):
+        """The watchdog is armed before the repository can be imported, so
+        what it needs from vacuum.config and vacuum.budget is written a second
+        time at the top of maintain.py.  A copy nobody checks is a copy that
+        drifts: a budget that moved in one place would be a tick killed in the
+        middle of its work, the failure the number exists to prevent."""
+        import maintain
+        from vacuum import config
+
+        self.assertEqual(maintain._TICK_WATCHDOG_SEC, config.TICK_WATCHDOG_SEC)
+        self.assertEqual(maintain._build_parser().get_default("tick_timeout"), config.TICK_WATCHDOG_SEC)
+        self.assertEqual(maintain._maintain_data_dir(), config.expand_path(config.DEFAULT_DATA_DIR))
+        self.assertEqual(maintain._wedge_banner_marker(), config.expand_path(config.DEFAULT_DATA_DIR)
+                         / maintain._WEDGE_BANNER_MARKER_NAME)
 
     def test_the_pre_import_arm_reads_the_budget_off_argv(self):
         """main() cannot arm the watchdog early -- argparse has not run yet --
@@ -3081,6 +3152,42 @@ class TestWatchdogWedgeBanner(unittest.TestCase):
         finally:
             for n, v in saved.items():
                 setattr(maintain, n, v)
+
+    def test_the_watchdog_exits_at_once_while_the_tick_is_still_in_its_imports(self):
+        """HH-285: the watchdog now covers a tick wedged in its very first repo
+        import, where vacuum.budget was never imported.  A tick that never
+        imported it started no cleanup process, so there is nothing to wait
+        for.  Read as a failed attempt to stop them, as the bare call was
+        through its NameError, the watchdog would have printed "waiting for
+        owned cleanup processes" for processes that do not exist and held the
+        launchd slot for good: the watchdog in place, and the same outage."""
+        import maintain
+
+        done = threading.Event()
+        patcher = patch.object(maintain.os, "_exit")
+        self.addCleanup(patcher.stop)
+        exit_mock = patcher.start()
+        err = io.StringIO()
+        started = time.monotonic()
+
+        def run():
+            try:
+                maintain._watchdog_exit(0.01)
+            finally:
+                done.set()
+
+        with self.wedged(maintain), patch.object(maintain.sys, "stderr", err):
+            # The real clock and the real sleep: a watchdog that waits sleeps
+            # a second per turn, so a regression fails this bound instead of
+            # spinning or hanging the suite.
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            self.assertTrue(done.wait(15), "the watchdog waited for processes the tick never started")
+        exit_mock.assert_called_once_with(3)
+        self.assertLess(time.monotonic() - started, 15.0)
+        self.assertIn("[hoghunter] scheduler tick exceeded 0s; exiting so the next tick can run", err.getvalue())
+        self.assertIn("could not check the alerts: the tick never finished its imports", err.getvalue())
+        self.assertNotIn("waiting for owned cleanup processes", err.getvalue())
 
     def test_the_watchdog_posts_a_banner_when_the_tick_never_finished_its_imports(self):
         import maintain

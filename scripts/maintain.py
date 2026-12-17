@@ -57,18 +57,38 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 # written down separately they could drift, and a drift here is a tick killed
 # in the middle of its work.
 #
-# vacuum.config is a leaf module with no heavy imports, so importing it here
-# -- before the watchdog is armed -- is safe.  The heavier vacuum imports
-# still happen below, after the watchdog is up.  The watchdog's own banner for
-# a tick wedged in those imports takes the Maintain data folder from it too.
-from vacuum.config import DEFAULT_DATA_DIR, TICK_WATCHDOG_SEC, expand_path  # noqa: E402
+# Everything from here to the arm (`_start_tick_watchdog(_tick_timeout)`)
+# uses the standard library alone, and nothing in it may import from this
+# repository.  The first three repo imports used to be exactly that:
+# `vacuum.config`, `vacuum.lock` and `vacuum.budget`, each called a leaf
+# module and imported "before the watchdog is armed" on the ground that a leaf
+# has nothing heavy behind it.  But `vacuum.config` is not a leaf: importing
+# any name from the package runs `vacuum/__init__.py` first, and that imports
+# `vacuum.models`.  So three repo files were read from the Maintain runtime's
+# own folder before any watchdog existed.  That folder sits on the external
+# drive (`~/apps/lanes/_managed/hoghunter/maintain-runtime`), and on
+# 2026-12-16, with the host at load 215 and its swap full, one tick spent 45
+# minutes and more inside those imports and was still there: no watchdog, no
+# log line, no banner, and launchd starting no second tick.  The ticks before
+# it, on the same afternoon, were each stopped by the watchdog at 900s.
+#
+# So the watchdog is armed first and the repo's own imports come after it
+# (HH-285).  What the watchdog needs from those modules is written down here
+# a second time, and tests hold each copy to its original:
+#   TICK_WATCHDOG_SEC        -> _TICK_WATCHDOG_SEC
+#   expand_path(DEFAULT_DATA_DIR) -> _maintain_data_dir()
+#   work_budget.terminate_all()   -> _owned_work_stopped()
+_TICK_WATCHDOG_SEC = 900.0
+_MAINTAIN_DATA_DIR = "~/Library/Application Support/HogHunter/Maintain"
 
-# vacuum.lock is a leaf module too: standard library only, no vacuum imports.
-# The watchdog needs it because `os._exit` skips `finally` and `atexit`, so a
-# killed tick used to leave the housekeeper lock behind and every tick after
-# it did nothing for two hours.
-from vacuum import lock as housekeeper_lock  # noqa: E402
-from vacuum import budget as work_budget  # noqa: E402
+
+def _maintain_data_dir() -> Path:
+    """The Maintain data folder, read the way vacuum.config's `expand_path`
+    reads `DEFAULT_DATA_DIR`: `~` is the home folder, nothing else is
+    expanded.  Standard library only, for a watchdog whose tick has not lived
+    long enough to import vacuum.config."""
+    return Path(_MAINTAIN_DATA_DIR.replace("~", str(Path.home()))).expanduser()
+
 
 _watchdog_armed = False
 
@@ -146,7 +166,7 @@ def _wedge_banner_suppressed(env=None) -> bool:
 
 def _wedge_banner_marker() -> Path:
     """Where the watchdog records its last wedge banner: the Maintain data folder."""
-    return expand_path(DEFAULT_DATA_DIR) / _WEDGE_BANNER_MARKER_NAME
+    return _maintain_data_dir() / _WEDGE_BANNER_MARKER_NAME
 
 
 def _post_wedge_banner(title: str, body: str, *, run=None, platform: str | None = None) -> None:
@@ -384,6 +404,25 @@ def _waited_text(seconds: float) -> str:
     return f"{minutes // 60}h {minutes % 60:02d}m"
 
 
+def _owned_work_stopped() -> bool:
+    """True when no cleanup process this tick started can still change the
+    disk.
+
+    While the tick is still inside its imports `work_budget` is not bound, and
+    that is not a failure to learn the answer: every owned process group is
+    started through that module, so a tick that never imported it started
+    none.  Read as a failure, as a plain `work_budget.terminate_all()` would
+    be through its NameError, the watchdog would wait for processes that do
+    not exist and hold the launchd slot for good."""
+    budget = globals().get("work_budget")
+    if budget is None:
+        return True
+    try:
+        return bool(budget.terminate_all())
+    except Exception:
+        return False
+
+
 def _watchdog_exit(seconds: float) -> None:
     """Exit the process once the tick has overrun its budget."""
     time.sleep(seconds)
@@ -401,10 +440,7 @@ def _watchdog_exit(seconds: float) -> None:
     last_line: float | None = None
     last_alerts: float | None = None
     while True:
-        try:
-            stopped = work_budget.terminate_all()
-        except Exception:
-            stopped = False
+        stopped = _owned_work_stopped()
         now = time.monotonic()
         if last_alerts is None or now - last_alerts >= _WATCHDOG_ALERT_EVERY_SEC:
             last_alerts = now
@@ -485,7 +521,9 @@ def _build_parser(quiet: bool = False) -> _MaintainParser:
     parser.add_argument(
         "--tick-timeout",
         type=float,
-        default=TICK_WATCHDOG_SEC,
+        # The copy of vacuum.config.TICK_WATCHDOG_SEC, because this parser is
+        # built before that module can be imported (see the top of the file).
+        default=_TICK_WATCHDOG_SEC,
         help=(
             "Seconds after which a scheduler tick gives up and exits so the next one can start. "
             "0 disables the watchdog.  launchd will not run a second instance of the job while one "
@@ -544,7 +582,7 @@ def _argv_tick_timeout(argv: list[str]) -> float | None:
         # so nothing has been printed yet.  Fall back to the default budget
         # rather than letting the failure escape from import time; main()
         # still owns the error message and the exit code.
-        return TICK_WATCHDOG_SEC if _argv_is_scheduler_tick(argv) else None
+        return _TICK_WATCHDOG_SEC if _argv_is_scheduler_tick(argv) else None
     if args.tick != "scheduler" or args.dry_run:
         return None
     return args.tick_timeout
@@ -569,6 +607,12 @@ _tick_timeout = _argv_tick_timeout(sys.argv[1:])
 if _tick_timeout is not None:
     _start_tick_watchdog(_tick_timeout)
 
+# The repository's own imports, all of them after the watchdog.  The first
+# three are standard library only once the package has loaded; vacuum.config
+# owns the numbers the copies above stand in for.
+from vacuum import budget as work_budget  # noqa: E402
+from vacuum import lock as housekeeper_lock  # noqa: E402
+from vacuum.config import DEFAULT_DATA_DIR, TICK_WATCHDOG_SEC, expand_path  # noqa: E402
 from vacuum.alerts import NO_NOTIFY_ENV, evaluate_alerts, notify_macos  # noqa: E402
 from vacuum.config import STEP_CATALOG, load_config, step_enabled  # noqa: E402
 from vacuum.engine import VacuumEngine  # noqa: E402

@@ -40,6 +40,33 @@ from .pressure import disk_free_floors, evaluate_hits, janitor_pressure_mode, sa
 # the safe or semi-safe tiers".
 _HEAVY_LANE_STEPS = ("janitor_worktree_retire", "pressure_apps_deps")
 
+# How much of the run's work budget one lane step may use, and how much of that the lane doctor may take
+# (HH-285).
+#
+# A run hands its steps one shared work budget.  A lane step used to take all of it.  The doctor's own
+# wait can be DOCTOR_TIMEOUT_MAX_SECONDS (900), more than the whole budget, and nothing cut it shorter
+# than what the tick had left.  On 2026-12-16 the Mac sat at load 215 with its swap full; the doctor,
+# over 308 checkouts, ran past everything that remained (713 s), the dependency step ended "maintenance
+# work budget exhausted", and lane retirement behind it was recorded "step not started".  That is the
+# host that needs the cleanup most, and every tick of the day ended the same way.  The same doctor on
+# the same Mac takes 102 s when nothing else is running.
+#
+# So a lane step may use at most this share of the work budget that remains when it starts, while other
+# steps wait behind it; the rest is theirs.  Within its share, the doctor may take at most the same share
+# again: a doctor slower than that is stopped, the last good report stands in for it, and the step still
+# holds half its time to act.  Every removal is still re-checked live, so a cached report (a day old at
+# most) retires only a lane that is exactly what the doctor saw.
+_LANE_STEP_SHARE = 0.5
+_DOCTOR_SHARE = 0.5
+
+
+def _share_of_remaining(share: float) -> Optional[float]:
+    """`share` of the work budget that remains, or None when no budget is in force."""
+    current = work.current()
+    if current is None:
+        return None
+    return max(0.0, current.remaining()) * share
+
 
 def parse_server_maintenance_result(text: str) -> dict[str, Any]:
     """Validate evidence before an SSH response can report work or bytes."""
@@ -313,6 +340,8 @@ class VacuumEngine:
         self._active_record = None
         self._step_freed = 0
         self._step_incomplete = False
+        # What the step was doing, for the record if its share of the time ends first (HH-285).
+        self._step_cut = ""
         # What the step's hoghunter-clean report said about lsof (StepResult.stuck_lsof).
         self._step_stuck_lsof: Optional[int] = None
         # Called after every step with the run so far, so a tick the watchdog
@@ -426,7 +455,7 @@ class VacuumEngine:
             with HousekeeperLock(self.lock_path), self._child_barrier(record, dry_run):
                 sample = self._sample(record, dry_run)
                 mode = janitor_pressure_mode(sample, self.cfg.get("janitor", {}))
-                for step_id in step_ids:
+                for index, step_id in enumerate(step_ids):
                     if not step_enabled(self.cfg, step_id):
                         continue
                     meta = STEP_CATALOG.get(step_id, {})
@@ -442,7 +471,11 @@ class VacuumEngine:
                         )
                         self._emit_partial(record, dry_run=dry_run)
                         continue
-                    self._run_step(step_id, pressure=pressure, band=band, sample=sample, mode=mode, dry_run=dry_run)
+                    # A lane step leaves part of the time for the steps behind it, and takes all that
+                    # remains when nothing does (engine._LANE_STEP_SHARE).
+                    steps_follow = index + 1 < len(step_ids)
+                    self._run_step(step_id, pressure=pressure, band=band, sample=sample, mode=mode, dry_run=dry_run,
+                                   time_share=_LANE_STEP_SHARE if steps_follow else None)
             self._finish_record(record, started)
         except LockHeld as exc:
             record.steps.append(
@@ -624,28 +657,38 @@ class VacuumEngine:
         sample: dict[str, Any],
         mode: str,
         dry_run: bool,
+        time_share: Optional[float] = None,
     ) -> StepResult:
+        """Run one step and record it.  time_share (a lane step in a run with steps behind it) bounds the
+        step to that share of the work budget that remains, so the steps behind it still get their turn;
+        the record of a step stopped that way says where it stopped and the run goes on (HH-285)."""
         meta = STEP_CATALOG.get(step_id, {})
         title = str(meta.get("title", step_id))
         started = self._monotonic()
         self._step_freed = 0
         self._step_incomplete = False
+        self._step_cut = ""
         self._step_stuck_lsof = None
+        share = None
+        if time_share is not None and step_id in _HEAVY_LANE_STEPS:
+            share = _share_of_remaining(time_share)
         if self._active_record is not None:
             self._active_record.current_step = step_id
             self._active_record.current_target = ""
             self._emit_partial(self._active_record, dry_run=dry_run)
         try:
             work.check()
-            result = self._plan_step(step_id, dry_run)
-            if result is None:
-                freed, reason, status = self._dispatch(step_id, pressure, band, sample, mode, dry_run)
-                result = StepResult(step_id, title, status, reason=reason, bytes_freed=freed,
-                                    incomplete=self._step_incomplete, stuck_lsof=self._step_stuck_lsof)
+            if share is None:
+                freed, reason, status = self._plan_and_dispatch(step_id, pressure, band, sample, mode, dry_run)
+            else:
+                # The step's own deadline.  The budget in force is this one inside the block and the run's
+                # again after it, whichever way the block ends.
+                with work.scope(work.WorkBudget(share, self._monotonic)):
+                    freed, reason, status = self._plan_and_dispatch(step_id, pressure, band, sample, mode, dry_run)
+            result = StepResult(step_id, title, status, reason=reason, bytes_freed=freed,
+                                incomplete=self._step_incomplete, stuck_lsof=self._step_stuck_lsof)
         except work.BudgetExceeded as exc:
-            result = StepResult(step_id, title, StepStatus.FAILED, reason=str(exc),
-                                bytes_freed=self._step_freed, incomplete=self._step_incomplete,
-                                stuck_lsof=self._step_stuck_lsof)
+            result = self._budget_ended(step_id, title, share is not None, exc)
         except Exception as exc:  # noqa: BLE001 — step boundary; record failure
             result = StepResult(step_id, title, StepStatus.FAILED, reason=str(exc)[:200],
                                 bytes_freed=self._step_freed, incomplete=self._step_incomplete,
@@ -658,6 +701,41 @@ class VacuumEngine:
         # (or next checkpoint) also includes this checkpoint's own latency.
         result.duration_ms = self._elapsed_ms(started)
         return result
+
+    def _plan_and_dispatch(
+        self,
+        step_id: str,
+        pressure: bool,
+        band: str,
+        sample: dict[str, Any],
+        mode: str,
+        dry_run: bool,
+    ) -> tuple[int, str, StepStatus]:
+        """Plan, then run.  A plan that refuses (an invalid keep list) is the step's own failed outcome."""
+        planned = self._plan_step(step_id, dry_run)
+        if planned is not None:
+            return planned.bytes_freed, planned.reason, planned.status
+        return self._dispatch(step_id, pressure, band, sample, mode, dry_run)
+
+    def _budget_ended(self, step_id: str, title: str, had_share: bool, exc: Exception) -> StepResult:
+        """The record for a step the budget stopped.
+
+        One exception, two different ends.  The run's own budget is spent: the step failed and the run
+        stops there, as it always has.  Or the step spent the share it was given while the run still has
+        time (a lane step, HH-285): what it did stands, the step says where it stopped, and the run goes
+        on to the steps behind it."""
+        run_budget = work.current()
+        if had_share and run_budget is not None and run_budget.remaining() > 0:
+            where = self._step_cut or "still working"
+            return StepResult(
+                step_id, title, StepStatus.RAN,
+                reason=f"{where}; stopped at its share of the time so the steps after it can run",
+                bytes_freed=self._step_freed, incomplete=True,
+                stuck_lsof=self._step_stuck_lsof,
+            )
+        return StepResult(step_id, title, StepStatus.FAILED, reason=str(exc),
+                          bytes_freed=self._step_freed, incomplete=self._step_incomplete,
+                          stuck_lsof=self._step_stuck_lsof)
 
     def _dispatch(
         self,
@@ -1294,18 +1372,29 @@ class VacuumEngine:
         """One doctor run per engine run, shared by every lane step.  The doctor takes minutes; never run it twice.
         The last good report is cached on disk, so a timed-out doctor run falls back to recent evidence
         instead of retiring nothing; removal still re-checks every lane live.  Dry runs pass write=False:
-        planning may read the cache but never persists state."""
+        planning may read the cache but never persists state.
+
+        The doctor may take at most _DOCTOR_SHARE of the work budget that remains (HH-285).  A slower one
+        is stopped and the cached report stands in, so a host under load, where the doctor is slow, still
+        gets its lanes retired instead of spending the whole run waiting for the report."""
         if self._lane_report_cache is None:
             if self._active_record is not None:
                 self._active_record.current_target = "lane doctor"
                 self._emit_partial(self._active_record, dry_run=not write)
+            self._step_cut = "lane doctor still running"
             settings = lanes.lane_settings(self.cfg, self.home)
             cache_file = lanes.doctor_cache_file(data_dir_for(self.cfg, self.home))
             self._lane_report_cache = lanes.load_report(
                 settings, self.home, self._doctor_runner, self._clock,
                 cache_file=cache_file, cache_write=write,
+                max_seconds=_share_of_remaining(_DOCTOR_SHARE),
             )
-        return self._lane_report_cache
+        report = self._lane_report_cache
+        if report.cached or not report.ok:
+            # The report a cached fallback or a failure came from, in the step's own words if its time
+            # ends next ("doctor report from cache (301s old)").
+            self._step_cut = report.reason or "lane doctor unusable"
+        return report
 
     def _note(self, step_id: str, action: str, **fields: Any) -> dict[str, Any]:
         entry = {"step_id": step_id, "action": action, **fields}
@@ -1349,12 +1438,22 @@ class VacuumEngine:
         folders = 0
         touched = 0
         failures = 0
+        checked = 0
+
+        def progress() -> str:
+            # Where the step is, for its record if its share of the time ends first.
+            return (f"checked {checked} of {_plural(len(passing), 'lane')}, "
+                    f"cleared {_plural(folders, 'folder')} in {_plural(touched, 'lane')}")
+
+        self._step_cut = progress()
         for path, co in passing:
             work.check()
             if self._active_record is not None:
                 self._active_record.current_target = path
                 self._checkpoint_dependency(freed, dry_run)
             choice, why = lanes.evaluate_dependency_lane(path, co, ctx)
+            checked += 1
+            self._step_cut = progress()
             if choice is None:
                 if why:  # an empty reason means the lane has nothing to clean, which is not a refusal
                     refused.append({"path": path, "reason": why})
@@ -1406,16 +1505,20 @@ class VacuumEngine:
                 )
                 self._checkpoint_dependency(freed, dry_run)
             touched += 1 if did_any else 0
+            self._step_cut = progress()
         if dry_run:
             for item in refused:
                 self._note(step, "refused", **item)
+        # A step that worked from the cached report says so: on a host too loaded for the doctor to
+        # finish, this is where a reader sees that the lanes were judged on evidence up to a day old.
+        cache_note = f"; {report.reason}" if report.cached else ""
         if failures:
-            return freed, f"cleared {_plural(folders, 'folder')}; {_plural(failures, 'folder')} could not be fully removed", StepStatus.FAILED
+            return freed, f"cleared {_plural(folders, 'folder')}; {_plural(failures, 'folder')} could not be fully removed{cache_note}", StepStatus.FAILED
         if not folders:
-            return 0, f"no idle lanes with regenerable folders ({_plural(len(refused), 'lane')} refused)", StepStatus.SKIPPED
+            return 0, f"no idle lanes with regenerable folders ({_plural(len(refused), 'lane')} refused){cache_note}", StepStatus.SKIPPED
         if dry_run:
-            return 0, f"would clear {_plural(folders, 'folder')} in {_plural(touched, 'lane')}, {lanes.format_size(planned_bytes)}", StepStatus.RAN
-        return freed, f"cleared {_plural(folders, 'folder')} in {_plural(touched, 'lane')}, {lanes.format_size(freed)}", StepStatus.RAN
+            return 0, f"would clear {_plural(folders, 'folder')} in {_plural(touched, 'lane')}, {lanes.format_size(planned_bytes)}{cache_note}", StepStatus.RAN
+        return freed, f"cleared {_plural(folders, 'folder')} in {_plural(touched, 'lane')}, {lanes.format_size(freed)}{cache_note}", StepStatus.RAN
 
     def _coolify_remote(self) -> tuple[int, str, StepStatus]:
         host_value = self.cfg.get("coolify_ssh_host")
@@ -1460,6 +1563,18 @@ class VacuumEngine:
                 report=lambda: self._lane_report(write=not dry_run),
                 clock=self._clock, dry_run=dry_run,
             )
+        if not plan.ok:
+            self._step_cut = plan.reason or "lane doctor unusable"
+        total = len(plan.choices)
+        if plan.ok:
+            self._step_cut = f"0 of {_plural(total, 'lane')} retired"
+
+        def progress(_entry: dict[str, Any], retired: int, freed: int) -> None:
+            # Heard as each lane is dealt with, so a run the budget stops midway keeps the lanes it had
+            # already retired, in its bytes and in its record.
+            self._step_freed = freed
+            self._step_cut = f"{retired} of {_plural(total, 'lane')} retired"
+
         outcome = retire_worktrees(
             self.cfg,
             self.home,
@@ -1468,6 +1583,7 @@ class VacuumEngine:
             plan=plan,
             clock=self._clock,
             data_dir=data_dir_for(self.cfg, self.home),
+            on_action=progress,
         )
         for action in outcome.actions:
             self._note(step, action.pop("action", "action"), **action)
@@ -1476,7 +1592,14 @@ class VacuumEngine:
                 self._note(step, "refused", **item)
         if not plan.ok:
             return 0, outcome.detail, StepStatus.SKIPPED
-        return outcome.bytes_freed, outcome.detail, StepStatus.RAN if outcome.actions else StepStatus.SKIPPED
+        self._step_incomplete = self._step_incomplete or outcome.incomplete
+        detail = outcome.detail
+        report = self._lane_report_cache
+        if report is not None and report.cached:
+            # The lanes were judged on the cached report (a host too loaded for the doctor to finish);
+            # the removals themselves were each re-checked live.
+            detail = f"{detail}; {report.reason}"
+        return outcome.bytes_freed, detail, StepStatus.RAN if outcome.actions else StepStatus.SKIPPED
 
     def _janitor_cache_reclaim(self, sample: dict[str, Any], mode: str, dry_run: bool) -> tuple[int, str, StepStatus]:
         # The load guard that used to open this method is gone on purpose.  It

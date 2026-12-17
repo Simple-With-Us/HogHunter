@@ -6974,6 +6974,99 @@ def test_agent_state_prunes_old_minimax_sqlite_migration_backups(hh):
         assert str(old_bak) not in {c.path for c in hh.rule_agent_state()}
 
 
+def _zcode_logs(home):
+    """Z Code's two log folders in a fake home, with one log of each kind.
+
+    Every file is real bytes, because a candidate is sized by what it costs
+    the disk and a sparse file costs nothing."""
+    rollout = home / ".zcode" / "cli" / "rollout"
+    debug = home / ".zcode" / "cli" / "debug"
+    big = b"x" * (9 * 1024 * 1024)
+    idle_hours = 2 * 24
+    files = {}
+    for folder, name, age_hours, payload in (
+        (rollout, "model-io-sess_old.jsonl", idle_hours, big),
+        (rollout, "model-io-sess_fresh.jsonl", 1, big),
+        (rollout, "notes.jsonl", idle_hours, big),
+        (rollout, "model-io-sess_small.jsonl", idle_hours, b"x" * 1024),
+        (debug, "model-io-sess_devold.jsonl", idle_hours, big),
+        (debug, "trace-devold.log", idle_hours, big),
+    ):
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        path.write_bytes(payload)
+        _age(path, age_hours)
+        files[name] = path
+    # A link with the recorder's name is not a log: whatever it points at
+    # stays, wherever it is.
+    elsewhere = home / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "real.jsonl").write_bytes(big)
+    _age(elsewhere / "real.jsonl", idle_hours)
+    files["link"] = rollout / "model-io-sess_link.jsonl"
+    files["link"].symlink_to(elsewhere / "real.jsonl")
+    return rollout, files
+
+
+def test_agent_state_prunes_idle_zcode_model_io_logs(hh):
+    with fake_home(hh) as home, gates_open(hh), \
+            mock.patch.object(hh, "open_handles", return_value=0):
+        rollout, files = _zcode_logs(home)
+        found = {c.path: c for c in hh.rule_agent_state()}
+        paths = set(found)
+        assert str(files["model-io-sess_old.jsonl"]) in paths, paths
+        # A development build records into cli/debug: the same logs.
+        assert str(files["model-io-sess_devold.jsonl"]) in paths, paths
+        # The chat that wrote this one an hour ago is still recording.
+        assert str(files["model-io-sess_fresh.jsonl"]) not in paths, paths
+        # The folder name is not the whole test: only the recorder's files.
+        assert str(files["notes.jsonl"]) not in paths, paths
+        assert str(files["trace-devold.log"]) not in paths, paths
+        assert str(files["model-io-sess_small.jsonl"]) not in paths, paths
+        assert str(files["link"]) not in paths, paths
+        assert str(rollout) not in paths, "the folder itself is never a candidate"
+        row = found[str(files["model-io-sess_old.jsonl"])]
+        assert row.category == "agent-state" and row.tier == "safe" and row.op == "delete"
+        assert "Z Code model-io" in row.reason, row.reason
+        (rollout / hh.KEEP_SENTINEL).write_text("keep", encoding="utf-8")
+        after = {c.path for c in hh.rule_agent_state()}
+        assert str(files["model-io-sess_old.jsonl"]) not in after, after
+        # The marker protects its folder, not the other one.
+        assert str(files["model-io-sess_devold.jsonl"]) in after, after
+
+
+def test_agent_state_leaves_a_zcode_model_io_log_that_is_held_open(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        _rollout, files = _zcode_logs(home)
+        with mock.patch.object(hh, "open_handles", return_value=1):
+            paths = {c.path for c in hh.rule_agent_state()}
+        assert str(files["model-io-sess_old.jsonl"]) not in paths, paths
+        assert str(files["model-io-sess_devold.jsonl"]) not in paths, paths
+
+
+def test_zcode_model_io_recheck_refuses_a_log_that_changed_since_the_scan(hh):
+    with fake_home(hh) as home, gates_open(hh), \
+            mock.patch.object(hh, "open_handles", return_value=0):
+        _rollout, files = _zcode_logs(home)
+        log = files["model-io-sess_old.jsonl"]
+        row = {c.path: c for c in hh.rule_agent_state()}[str(log)]
+        assert row.recheck() is None
+        # Written since the scan: a chat came back to it.
+        _age(log, 0)
+        assert row.recheck() == "the log was written since the scan"
+        _age(log, 2 * 24)
+        # Opened since the scan.
+        with mock.patch.object(hh, "open_handles", return_value=1):
+            assert row.recheck() == "the log is held open"
+        # The name now holds another file.  It is made beside the log and
+        # moved over it, so it cannot reuse the inode the log just freed.
+        other = log.with_name("replacement.jsonl")
+        other.write_bytes(b"y" * (9 * 1024 * 1024))
+        _age(other, 2 * 24)
+        os.replace(other, log)
+        assert row.recheck() == "the path now holds something else"
+
+
 def test_xcode_scratch_tightens_idle_window_under_critical_disk_pressure(hh):
     with fake_home(hh) as home, gates_open(hh):
         tree = xcode_tree(home, days=4.0 / 24.0)
