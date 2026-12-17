@@ -4678,7 +4678,10 @@ def _xcode_setting_candidates() -> list[Candidate]:
 
     Every gate the scan asks is asked again right before each delete, because
     minutes can pass between the two and this is a folder outside the home
-    volume: the scan is evidence, not permission (playbook rule 5).
+    volume: the scan is evidence, not permission (playbook rule 5).  The
+    setting's folder and the child are pinned as found, by device and inode,
+    and the delete goes through descriptors checked against that pin, so a
+    folder put in either's place after the gates leads nowhere (HH-258).
     """
     global _SCAN_BUDGET_EXHAUSTED
     cands: list[Candidate] = []
@@ -4698,9 +4701,17 @@ def _xcode_setting_candidates() -> list[Candidate]:
             if _SCAN_DEADLINE is not None and scan_budget_left() <= 0:
                 _SCAN_BUDGET_EXHAUSTED = True
                 return cands
-            if not d.is_dir() or d.is_symlink() or has_keep_sentinel(str(d)):
+            # Pinned as found, before any gate reads the path by name (the
+            # terms of the nested caches in HH-258): a folder on it replaced
+            # while the slow gates run fails the pin, rather than having been
+            # judged part old and part new.  None: not a chain of real folders.
+            pin = pin_path(dd, d)
+            identity = path_identity(str(d))
+            if pin is None or identity is None:
                 continue
             s = str(d)
+            if has_keep_sentinel(s):
+                continue
             refusal = _xcode_setting_child_refusal(d)
             if refusal is not None:
                 log(f"xcode-artifacts left {s} alone: {refusal}")
@@ -4709,8 +4720,8 @@ def _xcode_setting_candidates() -> list[Candidate]:
                 continue
             shared = d.name in _XCODE_SHARED_CACHES
 
-            def recheck(s: str = s, root: str = str(dd),
-                        identity=path_identity(s)) -> str | None:
+            def recheck(s: str = s, root: str = str(dd), pin: PinnedPath = pin,
+                        identity=identity) -> str | None:
                 if path_identity(s) != identity:
                     return "the path now holds something else"
                 if _build_running():
@@ -4722,6 +4733,11 @@ def _xcode_setting_candidates() -> list[Candidate]:
                     refusal = _xcode_setting_child_refusal(Path(s))
                 if refusal is None and _xcode_setting_in_use(s):
                     refusal = "used in the last 90 minutes, or held open"
+                # Last, after the slow probes: the gates above read the path
+                # by name, and a folder on it swapped for a link meanwhile
+                # would have had them judge the link's target.
+                if refusal is None:
+                    refusal = pinned_path_refusal(pin)
                 return refusal
 
             cands.append(Candidate(
@@ -4730,6 +4746,7 @@ def _xcode_setting_candidates() -> list[Candidate]:
                         if shared else
                         "Xcode DerivedData project where Xcode's setting keeps it, no build running"),
                 recheck=recheck,
+                pinned=pin,
             ))
     return cands
 

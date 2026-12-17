@@ -2178,6 +2178,10 @@ def test_xcode_artifacts_follows_xcodes_setting_to_another_folder(hh):
         assert {c.op for c in found} == {"delete"}
         assert all(c.recheck is not None for c in found), "each delete asks its gates again"
         assert all(c.keep_verdict is None for c in found), "apply_delete walks for a marker itself"
+        for c in found:
+            assert c.pinned == hh.pin_path(root, Path(c.path)), c
+            assert c.pinned.root[0] == str(root), c
+            assert [p[0] for p in c.pinned.parts] == [Path(c.path).name], c
         assert "shared cache" in next(c.reason for c in found if c.path == str(cache.parent))
     finally:
         shutil.rmtree(root.parent, ignore_errors=True)
@@ -2338,6 +2342,93 @@ def test_xcode_setting_delete_is_asked_again_right_before_it_happens(hh):
             project.mkdir()
             with xcode_setting_gates(hh, home):
                 assert c.recheck() == "the path now holds something else"
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+    finally:
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_delete_is_pinned_to_the_folders_the_scan_saw(hh):
+    """The scan pins the setting's folder and the child by device and inode,
+    and the delete goes through descriptors checked against that pin.  The
+    setting's folder swapped for a link after the recheck, right before the
+    delete, is refused and nothing outside is touched (Kody's finding on
+    PR 485: a recheck by path, then a delete by path, deletes whatever holds
+    the path by then)."""
+    root = _xcode_setting_scratch()
+    try:
+        project = _xcode_location_project(root, "App-abc")
+        home = _xcode_setting_home(hh, root)
+        try:
+            [c] = [c for c in _setting_found(hh, home) if c.path == str(project)]
+            pin = hh.pin_path(root, project)
+            assert c.pinned == pin and hh.pinned_path_refusal(pin) is None, c
+            real_recheck, real_marker = c.recheck, hh.has_keep_sentinel
+            rechecked, swapped = [], []
+
+            def recheck_then_note():
+                answer = real_recheck()
+                rechecked.append(answer)
+                return answer
+
+            outside = home / "apps" / "lanes" / "App" / "claude-xcode-swap"
+            (outside / "App-abc").mkdir(parents=True)
+            (outside / "App-abc" / "work.swift").write_text("mine\n", encoding="utf-8")
+
+            def link_after_the_recheck(path):
+                if rechecked and not swapped:
+                    os.rename(root, root.with_name(root.name + ".real"))
+                    root.symlink_to(outside)
+                    swapped.append(path)
+                return real_marker(path)
+
+            c.recheck = recheck_then_note
+            with xcode_setting_gates(hh, home), \
+                    mock.patch.object(hh, "has_keep_sentinel", side_effect=link_after_the_recheck):
+                hh.apply_candidate(c)
+            assert rechecked == [None] and swapped, "the recheck passed and the swap came after it"
+            assert not c.applied and "not the one the scan saw; nothing was deleted" in c.error, \
+                (c.refused, c.error)
+            assert (outside / "App-abc" / "work.swift").is_file(), "nothing outside goes"
+            assert (root.with_name(root.name + ".real") / "App-abc" / "info.plist").is_file()
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
+    finally:
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
+def test_xcode_setting_delete_refuses_a_real_folder_put_in_the_projects_place(hh):
+    """No link anywhere: a new folder under the project's name, with work of
+    its own, is not the folder the scan judged, so nothing in it goes."""
+    root = _xcode_setting_scratch()
+    try:
+        project = _xcode_location_project(root, "App-abc")
+        home = _xcode_setting_home(hh, root)
+        try:
+            [c] = [c for c in _setting_found(hh, home) if c.path == str(project)]
+            real_recheck, real_marker = c.recheck, hh.has_keep_sentinel
+            rechecked, swapped = [], []
+
+            def recheck_then_note():
+                answer = real_recheck()
+                rechecked.append(answer)
+                return answer
+
+            def replace_after_the_recheck(path):
+                if rechecked and not swapped:
+                    os.rename(project, project.with_name(project.name + ".real"))
+                    (project / "mine").mkdir(parents=True)
+                    (project / "mine" / "work.swift").write_text("mine\n", encoding="utf-8")
+                    swapped.append(path)
+                return real_marker(path)
+
+            c.recheck = recheck_then_note
+            with xcode_setting_gates(hh, home), \
+                    mock.patch.object(hh, "has_keep_sentinel", side_effect=replace_after_the_recheck):
+                hh.apply_candidate(c)
+            assert swapped and not c.applied and "not the one the scan saw" in c.error, (c.refused, c.error)
+            assert (project / "mine" / "work.swift").is_file(), "the folder put in its place keeps its work"
+            assert (project.with_name(project.name + ".real") / "info.plist").is_file()
         finally:
             shutil.rmtree(home, ignore_errors=True)
     finally:

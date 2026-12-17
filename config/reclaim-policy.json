@@ -160,7 +160,8 @@
         "a child is not positively Xcode's: anything else at its top, a link, another owner's entry, a Build or SourcePackages holding something Xcode and SwiftPM did not write, a Build with no info.plist beside it, or no proof of a build or a package resolution",
         "a .janitor-keep marker on the child or above it; a marker deeper inside is the delete's own walk to find",
         "anything in the child changed in the last 90 minutes: the capped walk answers first, then find, which stops at the first recent file and reads a failed look as in use",
-        "any process holds the child open, or nobody can tell, on a fresh open-file listing taken again right before the delete"
+        "any process holds the child open, or nobody can tell, on a fresh open-file listing taken again right before the delete",
+        "a folder on the path is not the one the scan saw: the setting's folder and the child are pinned by device and inode at the scan, the recheck asks the pin last, and the delete runs through descriptors checked against it (the terms of the nested caches in HH-258)"
       ],
       "positiveIdentification": [
         "the setting's folder: the path is its own real path with no link in it, a real folder owned by this user that is not a mount point, on a local disk (the mount line whose mount point is the longest prefix of the path carries the local option; a share, an unreadable table and a path no line names are all refused), outside ~/apps and ~/Code by real path, so never inside a lane, a checkout, a botfleet tree or a .muse folder, with no .janitor-keep marker on it or above it",
