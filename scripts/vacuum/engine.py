@@ -883,10 +883,14 @@ class VacuumEngine:
         return ""
 
     def _xcode_derived_data_path(self) -> tuple[Optional[Path], str]:
-        """Finds Xcode DerivedData: the path set in Settings > Maintenance first, then the default under home,
-        then Xcode's IDECustomDerivedDataLocation.  A configured path that fails _derived_data_dir_problem is a
-        skip with the reason (None, why), never a silent fall back to another folder; an Xcode-reported one that
-        fails it is ignored."""
+        """Finds Xcode DerivedData: the path set in Settings > Maintenance first, then the folder Xcode's own
+        setting names (IDECustomDerivedDataLocation) when that is a DerivedData folder, then the default under
+        home.  A configured path that fails _derived_data_dir_problem is a skip with the reason (None, why),
+        never a silent fall back to another folder; an Xcode-reported one that fails it is ignored.
+
+        Xcode writes only where its setting points and leaves the default folder in place, empty, so the default
+        must not hide the setting.  It used to win whenever it existed: on the owner's Mac this step answered
+        "cleared 0, kept 0" on every full run while 24.6 GB sat in the folder Xcode's setting names (HH-285)."""
         cfg_path = str(self.cfg.get("xcode_derived_data_path") or "").strip()
         if cfg_path:
             p = expand_path(cfg_path, self.home)
@@ -895,8 +899,6 @@ class VacuumEngine:
                 return None, f"configured DerivedData path refused: {problem} ({p})"
             return p, ""
         default_home = self.home / "Library/Developer/Xcode/DerivedData"
-        if default_home.is_dir():
-            return default_home, ""
         try:
             res = work.run_process(
                 ["defaults", "read", "com.apple.dt.Xcode", "IDECustomDerivedDataLocation"],
