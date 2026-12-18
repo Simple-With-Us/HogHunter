@@ -16,6 +16,7 @@ from .lost_work import SLUG, _save, private_root, read_private
 
 SHA = re.compile(r"[0-9a-f]{40}")
 AGE = 86400
+OLD = 14 * AGE
 MAX_ROWS = 1000
 MAX_AGE = 15 * 60
 
@@ -107,8 +108,44 @@ class Repository:
         self.heads = github_heads("Simple-With-Us/" + path.name) if live else None
         if live and self.heads["main"] != self.main:
             raise ValueError("mirror does not match GitHub")
-        self.trees = set(_git(path, "log", "-2048", "--format=%T", self.main).splitlines())
+        snapshots = _git(path, "log", "-2048", "--format=%H %T", self.main)
+        self.trees = {}
+        self.current = set()
+        for line in snapshots.splitlines():
+            commit, tree = line.split()
+            self.current.add(commit)
+            self.trees.setdefault(tree, commit)
+        self.previous = None
         self.worktrees = self.registered()
+
+    def previous_main(self):
+        """Find old mainline commits whose former tip has an identical tree on main.
+
+        A rewrite can strand thousands of upstream commits in one lane.  Only
+        use the integration mirror's tracking reflog and first-parent chain.
+        This explains ancestry, never the fate of a change or an uncommitted file.
+        """
+        if self.previous is not None:
+            return self.previous
+        self.previous = {}
+        try:
+            tips = _git(self.path, "log", "-g", "-1024", "--format=%H %T",
+                        "refs/remotes/origin/main")
+            examined = set()
+            for line in tips.splitlines():
+                tip, tree = line.split()
+                if tip in self.current or tip in examined or tree not in self.trees:
+                    continue
+                if not SHA.fullmatch(tip) or len(examined) >= 3:
+                    break
+                examined.add(tip)
+                history = _git(self.path, "rev-list", "--first-parent", "-4096", tip)
+                for commit in history.splitlines():
+                    self.previous.setdefault(commit, (tip, self.trees[tree]))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            # Reflogs can be disabled or expired.  Keep the normal comparison.
+            pass
+        return self.previous
 
     def registered(self):
         result = {}
@@ -147,6 +184,10 @@ class Repository:
             relation = ("no_net_change" if not delta else
                         "off_main" if delta.intersection(changed(self.main)) else "paths_on_main")
         evidence = {"head": head, "main": self.main, "relation": relation, "ahead_of_main": count}
+        if relation == "off_main":
+            witness = self.previous_main().get(head)
+            if witness:
+                evidence["previous_main_tip"], evidence["matching_main_commit"] = witness
         if self.heads is not None:
             # A missing tip can also be a deleted branch, a squash or an
             # ancestor of another branch.  Never call it proof of local-only work.
@@ -196,7 +237,8 @@ def audit(rows, code_root, lanes_root, *, live=False):
                 raise ValueError("repository unavailable")
             stage = "worktree"
             evidence = repo.compare(lanes_root / name / lane, row["head"])
-            records.append(dict(evidence, repo=name, lane=lane, dirty_files=row["dirty_files"]))
+            records.append(dict(evidence, repo=name, lane=lane, dirty_files=row["dirty_files"],
+                                age_seconds=min(row["age_seconds"], row["last_commit_seconds"])))
         except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, budget.BudgetExceeded):
             gaps.append(dict(labels if valid_labels else {}, stage=stage))
     expected = len(rows) - skipped
@@ -204,6 +246,8 @@ def audit(rows, code_root, lanes_root, *, live=False):
     state = "checked" if len(records) == expected else "partial" if records else "unchecked"
     result = {"state": state, "expected": expected, "qualified": len(records), "recent": skipped,
               "dirty": sum(r["dirty_files"] > 0 for r in records), "relations": dict(counts),
+              "previous_main_heads": sum("previous_main_tip" in r for r in records),
+              "two_weeks_or_older": sum(r["age_seconds"] >= OLD for r in records),
               "source": "github" if live else "mirror", "lanes": records,
               "unverified": gaps, "unverified_by_stage": dict(collections.Counter(g["stage"] for g in gaps))}
     if live:

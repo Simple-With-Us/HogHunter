@@ -1090,7 +1090,9 @@ class VacuumEngine:
             return 0, self._skip_busy("brew install in progress"), StepStatus.SKIPPED
         if self._install_running("node-gyp"):
             return 0, self._skip_busy("node-gyp build in progress"), StepStatus.SKIPPED
-        work.run_process([brew, "cleanup", "--prune=all"], capture_output=True, timeout=600)
+        result = work.run_process([brew, "cleanup", "--prune=all"], capture_output=True, timeout=600)
+        if result.returncode:
+            return 0, f"brew cleanup exited {result.returncode}", StepStatus.FAILED
         return 0, "brew cleanup --prune=all finished", StepStatus.RAN
 
     def _measured_freed_bytes(self, free_before: int) -> int:
