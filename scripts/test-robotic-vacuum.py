@@ -1187,6 +1187,60 @@ def _report(**overrides) -> str:
 
 
 class TestHogHunterReclaimStep(_EngineHome):
+    def test_scheduled_pressure_shares_one_real_deadline_with_reclaim(self):
+        from vacuum.engine import VacuumEngine
+        self.fake_cleaner()
+        for key in self.cfg["steps"]:
+            self.cfg["steps"][key] = {"enabled": key in ("hoghunter_reclaim", "grok_sessions")}
+        clock = [100.0]
+        engine = VacuumEngine(self.cfg, self.home, monotonic=lambda: clock[0],
+                              disk_free=lambda: 0, watchdog_deadline=900.0)
+        # Another twenty seconds between engine creation and cadence dispatch.
+        clock[0] += 20
+        sample = {"disk_sample_ok": True, "disk_free_gb": 105.0, "load1": 210.0,
+                  "swap_used_pct": 96.0, "swap_used_gb": 36.0}
+        with patch("vacuum.engine.sample_mac", return_value=sample), \
+                patch.object(sys, "platform", "darwin"), \
+                patch.object(engine, "_grok_sessions", return_value=(0, "later", StepStatus.RAN)) as later, \
+                patch("vacuum.engine._run_in_own_group", return_value=(0, _report(), "", False)) as run:
+            record, hits, cleaned = engine.run_watch_tick({}, None)
+        self.assertTrue(cleaned)
+        self.assertEqual({h["metric"] for h in hits}, {"swap", "load_1m"})
+        cmd, stop = run.call_args.args
+        # 900 - 120 for shutdown - 120 elapsed leaves 660.  Half for
+        # reclaim, including its 180-second child shutdown grace.
+        self.assertEqual(stop, 330)
+        self.assertIn("--budget-sec=150", cmd)
+        self.assertIn("--band=full", cmd)
+        later.assert_called_once()
+        self.assertTrue(any(step.step_id == "grok_sessions" for step in record.steps))
+
+    def test_expired_scheduled_window_never_starts_a_cleaner(self):
+        from vacuum.engine import VacuumEngine
+        engine = VacuumEngine(self.cfg, self.home, monotonic=lambda: 781, watchdog_deadline=900)
+        with patch("vacuum.engine.sample_mac", return_value={"disk_free_gb": 60}), \
+                patch.object(engine, "_dispatch") as dispatch:
+            record = engine.run(TriggerKind.PRESSURE, pressure=True)
+        dispatch.assert_not_called()
+        self.assertIn("step not started", record.steps[0].reason)
+
+    def test_slow_checkpoint_cannot_restart_a_steps_budget(self):
+        from vacuum import budget
+        from vacuum.engine import VacuumEngine
+        now = [0.0]
+        def checkpoint(record):
+            now[0] += 500
+        engine = VacuumEngine(self.cfg, self.home, monotonic=lambda: now[0], on_step=checkpoint)
+        engine._active_record = RunRecord("budget", TriggerKind.PRESSURE, started_at=100)
+        def dispatch(*args):
+            self.assertEqual(budget.current().remaining(), 280)
+            return 0, "checked", StepStatus.RAN
+        with budget.scope(budget.WorkBudget(780, engine._monotonic)), \
+                patch.object(engine, "_dispatch", side_effect=dispatch) as run:
+            result = engine._run_step("hoghunter_reclaim", True, "full", {}, "lean", False, time_share=.5)
+        run.assert_called_once()
+        self.assertEqual(result.status, StepStatus.RAN, result.reason)
+
     def run_step(self, result, band="cheap"):
         """Run the step with _run_in_own_group answering `result`; returns (step result, the call)."""
         self.fake_cleaner()
@@ -2860,6 +2914,19 @@ class TestTickWatchdog(unittest.TestCase):
         before = threading.active_count()
         maintain._start_tick_watchdog(0)
         self.assertEqual(threading.active_count(), before)
+
+    def test_scheduler_uses_first_watchdog_deadline_even_after_slow_imports(self):
+        import maintain
+        with patch.object(maintain, "_watchdog_armed", False), \
+                patch.object(maintain, "_watchdog_deadline", None), \
+                patch.object(maintain.threading, "Thread"), patch.object(maintain, "bootstrap_registry"), \
+                patch.object(maintain, "run_scheduler_tick", return_value={}) as run, \
+                patch.object(maintain, "VacuumStore") as store_cls:
+            with patch.object(maintain.time, "monotonic", return_value=100):
+                maintain._start_tick_watchdog(900)
+            with patch.object(maintain.time, "monotonic", return_value=215):
+                maintain.main(["--tick", "scheduler"])
+            run.assert_called_once_with(store_cls.open.return_value, watchdog_deadline=1000)
 
     def test_the_watchdog_is_armed_for_a_scheduler_tick(self):
         import maintain

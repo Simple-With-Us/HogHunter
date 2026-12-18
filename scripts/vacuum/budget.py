@@ -70,7 +70,12 @@ def bounded_run(method):
     @functools.wraps(method)
     def wrapped(self, *args, **kwargs):
         previous = getattr(self, "_active_record", None)
-        work_budget = current() or WorkBudget(self._work_budget_seconds, self._monotonic)
+        work_budget = current()
+        if work_budget is None:
+            work_budget = WorkBudget(self._work_budget_seconds, self._monotonic)
+            deadline = getattr(self, "_work_deadline", None)
+            if deadline is not None:
+                work_budget.deadline = min(work_budget.deadline, deadline)
         try:
             with scope(work_budget):
                 return method(self, *args, **kwargs)

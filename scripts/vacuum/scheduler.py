@@ -255,14 +255,16 @@ def run_dry_tick(
 
 
 def run_scheduler_tick(
-    store: VacuumStore | None = None, now: float | None = None, dry_run: bool = False
+    store: VacuumStore | None = None, now: float | None = None, dry_run: bool = False,
+    *, watchdog_deadline: float | None = None,
 ) -> dict[str, Any]:
     store = store or VacuumStore.open()
     cfg = store.cfg
     # The engine reports what it has reclaimed after every step, so a tick the
     # watchdog kills still leaves a record of the work it did.  The store owns
     # the file, so the engine never has to know where it lives.
-    engine = VacuumEngine(cfg, store.home, on_step=store.write_partial_run)
+    engine = VacuumEngine(cfg, store.home, on_step=store.write_partial_run,
+                          watchdog_deadline=watchdog_deadline)
     now = now or time.time()
     if dry_run:
         return run_dry_tick(store, engine, now)

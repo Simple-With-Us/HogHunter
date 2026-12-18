@@ -324,6 +324,7 @@ class VacuumEngine:
         monotonic: Callable[[], float] = time.monotonic,
         work_budget_seconds: Optional[float] = None,
         disk_free: Optional[Callable[[], int]] = None,
+        watchdog_deadline: Optional[float] = None,
     ) -> None:
         self.home = home or Path.home()
         self.cfg = cfg
@@ -335,6 +336,8 @@ class VacuumEngine:
         self._monotonic = monotonic
         self._work_budget_seconds = (TICK_WATCHDOG_SEC - _RECLAIM_RESERVE_SECONDS
                                      if work_budget_seconds is None else work_budget_seconds)
+        self._work_deadline = (None if watchdog_deadline is None else
+                               watchdog_deadline - _RECLAIM_RESERVE_SECONDS)
         # Injectable for tests: the disk-free measurement around a reclaim.
         self._disk_free = disk_free or _disk_free_bytes
         self._active_record = None
@@ -471,8 +474,8 @@ class VacuumEngine:
                         )
                         self._emit_partial(record, dry_run=dry_run)
                         continue
-                    # A lane step leaves part of the time for the steps behind it, and takes all that
-                    # remains when nothing does (engine._LANE_STEP_SHARE).
+                    # A lane step or busy-host reclaim leaves time for later
+                    # steps and can take all that remains when it is last.
                     steps_follow = index + 1 < len(step_ids)
                     self._run_step(step_id, pressure=pressure, band=band, sample=sample, mode=mode, dry_run=dry_run,
                                    time_share=_LANE_STEP_SHARE if steps_follow else None)
@@ -659,7 +662,7 @@ class VacuumEngine:
         dry_run: bool,
         time_share: Optional[float] = None,
     ) -> StepResult:
-        """Run one step and record it.  time_share (a lane step in a run with steps behind it) bounds the
+        """Run one step and record it.  time_share (a lane step or busy-host reclaim) bounds the
         step to that share of the work budget that remains, so the steps behind it still get their turn;
         the record of a step stopped that way says where it stopped and the run goes on (HH-285)."""
         meta = STEP_CATALOG.get(step_id, {})
@@ -672,6 +675,14 @@ class VacuumEngine:
         share = None
         if time_share is not None and step_id in _HEAVY_LANE_STEPS:
             share = _share_of_remaining(time_share)
+        elif time_share is not None and step_id == "hoghunter_reclaim" and mode in ("lean", "hard"):
+            # Keep the full set of rules under pressure.  Shorten the
+            # cleaner's work window only when its grace and a useful run
+            # still fit, leaving the rest for the steps behind it.
+            limited = _share_of_remaining(time_share)
+            minimum = _RECLAIM_GRACE_SECONDS + 30
+            if limited is not None and work.current().remaining() > minimum:
+                share = max(minimum, limited)
         if self._active_record is not None:
             self._active_record.current_step = step_id
             self._active_record.current_target = ""
@@ -683,7 +694,9 @@ class VacuumEngine:
             else:
                 # The step's own deadline.  The budget in force is this one inside the block and the run's
                 # again after it, whichever way the block ends.
-                with work.scope(work.WorkBudget(share, self._monotonic)):
+                step_budget = work.WorkBudget(share, self._monotonic)
+                step_budget.deadline = min(step_budget.deadline, work.current().deadline)
+                with work.scope(step_budget):
                     freed, reason, status = self._plan_and_dispatch(step_id, pressure, band, sample, mode, dry_run)
             result = StepResult(step_id, title, status, reason=reason, bytes_freed=freed,
                                 incomplete=self._step_incomplete, stuck_lsof=self._step_stuck_lsof)
