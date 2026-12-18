@@ -32,6 +32,35 @@ After a history rewrite, a lane parked on the former main line can appear thousa
 
 To attach the local audit to the existing Linux user timer, stage the reviewed script and its sibling `vacuum` package together under `~/.local/lib/hoghunter/audit`.  Install `scripts/server-maintenance/hoghunter-commit-audit.conf` in the user unit’s `fleet-server-status.service.d` directory and reload the user manager.  Verify the next scheduled snapshot against its producer timestamp.  The drop-in runs without credentials or network requests and caps execution independently.  Removing only that drop-in and reloading the manager stops future comparisons.
 
+## Branches Without Checkouts
+
+The Linux status timer also inventories local branches in the fleet integration repositories, even after a worktree is gone.  The second post-step is independent of lane coverage.  Install `vacuum/branch_audit.py` with the launcher and its existing dependencies.  The first pass establishes a private baseline in `branches.json`.  Scheduled output contains counts only.
+
+Before redoing a task, look up its issue ID in the latest local snapshot.  This on-demand output includes private branch names.  A missing name cannot rule out work on a differently named branch, another host or GitHub.
+
+```sh
+state="$HOME/.local/state/hoghunter/commit-audit"
+python3 -I -B scripts/hoghunter-lost-work.py --local-branches --state-dir "$state"
+python3 -I -B scripts/hoghunter-lost-work.py --find-task AFC-1010 --state-dir "$state"
+```
+
+Check `state`, `unavailable` and `observed_at`.  The lookup rejects snapshots older than one hour.  `same_tree_as` groups identical file trees in a repository.  `needs_review` means the branch needs a PR and content comparison.  It does not establish that work is missing.  Compare existing PRs, newer edits, branch history and dirty worktrees before recovering anything.  The mirror and live GitHub comparisons have different coverage.
+
+### Recoverable Squash Retirement
+
+Only `--local-branches --archive-squashes` can move a branch.  The timer uses neither credentials nor a network lookup.  A seat retiring a lane supplies the merged PR record through Fleet Tools (AFC-1027).  Keep `merges/` private.  Missing evidence leaves the branch in place.  The report requires two matching observations 10–60 minutes apart.  The commit, merge and branch reflog must be at least fourteen days old.  Each pass can archive at most one branch per repository.
+
+Eligibility requires the same source name, task, main base, PR number and complete tree on the local tip, published PR head and first-parent squash.  Different commit IDs are expected when publication recreates the commit.  Attached branches, tracked remote names, displaced reflog commits, alternate object stores, unstable observations and unverifiable states stay in place.  The process uses the lane creation lock, pins the original commit before retiring the exact local ref and rechecks under Git’s transaction locks.  It never removes worktrees, GitHub branches or archive refs.
+
+List the permanent recovery refs in the matching repository.  Restore under an unused name to avoid replacing newer work.  The recovery ref keeps the entire original history reachable through Git garbage collection.  It shares the repository’s object store and does not replace a separate backup.
+
+```sh
+git for-each-ref --format='%(objectname) %(refname)' refs/hoghunter/squash/
+git branch --no-track recovered-task refs/hoghunter/squash/<full-original-sha>/<original-branch>
+```
+
+To pause retirement, remove only `--archive-squashes` from the installed branch step and reload the user manager.  Both inventories will continue.
+
 ## Lane Doctor Dirty Episodes
 
 The first slice reports tracked and untracked Git status entries in allowlisted fleet lanes with no checkout process observed and a Lane Doctor commit/HEAD-age signal of at least 24 hours. It does not need a PR to prove local dirt. It does not interpret an upstream ahead count as work off main, decide that an archived session owns a checkout, or send to the author of a PR. Commit/off-main, explicit archive receipts bound to an exact session generation and checkout, verified maker delivery, and remote phone delivery remain separate work.

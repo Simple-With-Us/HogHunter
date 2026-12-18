@@ -20,12 +20,30 @@ def main() -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--report', type=Path)
     source.add_argument('--server-lanes', action='store_true', help='use the local fleet-server-lanes inventory')
+    source.add_argument('--local-branches', action='store_true', help='include branches without checkouts')
+    source.add_argument('--find-task', help='private local branch lookup by issue ID')
+    parser.add_argument('--archive-squashes', action='store_true', help='retain proven squash tips in Git archive refs')
     parser.add_argument('--verify-github', action='store_true', help='check live branch tips through the seat relay')
     parser.add_argument('--state-dir', type=Path, required=True)
     args = parser.parse_args()
     if args.verify_github and not args.server_lanes:
         parser.error('--verify-github requires --server-lanes')
+    if args.archive_squashes and not args.local_branches:
+        parser.error('--archive-squashes requires --local-branches')
     try:
+        if args.find_task is not None:
+            from vacuum.branch_audit import find_task
+            result = find_task(args.state_dir, args.find_task)
+            print(json.dumps(result))
+            return 0 if result['state'] == 'checked' else 2
+        if args.local_branches:
+            from vacuum.branch_audit import tick
+            if (sys.platform != 'linux' or not args.state_dir.is_absolute()
+                    or args.state_dir.resolve(strict=True) != args.state_dir):
+                raise ValueError('canonical private Linux state required')
+            result = tick((Path.home() / 'Code').resolve(strict=True), args.state_dir, args.archive_squashes)
+            print(json.dumps(result))
+            return 0 if result['state'] == 'checked' else 2
         if args.server_lanes:
             from vacuum.commit_audit import server_tick
             if (sys.platform != 'linux' or not args.state_dir.is_absolute()

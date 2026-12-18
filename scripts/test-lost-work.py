@@ -594,5 +594,210 @@ class ServerCommitAuditTests(unittest.TestCase):
         self.assertEqual(snapshot.read_text(), original)
 
 
+class BranchRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        from vacuum import branch_audit as ba
+        self.ba = ba
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = Path(d.name).resolve()
+        self.code = self.root / 'mirrors'
+        self.repo = self.code / 'Example'
+        self.repo.mkdir(parents=True)
+        self.state = self.root / 'state'
+        self.state.mkdir(mode=0o700)
+        self.branch = 'codex/abc-42-restore'
+        self.ref = 'refs/heads/' + self.branch
+        self.git('init', '-b', 'main')
+        self.git('config', 'user.name', 'Test')
+        self.git('config', 'user.email', 'test@example.invalid')
+        self.git('remote', 'add', 'origin', 'https://github.com/Simple-With-Us/Example.git')
+        self.base = self.commit('base')
+        self.git('switch', '-c', self.branch)
+        self.first = self.commit('one')
+        self.tip = self.commit('two')
+        self.git('switch', 'main')
+        self.git('merge', '--squash', self.branch)
+        self.git('commit', '-m', 'ABC-42 Fix Example (#10)')
+        self.squash = self.git('rev-parse', 'HEAD')
+        self.main = self.commit('later')
+        self.git('update-ref', ba.MAIN, self.main)
+        self.now = int(time.time()) + 1
+        self.receipts = self.state / 'merges'
+        self.receipts.mkdir(mode=0o700)
+        self.record = ba.receipt_file(self.receipts, self.repo.name, self.branch, self.tip)
+        lw._save(self.record, dict(repo=self.repo.name, branch=self.branch, local_head=self.tip,
+                                   head_sha=self.tip, base_sha=self.base, base_ref='main', pr=10,
+                                   merged_at=datetime.fromtimestamp(self.now, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')))
+
+    def git(self, *args):
+        return subprocess.check_output(['/usr/bin/git', '-C', str(self.repo), *args],
+                                       env={'HOME': str(self.root), 'PATH': os.defpath},
+                                       stderr=subprocess.DEVNULL, text=True).strip()
+
+    def commit(self, value):
+        (self.repo / 'file').write_text(value)
+        self.git('add', 'file')
+        self.git('commit', '-m', value)
+        return self.git('rev-parse', 'HEAD')
+
+    def archive(self):
+        return self.ba.archive(self.repo, self.branch, self.tip, self.main, self.squash,
+                               self.now, self.receipts)
+
+    def test_squash_after_later_edits_survives_gc_and_restores_exact_history(self):
+        self.git('worktree', 'add', '--detach', str(self.root / 'sibling'), self.main)
+        self.git('worktree', 'add', '-b', 'other', str(self.root / 'second'), self.main)
+        self.git('pack-refs', '--all')
+        saved = self.archive()
+        self.assertNotIn(self.branch, self.git('branch', '--list'))
+        self.git('reflog', 'expire', '--expire=now', '--all')
+        self.git('gc', '--prune=now')
+        self.git('branch', self.branch, saved)
+        self.assertEqual(self.git('rev-parse', self.ref), self.tip)
+        self.assertEqual(self.git('rev-parse', self.ref + '^'), self.first)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), self.main)
+
+    def test_inventory_includes_unattached_and_duplicate_unpublished_work(self):
+        self.git('switch', '-c', 'peer/unpublished')
+        new = self.commit('pending')
+        self.git('branch', 'other/same-change')
+        self.git('switch', 'main')
+        result = self.ba.tick(self.code, self.state)
+        self.assertEqual(result['unattached_review'], 2)
+        self.assertNotIn('unpublished', json.dumps(result))
+        snapshot = self.state / 'branches.json'
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        branches = json.loads(snapshot.read_text())['repos'][0]['branches']
+        self.assertEqual(sum(r['head'] == new for r in branches), 2)
+        self.assertEqual(sum('same_tree_as' in r for r in branches), 1)
+        self.assertEqual(self.git('rev-parse', self.ref), self.tip)
+        self.assertEqual(self.ba.find_task(self.state, 'ABC-42')['matches'][0]['head'], self.tip)
+        self.assertFalse(self.ba.find_task(self.state, 'ABC-4')['matches'])
+        with patch.object(self.ba.time, 'time', return_value=self.now + 7200), self.assertRaises(ValueError):
+            self.ba.find_task(self.state, 'abc-42')
+
+    def test_schedule_requires_two_observations_and_age(self):
+        start = self.now + self.ba.OLD
+        first = self.ba.report(self.code, {}, start, True)
+        self.assertEqual(first['archived'], 0)
+        self.assertEqual(self.ba.report(self.code, first, start + 1, True)['archived'], 0)
+        self.assertEqual(self.ba.report(self.code, first, start + 4000, True)['archived'], 0)
+        self.assertEqual(self.ba.report(self.code, first, start + 900, False)['archived'], 0)
+        self.assertEqual(self.ba.report(self.code, first, start + 900, True)['archived'], 0)
+        self.assertEqual(self.ba.report(self.code, first, start + 900, True, self.receipts)['archived'], 1)
+
+    def test_recent_reflog_or_unmatched_task_is_held(self):
+        with self.assertRaises(ValueError):
+            self.ba.archive(self.repo, self.branch, self.tip, self.main, self.squash, self.now - 86400, self.receipts)
+        self.git('branch', '-m', self.branch, 'codex/abc-43-other')
+        with self.assertRaises(ValueError):
+            self.ba.archive(self.repo, 'codex/abc-43-other', self.tip, self.main, self.squash, self.now, self.receipts)
+
+    def test_incomplete_or_wrong_receipt_cannot_retire(self):
+        record = lw.read_private(self.record)
+        for field, value in (('head_sha', self.main), ('local_head', self.main), ('base_sha', self.main),
+                             ('pr', 9), ('branch', 'other'), ('repo', 'Other'), ('base_ref', 'develop'),
+                             ('merged_at', None)):
+            with self.subTest(field=field):
+                lw._save(self.record, {**record, field: value})
+                with self.assertRaises(ValueError):
+                    self.archive()
+                self.assertEqual(self.git('rev-parse', self.ref), self.tip)
+        self.record.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.archive()
+
+    def test_lock_contention_and_interrupted_pin(self):
+        import fcntl
+        with (self.repo / '.git/fleet-lane-new.flock').open('w') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                self.archive()
+        saved = self.ba.ARCHIVE + self.tip + '/' + self.branch
+        self.git('update-ref', saved, self.tip)
+        self.assertEqual(self.archive(), saved)
+
+    def test_concurrent_checkout_aborts_before_commit(self):
+        tx = self.ba.transaction
+        def intervene(path, commands, validate=None):
+            if validate:
+                self.git('switch', self.branch)
+            return tx(path, commands, validate)
+        with patch.object(self.ba, 'transaction', side_effect=intervene), self.assertRaises(ValueError):
+            self.archive()
+        self.assertEqual(self.git('rev-parse', self.ref), self.tip)
+
+    def test_distinct_api_head_requires_the_exact_tree(self):
+        record = lw.read_private(self.record)
+        record['head_sha'] = self.git('commit-tree', self.tip + '^{tree}', '-p', self.base, '-m', 'published')
+        lw._save(self.record, record)
+        saved = self.archive()
+        self.assertEqual(self.git('rev-parse', saved), self.tip)
+
+    def test_checked_out_or_rebasing_worktree_kept(self):
+        self.git('worktree', 'add', str(self.root / 'sibling'), self.branch)
+        with self.assertRaises(ValueError):
+            self.archive()
+        self.assertEqual(self.git('rev-parse', self.ref), self.tip)
+        self.git('worktree', 'remove', str(self.root / 'sibling'))
+        (self.repo / '.git/rebase-merge').mkdir()
+        (self.repo / '.git/rebase-merge/head-name').write_text(self.ref)
+        with self.assertRaises(ValueError):
+            self.archive()
+
+    def test_tracking_branch_is_held(self):
+        self.git('update-ref', 'refs/remotes/origin/' + self.branch, self.tip)
+        with self.assertRaises(ValueError):
+            self.archive()
+        self.assertEqual(self.git('rev-parse', self.ref), self.tip)
+
+    def test_reset_with_reflog_only_work_is_held(self):
+        self.git('switch', self.branch)
+        displaced = self.commit('never published')
+        self.git('reset', '--hard', self.tip)
+        self.git('switch', 'main')
+        with self.assertRaises(ValueError):
+            self.archive()
+        self.assertIn(displaced, self.git('log', '-g', '--format=%H', self.ref))
+
+    def test_compare_and_swap_preserves_new_commit_after_pin(self):
+        tx = self.ba.transaction
+        def change(path, commands, validate=None):
+            if commands[0].startswith('verify refs/hoghunter/'):
+                self.git('update-ref', self.ref, self.main, self.tip)
+            return tx(path, commands, validate)
+        with patch.object(self.ba, 'transaction', side_effect=change), self.assertRaises(ValueError):
+            self.archive()
+        self.assertEqual(self.git('rev-parse', self.ref), self.main)
+        self.assertEqual(self.git('rev-parse', self.ba.ARCHIVE + self.tip + '/' + self.branch), self.tip)
+
+    def test_new_symbolic_ref_cannot_redirect_removal(self):
+        self.git('branch', 'keep', self.tip)
+        tx = self.ba.transaction
+        def swap(path, commands, validate=None):
+            if commands[0].startswith('verify refs/hoghunter/'):
+                self.git('symbolic-ref', self.ref, 'refs/heads/keep')
+            return tx(path, commands, validate)
+        with patch.object(self.ba, 'transaction', side_effect=swap):
+            try:
+                self.archive()
+            except ValueError:
+                pass
+        self.assertEqual(self.git('rev-parse', 'keep'), self.tip)
+        self.assertEqual(self.git('symbolic-ref', self.ref), 'refs/heads/keep')
+
+    def test_wrong_origin_unsafe_state_and_moved_main_are_refused(self):
+        self.state.chmod(0o755)
+        with self.assertRaises(ValueError):
+            self.ba.tick(self.code, self.state, True)
+        self.git('update-ref', self.ba.MAIN, self.squash)
+        with self.assertRaises(ValueError):
+            self.archive()
+        self.git('remote', 'set-url', 'origin', 'https://example.invalid/Example.git')
+        self.assertEqual(self.ba.report(self.code, {}, self.now)['unavailable'], ['Example'])
+        self.assertEqual(self.git('rev-parse', self.ref), self.tip)
+
+
 if __name__ == '__main__':
     unittest.main()

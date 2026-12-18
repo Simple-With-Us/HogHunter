@@ -46,16 +46,19 @@ def server_rows(document, now):
     return stamp, rows
 
 
-def _git(repo, *args):
+def local_git_env():
     # Do not let a caller's GIT_DIR, replacement objects, a partial clone fetch
     # or an optional index refresh change what this local observation means.
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LC_ALL": "C",
+    return {"PATH": "/usr/bin:/bin", "HOME": str(Path.home()), "LC_ALL": "C",
            "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1",
            "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0"}
+
+
+def _git(repo, *args):
     result = budget.run_process(
         ["/usr/bin/git", "-C", str(repo), "-c", "core.fsmonitor=false", *args],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env=env, timeout=4)
+        env=local_git_env(), timeout=4)
     if result.returncode or len(result.stdout) > 2**20:
         raise ValueError("Git observation unavailable")
     return result.stdout.decode().rstrip("\n")
