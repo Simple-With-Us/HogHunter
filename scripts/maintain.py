@@ -91,6 +91,7 @@ def _maintain_data_dir() -> Path:
 
 
 _watchdog_armed = False
+_watchdog_deadline: float | None = None
 
 # While the watchdog waits for owned cleanup processes to stop, it says so at
 # most once a minute.  2026-12-03 it said so once a second for 13 hours, 1.7 MB
@@ -472,9 +473,12 @@ def _start_tick_watchdog(seconds: float) -> None:
     and once from main() -- and the second call is a no-op.  Two threads
     would both be harmless, but one keeps the exit message single.
     """
-    global _watchdog_armed
+    global _watchdog_armed, _watchdog_deadline
     if seconds <= 0 or _watchdog_armed:
         return
+    # Imports and store startup can consume minutes on a busy external disk.
+    # The second arm in main must never buy that time back.
+    _watchdog_deadline = time.monotonic() + seconds
     _watchdog_armed = True
     threading.Thread(target=_watchdog_exit, args=(seconds,), daemon=True).start()
 
@@ -777,7 +781,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.tick == "scheduler":
         _start_tick_watchdog(args.tick_timeout)
-        result = run_scheduler_tick(store)
+        result = run_scheduler_tick(store, watchdog_deadline=_watchdog_deadline)
         if args.as_json:
             print(json.dumps(result, indent=2))
         return 0
