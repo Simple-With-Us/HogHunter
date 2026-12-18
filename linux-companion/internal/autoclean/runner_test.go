@@ -648,7 +648,7 @@ func TestWatchProbeRejectsReplacedFilesAndLinkedSidecars(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries := []VolumeFileEntry{{Path: path, Regular: true, Size: 200, ModTime: now, scanned: info}}
-	probeVolumeCandidates(entries, 100, time.Hour, now)
+	probeVolumeCandidates(entries, 100, time.Hour, now, walkOpenFiles)
 	if !entries[0].SQLiteHeader || IsLiveDatabase(entries[0], time.Hour, now) {
 		t.Fatal("linked sidecars must not suppress the snapshot alert")
 	}
@@ -664,6 +664,38 @@ func TestWatchProbeRejectsReplacedFilesAndLinkedSidecars(t *testing.T) {
 	}
 	if hasSQLiteHeader(path+".link", info) {
 		t.Fatal("a link to the original inode cannot establish a live database")
+	}
+}
+
+func TestWatchProbesOnlyUnresolvedSQLiteHandlesInOnePass(t *testing.T) {
+	now := time.Now()
+	root := t.TempDir()
+	var entries []VolumeFileEntry
+	for _, name := range []string{"wal.db", "shm.db", "held.db", "other.db"} {
+		path := filepath.Join(root, name)
+		writeSQLiteFile(t, path, 200, now)
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, VolumeFileEntry{Path: path, Regular: true, Size: 200, ModTime: now, scanned: info})
+	}
+	writeFile(t, entries[0].Path+"-wal", 50, now)
+	writeFile(t, entries[1].Path+"-shm", 32, now)
+	walks := 0
+	walk := func(visit func(string, string) bool) {
+		walks++
+		if !visit(entries[2].Path, entries[2].Path) || visit(entries[3].Path, entries[3].Path) {
+			t.Fatal("descriptor walk should stop once both unresolved handles match")
+		}
+	}
+	probeVolumeCandidates(entries[:2], 100, time.Hour, now, walk)
+	if walks != 0 {
+		t.Fatal("active sidecars should require no descriptor walk")
+	}
+	probeVolumeCandidates(entries, 100, time.Hour, now, walk)
+	if walks != 1 || !entries[2].OpenByProcess || !entries[3].OpenByProcess {
+		t.Fatal("expected one shared walk for both remaining candidates")
 	}
 }
 

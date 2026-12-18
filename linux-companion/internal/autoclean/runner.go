@@ -838,7 +838,7 @@ func scanVolumeWatch(volumesDir string, maxDepth int, thresholdBytes uint64, win
 			return nil
 		})
 	}
-	probeVolumeCandidates(entries, thresholdBytes, window, now)
+	probeVolumeCandidates(entries, thresholdBytes, window, now, walkOpenFiles)
 	return entries, nil
 }
 
@@ -876,9 +876,8 @@ func hasSQLiteHeader(path string, scanned os.FileInfo) bool {
 // in-window; every other entry keeps zero probes and cannot be
 // classified a live database.  Only candidates pay: a 16-byte header
 // read and two sidecar stats each, and the /proc open-file scan runs
-// at most once, only when some candidate carries the SQLite header
-// (the open handle matters only for those).
-func probeVolumeCandidates(entries []VolumeFileEntry, thresholdBytes uint64, window time.Duration, now time.Time) {
+// at most once, only for SQLite files without active sidecars.
+func probeVolumeCandidates(entries []VolumeFileEntry, thresholdBytes uint64, window time.Duration, now time.Time, walk func(func(string, string) bool)) {
 	candidates := make(map[string]*VolumeFileEntry)
 	for i := range entries {
 		e := &entries[i]
@@ -901,21 +900,25 @@ func probeVolumeCandidates(entries []VolumeFileEntry, thresholdBytes uint64, win
 			e.ShmPresent = true
 			e.ShmModTime = info.ModTime()
 		}
-		candidates[e.Path] = e
+		if !IsLiveDatabase(*e, window, now) {
+			candidates[e.Path] = e
+		}
 	}
 	if len(candidates) == 0 {
 		return
 	}
 	// All our own probe handles have closed.  A deleted or renamed database
 	// must never count as a handle to a snapshot now occupying its old path.
-	walkOpenFiles(func(fd, target string) {
+	walk(func(fd, target string) bool {
 		e := candidates[target]
-		if e == nil || e.OpenByProcess {
-			return
+		if e == nil {
+			return true
 		}
 		if info, err := os.Stat(fd); err == nil && os.SameFile(info, e.scanned) {
 			e.OpenByProcess = true
+			delete(candidates, target)
 		}
+		return len(candidates) != 0
 	})
 }
 
@@ -1224,13 +1227,15 @@ func dirSize(root string) (uint64, error) {
 // old and closed-looking to be selected — the age floor is the backstop.
 func openFiles() map[string]bool {
 	out := map[string]bool{}
-	walkOpenFiles(func(_, target string) {
+	walkOpenFiles(func(_, target string) bool {
 		out[strings.TrimSuffix(target, " (deleted)")] = true
+		return true
 	})
 	return out
 }
 
-func walkOpenFiles(visit func(fd, target string)) {
+// walkOpenFiles stops when visit returns false.
+func walkOpenFiles(visit func(fd, target string) bool) {
 	procs, _ := os.ReadDir("/proc")
 	for _, p := range procs {
 		if !p.IsDir() {
@@ -1242,8 +1247,8 @@ func walkOpenFiles(visit func(fd, target string)) {
 		fds, _ := os.ReadDir(filepath.Join("/proc", p.Name(), "fd"))
 		for _, fd := range fds {
 			path := filepath.Join("/proc", p.Name(), "fd", fd.Name())
-			if target, err := os.Readlink(path); err == nil {
-				visit(path, target)
+			if target, err := os.Readlink(path); err == nil && !visit(path, target) {
+				return
 			}
 		}
 	}
