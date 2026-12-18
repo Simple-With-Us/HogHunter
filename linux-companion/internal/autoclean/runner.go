@@ -878,7 +878,10 @@ func hasSQLiteHeader(path string, scanned os.FileInfo) bool {
 // read and two sidecar stats each, and the /proc open-file scan runs
 // at most once, only for SQLite files without active sidecars.
 func probeVolumeCandidates(entries []VolumeFileEntry, thresholdBytes uint64, window time.Duration, now time.Time, walk func(func(string, string) bool)) {
-	candidates := make(map[string]*VolumeFileEntry)
+	// A container's bind mount may give the same file a different name.
+	// Key by device and inode so each descriptor needs just one lookup.
+	type fileID struct{ dev, ino uint64 }
+	candidates := make(map[fileID][]*VolumeFileEntry)
 	for i := range entries {
 		e := &entries[i]
 		if !e.Regular || e.Symlink || e.Size < 0 || uint64(e.Size) <= thresholdBytes {
@@ -901,7 +904,10 @@ func probeVolumeCandidates(entries []VolumeFileEntry, thresholdBytes uint64, win
 			e.ShmModTime = info.ModTime()
 		}
 		if !IsLiveDatabase(*e, window, now) {
-			candidates[e.Path] = e
+			if stat, ok := e.scanned.Sys().(*syscall.Stat_t); ok {
+				key := fileID{uint64(stat.Dev), uint64(stat.Ino)}
+				candidates[key] = append(candidates[key], e)
+			}
 		}
 	}
 	if len(candidates) == 0 {
@@ -910,14 +916,21 @@ func probeVolumeCandidates(entries []VolumeFileEntry, thresholdBytes uint64, win
 	// All our own probe handles have closed.  A deleted or renamed database
 	// must never count as a handle to a snapshot now occupying its old path.
 	walk(func(fd, target string) bool {
-		e := candidates[target]
-		if e == nil {
+		if !filepath.IsAbs(target) {
 			return true
 		}
-		if info, err := os.Stat(fd); err == nil && os.SameFile(info, e.scanned) {
-			e.OpenByProcess = true
-			delete(candidates, target)
+		var stat syscall.Stat_t
+		if err := syscall.Stat(fd, &stat); err != nil {
+			return true
 		}
+		key := fileID{uint64(stat.Dev), uint64(stat.Ino)}
+		for _, e := range candidates[key] {
+			// A path may have been replaced during the descriptor walk.
+			if current, err := os.Lstat(e.Path); err == nil && os.SameFile(current, e.scanned) {
+				e.OpenByProcess = true
+			}
+		}
+		delete(candidates, key)
 		return len(candidates) != 0
 	})
 }

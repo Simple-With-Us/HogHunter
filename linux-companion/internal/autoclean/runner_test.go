@@ -699,6 +699,40 @@ func TestWatchProbesOnlyUnresolvedSQLiteHandlesInOnePass(t *testing.T) {
 	}
 }
 
+func TestWatchMatchesAliasedDatabaseHandlesByIdentity(t *testing.T) {
+	now := time.Now()
+	root := t.TempDir()
+	path := filepath.Join(root, "data", "_data", "held.db")
+	writeSQLiteFile(t, path, 200, now)
+	alias := filepath.Join(root, "container-name.db")
+	if err := os.Link(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.Open(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	entries, err := scanVolumeWatch(root, 3, 100, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || !entries[0].OpenByProcess || entries[0].Path != path {
+		t.Fatal("a handle under another name must count for the same database")
+	}
+	entries[0].OpenByProcess = false
+	probeVolumeCandidates(entries, 100, time.Hour, now, func(visit func(string, string) bool) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		writeSQLiteFile(t, path, 200, now)
+		visit(alias, "/data/other-name.db")
+	})
+	if entries[0].OpenByProcess {
+		t.Fatal("the old inode must not hide a replacement made during the walk")
+	}
+}
+
 func TestDeletedDatabaseHandleDoesNotHideReplacementSnapshot(t *testing.T) {
 	now := time.Now()
 	root := t.TempDir()
