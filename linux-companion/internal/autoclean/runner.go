@@ -1,9 +1,11 @@
 package autoclean
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Simple-With-Us/HogHunter/linux-companion/internal/audit"
@@ -250,6 +253,12 @@ type RunSummary struct {
 	// volumes.  Report-only: nothing here was, or will be, deleted by
 	// autoclean.
 	Alerts []VolumeFinding `json:"alerts,omitempty"`
+	// LiveDatabases are the watch candidates the live-database
+	// probes excluded from Alerts: large, new volume files that are
+	// live application databases (see IsLiveDatabase).  Recorded so
+	// an exclusion is auditable, never silent.  Report-only, like
+	// Alerts.
+	LiveDatabases []VolumeFinding `json:"live_databases,omitempty"`
 	// BackupsRetention is the per-root local-backup retention total.
 	BackupsRetention []RetentionLine `json:"backups_retention,omitempty"`
 }
@@ -392,7 +401,10 @@ func (r *Runner) RunOnceAs(actor string, dryRun bool, force bool) (RunSummary, e
 		// run whose watch raised an alert DOES leave a row, even at
 		// zero reclaimed.  The alert is the run's outcome, and history
 		// is the surface the operator reads; an alert that left no
-		// record would be invisible there.
+		// record would be invisible there.  Live-database exclusions
+		// deliberately do NOT force a row: a live database is large
+		// and fresh on every run, so every run would leave one.  They
+		// ride along on rows written for other reasons.
 		if sum.ItemsRemoved > 0 || sum.BytesReclaimed > 0 || len(sum.Alerts) > 0 {
 			// The persisted record caps each category's item list at
 			// 50, like ItemTitles below: a run can delete tens of
@@ -416,6 +428,7 @@ func (r *Runner) RunOnceAs(actor string, dryRun bool, force bool) (RunSummary, e
 				Trigger:        sum.Trigger,
 				Categories:     recCats,
 				Alerts:         sum.Alerts,
+				LiveDatabases:  sum.LiveDatabases,
 			}
 			for _, line := range sum.BackupsRetention {
 				rec.BackupsRetentionBytes += line.TotalBytes
@@ -720,12 +733,17 @@ func scanCacheDir(root string, open map[string]bool) ([]TmpEntry, []string, erro
 // audit-logged individually, so they survive in the audit trail even
 // for runs that write no history record (dry runs, cooldown skips).
 func (r *Runner) reportWatchers(sum *RunSummary, actor string, now time.Time) {
-	if entries, err := scanVolumeWatch(r.cfg.DockerVolumesDir, r.cfg.VolumeWatchMaxDepth); err == nil {
-		sum.Alerts = FindLargeNewFiles(entries, r.cfg.VolumeWatchThresholdBytes, r.cfg.VolumeWatchWindow, now, 20)
+	if entries, err := scanVolumeWatch(r.cfg.DockerVolumesDir, r.cfg.VolumeWatchMaxDepth, r.cfg.VolumeWatchThresholdBytes, r.cfg.VolumeWatchWindow, now); err == nil {
+		sum.Alerts, sum.LiveDatabases = ClassifyLargeNewFiles(entries, r.cfg.VolumeWatchThresholdBytes, r.cfg.VolumeWatchWindow, now, 20)
 		for _, f := range sum.Alerts {
 			_ = r.deps.AuditLog(actor, "autoclean-watch", f.Path,
 				fmt.Sprintf("large new file in docker volume %s: %d bytes, %ds old — report only, disposition is a human decision", f.Volume, f.Size, f.AgeSeconds),
 				"alert")
+		}
+		for _, f := range sum.LiveDatabases {
+			_ = r.deps.AuditLog(actor, "autoclean-watch", f.Path,
+				fmt.Sprintf("large new file in docker volume %s is a live database (SQLite header with active WAL sidecars or an open handle): %d bytes, %ds old — excluded from alerts, report only", f.Volume, f.Size, f.AgeSeconds),
+				"live-database")
 		}
 	}
 	sum.BackupsRetention = r.retentionLines(now)
@@ -763,8 +781,12 @@ func (r *Runner) retentionLines(now time.Time) []RetentionLine {
 // scanVolumeWatch inventories files inside Docker volumes: for each
 // volume, its _data directory, walked to at most maxDepth levels below
 // _data.  The depth bound is the cost control — the walk stats files,
-// it never reads them, and live volume data is never modified.
-func scanVolumeWatch(volumesDir string, maxDepth int) ([]VolumeFileEntry, error) {
+// it never reads them, and live volume data is never modified.  A
+// bounded probe pass after the walk fills the live-database probe
+// fields on the few entries that could alert (see
+// probeVolumeCandidates); it reads at most 16 header bytes of those
+// files and stats their sidecars, nothing more.
+func scanVolumeWatch(volumesDir string, maxDepth int, thresholdBytes uint64, window time.Duration, now time.Time) ([]VolumeFileEntry, error) {
 	var entries []VolumeFileEntry
 	vols, err := os.ReadDir(volumesDir)
 	if err != nil {
@@ -800,7 +822,12 @@ func scanVolumeWatch(volumesDir string, maxDepth int) ([]VolumeFileEntry, error)
 			if err != nil {
 				return nil
 			}
+			var scanned os.FileInfo
+			if info.Mode().IsRegular() && info.Size() > 0 && uint64(info.Size()) > thresholdBytes && withinWindow(info.ModTime(), window, now) {
+				scanned = info
+			}
 			entries = append(entries, VolumeFileEntry{
+				scanned: scanned,
 				Volume:  v.Name(),
 				Path:    path,
 				Size:    info.Size(),
@@ -811,7 +838,101 @@ func scanVolumeWatch(volumesDir string, maxDepth int) ([]VolumeFileEntry, error)
 			return nil
 		})
 	}
+	probeVolumeCandidates(entries, thresholdBytes, window, now, walkOpenFiles)
 	return entries, nil
+}
+
+// sqliteMagic is the 16-byte header every SQLite database file
+// starts with ("SQLite format 3" plus a NUL).
+var sqliteMagic = []byte("SQLite format 3\x00")
+
+// hasSQLiteHeader reads the file's first 16 bytes and compares them
+// to the SQLite magic.  Any error — unreadable, too short — is a
+// "no": the classifier treats missing evidence as alerting-side.
+func hasSQLiteHeader(path string, scanned os.FileInfo) bool {
+	if scanned == nil || !scanned.Mode().IsRegular() {
+		return false
+	}
+	// A container can replace a candidate between the walk and the probe.
+	// Do not follow a link, wait on a pipe or read a different file.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(scanned, info) {
+		return false
+	}
+	buf := make([]byte, len(sqliteMagic))
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return false
+	}
+	return bytes.Equal(buf, sqliteMagic)
+}
+
+// probeVolumeCandidates fills the live-database probe fields on the
+// entries that could alert — regular, non-symlink, over threshold,
+// in-window; every other entry keeps zero probes and cannot be
+// classified a live database.  Only candidates pay: a 16-byte header
+// read and two sidecar stats each, and the /proc open-file scan runs
+// at most once, only for SQLite files without active sidecars.
+func probeVolumeCandidates(entries []VolumeFileEntry, thresholdBytes uint64, window time.Duration, now time.Time, walk func(func(string, string) bool)) {
+	// A container's bind mount may give the same file a different name.
+	// Key by device and inode so each descriptor needs just one lookup.
+	type fileID struct{ dev, ino uint64 }
+	candidates := make(map[fileID][]*VolumeFileEntry)
+	for i := range entries {
+		e := &entries[i]
+		if !e.Regular || e.Symlink || e.Size < 0 || uint64(e.Size) <= thresholdBytes {
+			continue
+		}
+		if now.Sub(e.ModTime) > window {
+			continue
+		}
+		e.SQLiteHeader = hasSQLiteHeader(e.Path, e.scanned)
+		if !e.SQLiteHeader {
+			continue
+		}
+		if info, err := os.Lstat(e.Path + "-wal"); err == nil && info.Mode().IsRegular() {
+			e.WalPresent = true
+			e.WalSize = info.Size()
+			e.WalModTime = info.ModTime()
+		}
+		if info, err := os.Lstat(e.Path + "-shm"); err == nil && info.Mode().IsRegular() {
+			e.ShmPresent = true
+			e.ShmModTime = info.ModTime()
+		}
+		if !IsLiveDatabase(*e, window, now) {
+			if stat, ok := e.scanned.Sys().(*syscall.Stat_t); ok {
+				key := fileID{uint64(stat.Dev), uint64(stat.Ino)}
+				candidates[key] = append(candidates[key], e)
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	// All our own probe handles have closed.  A deleted or renamed database
+	// must never count as a handle to a snapshot now occupying its old path.
+	walk(func(fd, target string) bool {
+		if !filepath.IsAbs(target) {
+			return true
+		}
+		var stat syscall.Stat_t
+		if err := syscall.Stat(fd, &stat); err != nil {
+			return true
+		}
+		key := fileID{uint64(stat.Dev), uint64(stat.Ino)}
+		for _, e := range candidates[key] {
+			// A path may have been replaced during the descriptor walk.
+			if current, err := os.Lstat(e.Path); err == nil && os.SameFile(current, e.scanned) {
+				e.OpenByProcess = true
+			}
+		}
+		delete(candidates, key)
+		return len(candidates) != 0
+	})
 }
 
 func (r *Runner) cleanBackups(dryRun bool, now time.Time) CategoryResult {
@@ -1119,6 +1240,15 @@ func dirSize(root string) (uint64, error) {
 // old and closed-looking to be selected — the age floor is the backstop.
 func openFiles() map[string]bool {
 	out := map[string]bool{}
+	walkOpenFiles(func(_, target string) bool {
+		out[strings.TrimSuffix(target, " (deleted)")] = true
+		return true
+	})
+	return out
+}
+
+// walkOpenFiles stops when visit returns false.
+func walkOpenFiles(visit func(fd, target string) bool) {
 	procs, _ := os.ReadDir("/proc")
 	for _, p := range procs {
 		if !p.IsDir() {
@@ -1129,12 +1259,12 @@ func openFiles() map[string]bool {
 		}
 		fds, _ := os.ReadDir(filepath.Join("/proc", p.Name(), "fd"))
 		for _, fd := range fds {
-			if target, err := os.Readlink(filepath.Join("/proc", p.Name(), "fd", fd.Name())); err == nil {
-				out[strings.TrimSuffix(target, " (deleted)")] = true
+			path := filepath.Join("/proc", p.Name(), "fd", fd.Name())
+			if target, err := os.Readlink(path); err == nil && !visit(path, target) {
+				return
 			}
 		}
 	}
-	return out
 }
 
 // SortedCategoryIDs is a small helper for stable output in callers.
