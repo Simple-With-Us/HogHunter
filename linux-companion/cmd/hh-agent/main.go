@@ -498,6 +498,10 @@ func printWatchReport(sum autoclean.RunSummary) {
 		fmt.Printf("ALERT: large new file in docker volume %s: %s (%s, %ds old) — not deleted; disposition is a human decision\n",
 			a.Volume, a.Path, humanBytes(a.Size), a.AgeSeconds)
 	}
+	for _, a := range sum.LiveDatabases {
+		fmt.Printf("live database in docker volume %s: %s (%s, %ds old) — excluded from alerts; a live SQLite database, not a stray file\n",
+			a.Volume, a.Path, humanBytes(a.Size), a.AgeSeconds)
+	}
 }
 
 func cmdStopKill(args []string, action string) int {

@@ -28,8 +28,12 @@
 // Two report-only watchers ride along with every run and never delete
 // anything: a large-new-file watch inside Docker volumes (a multi-GB
 // file appearing in a live app volume is surfaced for a human decision,
-// never removed), and a backups-retention total, so the structural
-// growth of the local backup copies is visible in every run's output.
+// never removed — except that a file the probes prove is a live SQLite
+// database, header plus active WAL sidecars or an open handle, is
+// recorded as a live database instead of alerting, so the apps' own
+// databases do not drown the signal; see IsLiveDatabase), and a
+// backups-retention total, so the structural growth of the local
+// backup copies is visible in every run's output.
 //
 // Above the emergency line (90% used or under 16 GiB free by default)
 // the cooldown no longer applies: a disk in free fall is pruned on
