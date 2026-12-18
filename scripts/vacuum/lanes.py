@@ -206,6 +206,10 @@ def git_env() -> dict:
     env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_GIT_ENV}
     env["GIT_OPTIONAL_LOCKS"] = "0"
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # Check the objects the checkout actually has, without fetching or rewriting ancestry.
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_GRAFT_FILE"] = os.devnull
     env["LC_ALL"] = "C"
     return env
 
@@ -1316,6 +1320,77 @@ def _unpushed(path: str, co: dict, ctx: LaneContext, notes: Optional[list]) -> s
     return ""
 
 
+# Limit both the file read and the argument vector for the one reachability query.
+_REFLOG_BYTES = 1024 * 1024
+_REFLOG_IDS = 512
+
+
+def _head_reflog_blocker(path: str, repo_root: str, co: dict, ctx: LaneContext) -> str:
+    """Removing a linked worktree drops its private HEAD log, even when its branch survives.
+
+    A reset, amend or detached checkout can leave a commit on either side of a transition.
+    Only count refs that survive worktree removal.  A sibling's detached HEAD is temporary too.
+    """
+    lines, why = _git_lines(ctx, path, ["rev-parse", "--absolute-git-dir"], "HEAD reflog")
+    if lines is None or len(lines) != 1:
+        return why or "HEAD reflog location is unknown"
+    admin = Path(lines[0])
+    if admin.parent != Path(repo_root) / ".git" / "worktrees":
+        return "HEAD reflog is outside the linked worktree registry"
+    log = admin / "logs" / "HEAD"
+    head = co["head_sha"]
+    width = len(head)
+    if width not in (40, 64):
+        return "HEAD reflog object format is unknown"
+
+    def identity(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    try:
+        # A missing log (including an unsupported ref backend) supplies no retirement evidence.
+        if os.path.realpath(log) != str(log):
+            return "HEAD reflog path is redirected"
+        before = log.lstat()
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= _REFLOG_BYTES:
+            return "HEAD reflog is not a bounded regular file"
+        fd = os.open(log, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            if identity(os.fstat(fd)) != identity(before):
+                return "HEAD reflog changed while opening"
+            raw = stream.read(_REFLOG_BYTES + 1)
+        if len(raw) != before.st_size or not raw.endswith(b"\n"):
+            return "HEAD reflog is incomplete"
+        # Never pass the committer or message to the runner or the maintenance log.
+        revisions = set()
+        for row in raw[:-1].split(b"\n"):
+            old, new, rest = row.split(b" ", 2)
+            if not rest or len(old) != width or len(new) != width or not re.fullmatch(
+                rb"[0-9a-f]+", old + new
+            ):
+                return "HEAD reflog entry is malformed"
+            revisions.update((old, new))
+            if len(revisions) > _REFLOG_IDS:
+                return "HEAD reflog has too many revisions to verify"
+        if new.decode("ascii") != head:
+            return "HEAD reflog tip changed since the doctor report"
+        revisions.discard(b"0" * width)
+        if revisions:
+            uncovered, why = _git_lines(ctx, path, [
+                "rev-list", "--max-count=1",
+                *sorted(oid.decode("ascii") for oid in revisions),
+                "--not", "--branches", "--remotes", "--tags",
+            ], "HEAD reflog coverage")
+            if uncovered is None:
+                return why
+            if uncovered:
+                return "HEAD reflog contains work outside branches, remote refs and tags"
+        if identity(log.lstat()) != identity(before):
+            return "HEAD reflog changed during verification"
+    except (OSError, ValueError):
+        return "HEAD reflog could not be verified"
+    return ""
+
+
 def recheck_for_removal(path: str, co: dict, ctx: LaneContext, notes: Optional[list] = None) -> tuple:
     """The Vacuum's own look at a lane, run again at removal time.  Returns (repo_root, refusal).  When notes is
     a list, facts worth logging (the unpushed count) are appended to it."""
@@ -1363,6 +1438,9 @@ def recheck_for_removal(path: str, co: dict, ctx: LaneContext, notes: Optional[l
     if why:
         return "", why
     why = _live_processes(path, ctx)
+    if why:
+        return "", why
+    why = _head_reflog_blocker(path, repo_root, co, ctx)
     if why:
         return "", why
     return repo_root, ""

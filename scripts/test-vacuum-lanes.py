@@ -1071,6 +1071,88 @@ class TestRecheck(unittest.TestCase):
         self.assertIn(f"1 unpushed, kept by branch {self.sb.branch(self.lane)} and PR #7 head", scan.choices[0].reasons)
         self.assertNotIn("0 unpushed", scan.choices[0].reasons)
 
+    def _head_log(self):
+        return Path(self.sb.git(self.lane, "rev-parse", "--absolute-git-dir")) / "logs" / "HEAD"
+
+    def _abandon_commit(self):
+        branch = self.sb.branch(self.lane)
+        self.sb.git(self.lane, "checkout", "-q", "--detach")
+        self.sb.commit(self.lane, "unpublished.txt")
+        orphan = self.sb.head(self.lane)
+        self.sb.git(self.lane, "checkout", "-q", branch)
+        return orphan
+
+    def test_returning_to_the_merged_tip_does_not_cover_a_detached_commit(self) -> None:
+        orphan = self._abandon_commit()
+        self.assert_blocked(self.removable(), "HEAD reflog contains work")
+        # A detached HEAD in another temporary worktree is not a lasting reference.
+        sibling = self.lane.parent / "review-copy"
+        self.sb.git(self.sb.main, "worktree", "add", "-q", "--detach", str(sibling), orphan)
+        self.assert_blocked(self.removable(), "HEAD reflog contains work")
+        self.sb.commit(sibling, "descendant.txt")
+        self.sb.git(sibling, "tag", "-a", "saved", "-m", "preserved")
+        self.assertEqual(len(self.removable().choices), 1)
+
+    def test_first_old_oid_counts_even_when_the_earlier_records_expired(self) -> None:
+        orphan = self._abandon_commit()
+        log = self._head_log()
+        last = log.read_bytes().splitlines(keepends=True)[-1]
+        self.assertTrue(last.startswith(orphan.encode() + b" "))
+        log.write_bytes(last)
+        self.assert_blocked(self.removable(), "HEAD reflog contains work")
+        self.sb.git(self.lane, "branch", "recovered", orphan)
+        self.assertEqual(len(self.removable().choices), 1)
+
+    def test_replace_ref_cannot_supply_history_for_an_unpublished_revision(self) -> None:
+        orphan = self._abandon_commit()
+        # A local replacement makes the tip look like a descendant of the abandoned work.
+        tree = self.sb.git(self.lane, "rev-parse", "HEAD^{tree}")
+        replacement = self.sb.git(self.lane, "commit-tree", tree, "-p", orphan, "-m", "synthetic history")
+        self.sb.git(self.lane, "replace", "HEAD", replacement)
+        self.sb.git(self.lane, "merge-base", "--is-ancestor", orphan, "HEAD")
+        self.assert_blocked(self.removable(), "HEAD reflog contains work")
+
+    def test_incomplete_or_indirect_reflog_cannot_authorize_removal(self) -> None:
+        log = self._head_log()
+        original = log.read_bytes()
+        for bad in (b"", original[:-1], b"bad record\n" + original,
+                    b"X" * (lanes._REFLOG_BYTES + 1), original.replace(b" ", b"\t", 1)):
+            with self.subTest(length=len(bad)):
+                log.write_bytes(bad)
+                self.assert_blocked(self.removable(), "HEAD reflog")
+        log.unlink()
+        self.assert_blocked(self.removable(), "HEAD reflog")
+        saved = log.with_name("saved")
+        saved.write_bytes(original)
+        log.symlink_to(saved)
+        self.assert_blocked(self.removable(), "HEAD reflog")
+        log.unlink()
+        os.mkfifo(log)
+        self.assert_blocked(self.removable(), "HEAD reflog")
+
+    def test_reflog_missing_object_and_revision_limit_hold_the_lane(self) -> None:
+        log = self._head_log()
+        original = log.read_bytes()
+        row = original.splitlines(keepends=True)[0]
+        log.write_bytes(b"f" * 40 + row[40:] + original)
+        self.assert_blocked(self.removable(), "HEAD reflog coverage")
+        log.write_bytes(b"".join(f"{n:040x}".encode() + row[40:]
+                                 for n in range(lanes._REFLOG_IDS + 1)) + original)
+        self.assert_blocked(self.removable(), "too many revisions")
+
+    def test_reflog_replaced_during_coverage_is_refused(self) -> None:
+        log = self._head_log()
+
+        class Replaced(Runner):
+            def __call__(self, argv, **kwargs):
+                if "--max-count=1" in argv and "--branches" in argv:
+                    clone = log.with_name("copy")
+                    clone.write_bytes(log.read_bytes())
+                    clone.replace(log)
+                return super().__call__(argv, **kwargs)
+
+        self.assert_blocked(self.removable(runner=Replaced()), "HEAD reflog changed")
+
     def test_pushed_lane_says_zero_unpushed(self) -> None:
         self.assertIn("0 unpushed", self.removable().choices[0].reasons)
 
@@ -1407,6 +1489,21 @@ class TestRetire(unittest.TestCase):
         self.assertFalse(second.exists())
         self.assertIn(f"failed {first}", outcome.detail)
         self.assertEqual([a["action"] for a in outcome.actions], ["failed", "retired"])
+
+    def test_apply_holds_a_reset_commit_even_when_head_matches_the_plan(self) -> None:
+        lane = self.sb.lane("claude-reset")
+        head = self.sb.head(lane)
+        plan = plan_retire_worktrees(self.cfg, self.sb.home, Runner(), doctor_runner=self.doctor([self.sb.row(lane)]))
+        self.assertEqual(len(plan.choices), 1)
+        self.sb.commit(lane, "new-work.txt")
+        self.sb.git(lane, "reset", "--hard", head)
+        runner = Runner()
+        outcome = apply_retire_worktrees(plan, self.cfg, self.sb.home, runner, data_dir=Path(self.cfg["data_dir"]))
+        self.assertEqual(outcome.retired, 0)
+        self.assertEqual(runner.removals(), [])
+        self.assertTrue(lane.exists())
+        self.assertIn("HEAD reflog contains work", outcome.detail)
+        self.assertNotIn("new-work.txt", outcome.detail)
 
     def test_lane_that_became_dirty_after_planning_is_skipped(self) -> None:
         lane = self.sb.lane("claude-late")
