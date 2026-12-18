@@ -162,6 +162,20 @@ def check_history(path, ref, tip, cutoff):
         raise ValueError("branch contains displaced commits")
 
 
+def check_objects(path, tip, squash):
+    """Prove every object introduced by the branch is present without lazy fetching."""
+    # Checking only the final tree would miss a file added and removed before
+    # squash.  Exclude only the verified common base already retained on main.
+    # Git marks a missing object with '?'.  Unknown, oversized or timed-out
+    # output is also a hold.  A shallow boundary could hide a missing parent.
+    if _git(path, "rev-parse", "--is-shallow-repository") != "false":
+        raise ValueError("shallow repository")
+    objects = _git(path, "rev-list", "--objects", "--no-object-names", "--missing=print",
+                   tip, "^" + squash + "^").splitlines()
+    if tip not in objects or not all(SHA.fullmatch(oid) for oid in objects):
+        raise ValueError("incomplete branch objects")
+
+
 def transaction(path, commands, validate=None):
     """Git locks the expected refs at prepare.  EOF before commit aborts the transaction."""
     proc = budget.spawn(["/usr/bin/git", "-C", str(path), "update-ref", "--no-deref", "--stdin"],
@@ -219,7 +233,6 @@ def _locked_archive(path, name, tip, main, squash, cutoff, directory):
     if (main != repo.main or _git(path, "rev-parse", HEADS + "main") != main
             or (path / ".git/objects/info/alternates").exists()
             or (path / ".git/objects").is_symlink() or (path / ".git/info/grafts").exists()
-            or any(k.endswith(".promisor") or k == "extensions.partialclone" for k in config)
             or _git(path, "rev-parse", "--path-format=absolute", "--git-common-dir") != str(path / ".git")
             or _git(path, "rev-parse", "--show-ref-format") != "files"):
         raise ValueError("unverified main or repository")
@@ -241,6 +254,7 @@ def _locked_archive(path, name, tip, main, squash, cutoff, directory):
             or ref in _git(path, "for-each-ref", "--format=%(symref)").splitlines()):
         raise ValueError("tracking or referenced branch")
     check_history(path, ref, tip, min(cutoff, merged + 1))
+    check_objects(path, tip, squash)
     guards = checkout_guards(path, name, tip)
     # Pin first.  Even a crash between transactions leaves the original commit reachable.
     def direct(key):
@@ -253,6 +267,7 @@ def _locked_archive(path, name, tip, main, squash, cutoff, directory):
         if direct(saved) != f"{saved} {tip} " or direct(ref) != f"{ref} {tip} ":
             raise ValueError("symbolic or conflicting reference")
         check_history(path, ref, tip, min(cutoff, merged + 1))
+        check_objects(path, tip, squash)
         if (guards != checkout_guards(path, name, tip)
                 or _git(path, "rev-parse", HEADS + "main") != main
                 or _git(path, "for-each-ref", "--format=%(refname)", "refs/remotes/*/" + name)):

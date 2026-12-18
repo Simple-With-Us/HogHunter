@@ -52,6 +52,8 @@ Only `--local-branches --archive-squashes` can move a branch.  The timer uses n
 
 Eligibility requires the same source name, task, main base, PR number and complete tree on the local tip, published PR head and first-parent squash.  Different commit IDs are expected when publication recreates the commit.  Attached branches, tracked remote names, displaced reflog commits, alternate object stores, unstable observations and unverifiable states stay in place.  The process uses the lane creation lock, pins the original commit before retiring the exact local ref and rechecks under Git’s transaction locks.  It never removes worktrees, GitHub branches or archive refs.
 
+The job checks every object introduced since the shared base, including file versions absent from the final squash.  It checks again under Git’s transaction locks.  Partial clones must pass the same check without fetching.  Missing objects, shallow history or an incomplete check keep the branch in place.
+
 List the permanent recovery refs in the matching repository.  Restore under an unused name to avoid replacing newer work.  The recovery ref keeps the entire original history reachable through Git garbage collection.  It shares the repository’s object store and does not replace a separate backup.
 
 ```sh

@@ -658,6 +658,31 @@ class BranchRecoveryTests(unittest.TestCase):
         self.assertEqual(self.git('rev-parse', self.ref + '^'), self.first)
         self.assertEqual(self.git('rev-parse', 'HEAD'), self.main)
 
+    def test_partial_clone_with_complete_branch_history_survives_gc(self):
+        self.git('config', 'remote.origin.promisor', 'true')
+        self.git('config', 'remote.origin.partialclonefilter', 'blob:none')
+        saved = self.archive()
+        self.git('reflog', 'expire', '--expire=now', '--all')
+        self.git('gc', '--prune=now')
+        self.assertEqual(self.git('show', saved + '^:file'), 'one')
+        self.assertEqual(self.git('show', saved + ':file'), 'two')
+
+    def test_partial_clone_missing_intermediate_blob_keeps_branch(self):
+        self.git('config', 'remote.origin.promisor', 'true')
+        self.git('config', 'remote.origin.partialclonefilter', 'blob:none')
+        blob = self.git('rev-parse', self.first + ':file')
+        (self.repo / '.git/objects' / blob[:2] / blob[2:]).unlink()
+        with self.assertRaises(ValueError):
+            self.archive()
+        self.assertEqual(self.git('rev-parse', self.ref), self.tip)
+        self.assertFalse(self.git('for-each-ref', self.ba.ARCHIVE))
+
+    def test_shallow_history_is_held_even_if_tip_matches(self):
+        (self.repo / '.git/shallow').write_text(self.base + '\n')
+        with self.assertRaises(ValueError):
+            self.archive()
+        self.assertEqual(self.git('rev-parse', self.ref), self.tip)
+
     def test_inventory_includes_unattached_and_duplicate_unpublished_work(self):
         self.git('switch', '-c', 'peer/unpublished')
         new = self.commit('pending')
