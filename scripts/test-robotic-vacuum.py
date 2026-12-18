@@ -620,6 +620,26 @@ class TestLegacyHeuristicsGone(unittest.TestCase):
 
 
 class TestSteps(unittest.TestCase):
+    def test_slow_package_managers_cannot_starve_reclaim(self):
+        cfg = load_config()
+        for pressure in (True, False):
+            ids = steps_for_trigger(cfg, "full", pressure=pressure)
+            self.assertEqual(ids[0], "hoghunter_reclaim")
+            self.assertEqual(ids[-1], "brew_cleanup")
+            self.assertEqual(len(ids), len(set(ids)))
+        cfg["steps"]["hoghunter_reclaim"] = {"enabled": False}
+        self.assertNotIn("hoghunter_reclaim", steps_for_trigger(cfg, "full", pressure=True))
+        self.assertNotIn("brew_cleanup", steps_for_trigger(cfg, "pressure", pressure=True))
+
+    def test_brew_failure_is_visible_without_subprocess_output(self):
+        from vacuum.engine import VacuumEngine
+        engine = VacuumEngine(load_config())
+        with patch.object(engine, "_tool_command", return_value="brew"), \
+                patch.object(engine, "_install_running", return_value=False), \
+                patch("vacuum.engine.work.run_process", return_value=subprocess.CompletedProcess(
+                    [], 7, stderr=b"private local paths")):
+            self.assertEqual(engine._brew_cleanup(), (0, "brew cleanup exited 7", StepStatus.FAILED))
+
     def test_catalog_steps_respect_toggle(self):
         cfg = load_config()
         cfg["steps"]["npm_cache"] = {"enabled": False}

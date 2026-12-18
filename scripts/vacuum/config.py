@@ -28,6 +28,12 @@ STEP_CATALOG: dict[str, dict[str, Any]] = {
         "title": "Check disk and memory",
         "triggers": ["watch"],
     },
+    # Reclaim needs its shutdown reserve even on a busy host.  Run it before
+    # package managers and developer tools can spend the full tick (HH-287).
+    "hoghunter_reclaim": {
+        "title": "Hog Hunter disk reclaim",
+        "triggers": ["full", "pressure"],
+    },
     "xcode_device_support": {
         "title": "Clear old iPhone debug symbols",
         "triggers": ["full"],
@@ -59,14 +65,6 @@ STEP_CATALOG: dict[str, dict[str, Any]] = {
     "yarn_cache": {
         "title": "Trim Yarn cache",
         "triggers": ["full"],
-    },
-    "brew_cleanup": {
-        "title": "Homebrew cleanup",
-        "triggers": ["full"],
-    },
-    "hoghunter_reclaim": {
-        "title": "Hog Hunter disk reclaim",
-        "triggers": ["full", "pressure"],
     },
     "cleanmymac_cli": {
         "title": "CleanMyMac CLI sweep (when installed)",
@@ -117,6 +115,12 @@ STEP_CATALOG: dict[str, dict[str, Any]] = {
     "janitor_cache_reclaim": {
         "title": "Reclaim caches when disk is low",
         "triggers": ["janitor"],
+    },
+    # Homebrew alone can occupy the remaining work budget.  Keep remote
+    # maintenance and both pressure steps ahead of it on a full run.
+    "brew_cleanup": {
+        "title": "Homebrew cleanup",
+        "triggers": ["full"],
     },
 }
 

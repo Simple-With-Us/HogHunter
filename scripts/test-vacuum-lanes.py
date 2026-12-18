@@ -2180,6 +2180,7 @@ class TestLegacyFullSteps(unittest.TestCase):
 
     def test_brew_cleanup_uses_prune_all_and_waits_for_node_gyp(self) -> None:
         with patch("vacuum.engine.shutil.which", return_value="/usr/bin/true"), patch("vacuum.engine.work.run_process") as ran:
+            ran.return_value = subprocess.CompletedProcess(["brew"], 0)
             _freed, _reason, status = self.engine(Runner(pgrep_rc=1))._brew_cleanup()
         self.assertEqual(status, StepStatus.RAN)
         self.assertEqual(ran.call_args[0][0], ["brew", "cleanup", "--prune=all"])

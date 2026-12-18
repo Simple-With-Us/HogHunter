@@ -433,6 +433,48 @@ class ServerCommitAuditTests(unittest.TestCase):
         self.mirror_main()
         self.assertEqual(self.audit(self.row(lane))['relations'], {'paths_on_main': 1})
 
+    def test_rewritten_history_is_separate_from_lane_work_and_dirty_files(self):
+        old = self.checkout('old-main')
+        extra = self.checkout('local-work')
+        self.commit(self.repo, 'old upstream version')
+        self.git(old, 'reset', '--hard', self.mirror_main())
+        self.git(extra, 'reset', '--hard', self.mirror_main())
+        self.commit(extra, 'unique work')
+        self.commit(self.repo, 'upstream tip')
+        previous = self.mirror_main()
+        self.git(self.repo, 'reset', '--hard', self.base)
+        self.commit(self.repo, 'rewritten upstream version')
+        self.commit(self.repo, 'upstream tip')
+        counterpart = self.mirror_main()
+        self.commit(self.repo, 'newer change')
+        self.mirror_main()
+        self.assertNotEqual(previous, counterpart)
+        (old / 'private-file.txt').write_text('also dirty')
+        age = commit_audit.OLD
+        result = self.audit(self.row(old, age_seconds=age, last_commit_seconds=age, dirty_files=1),
+                            self.row(extra, age_seconds=age))
+        self.assertEqual(result['previous_main_heads'], 1)
+        self.assertEqual(result['two_weeks_or_older'], 1)
+        self.assertEqual(result['relations'], {'off_main': 2})
+        observed, unique = result['lanes']
+        self.assertEqual(observed['previous_main_tip'], previous)
+        self.assertEqual(observed['matching_main_commit'], counterpart)
+        self.assertEqual(observed['dirty_files'], 1)
+        self.assertNotIn('previous_main_tip', unique)
+        self.assertNotIn('matching_main_commit', unique)
+        self.assertNotIn('private-file', json.dumps(result))
+
+    def test_former_main_without_identical_snapshot_is_not_classified(self):
+        lane = self.checkout('unmatched')
+        self.commit(self.repo, 'abandoned')
+        self.git(lane, 'reset', '--hard', self.mirror_main())
+        self.git(self.repo, 'reset', '--hard', self.base)
+        self.commit(self.repo, 'replacement')
+        self.mirror_main()
+        result = self.audit(self.row(lane))
+        self.assertEqual(result['relations'], {'off_main': 1})
+        self.assertEqual(result['previous_main_heads'], 0)
+
     def test_live_relay_rejects_missing_page_or_mismatched_mirror(self):
         lane = self.checkout('live-check')
         tip = self.commit(lane, 'private publication fixture')
