@@ -648,7 +648,7 @@ func TestWatchProbeRejectsReplacedFilesAndLinkedSidecars(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries := []VolumeFileEntry{{Path: path, Regular: true, Size: 200, ModTime: now, scanned: info}}
-	probeVolumeCandidates(entries, 100, time.Hour, now, nil)
+	probeVolumeCandidates(entries, 100, time.Hour, now)
 	if !entries[0].SQLiteHeader || IsLiveDatabase(entries[0], time.Hour, now) {
 		t.Fatal("linked sidecars must not suppress the snapshot alert")
 	}
@@ -664,6 +664,33 @@ func TestWatchProbeRejectsReplacedFilesAndLinkedSidecars(t *testing.T) {
 	}
 	if hasSQLiteHeader(path+".link", info) {
 		t.Fatal("a link to the original inode cannot establish a live database")
+	}
+}
+
+func TestDeletedDatabaseHandleDoesNotHideReplacementSnapshot(t *testing.T) {
+	now := time.Now()
+	root := t.TempDir()
+	path := filepath.Join(root, "data", "_data", "replaced.db")
+	writeSQLiteFile(t, path, 200, now)
+	held, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	writeSQLiteFile(t, path, 200, now)
+	if !openFiles()[path] {
+		t.Fatal("expected the cleanup path guard to retain the deleted handle")
+	}
+	entries, err := scanVolumeWatch(root, 3, 100, time.Hour, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alerts, live := ClassifyLargeNewFiles(entries, 100, time.Hour, now, 20)
+	if len(alerts) != 1 || alerts[0].Path != path || len(live) != 0 {
+		t.Fatalf("replacement snapshot must alert, got alerts=%v live=%v", alerts, live)
 	}
 }
 
@@ -698,7 +725,6 @@ func TestRunnerVolumeWatchExcludesLiveDatabases(t *testing.T) {
 	}
 	defer hf.Close()
 	d := w.deps()
-	d.OpenFiles = openFiles // the real /proc scan: the held file is ours
 	d.HistoryPath = filepath.Join(t.TempDir(), "cleanup-history.jsonl")
 	r := NewRunner(cfg, d)
 	sum, err := r.RunOnce(false, true)

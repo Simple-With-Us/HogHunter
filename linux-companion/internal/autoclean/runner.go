@@ -733,7 +733,7 @@ func scanCacheDir(root string, open map[string]bool) ([]TmpEntry, []string, erro
 // audit-logged individually, so they survive in the audit trail even
 // for runs that write no history record (dry runs, cooldown skips).
 func (r *Runner) reportWatchers(sum *RunSummary, actor string, now time.Time) {
-	if entries, err := scanVolumeWatch(r.cfg.DockerVolumesDir, r.cfg.VolumeWatchMaxDepth, r.cfg.VolumeWatchThresholdBytes, r.cfg.VolumeWatchWindow, now, r.deps.OpenFiles); err == nil {
+	if entries, err := scanVolumeWatch(r.cfg.DockerVolumesDir, r.cfg.VolumeWatchMaxDepth, r.cfg.VolumeWatchThresholdBytes, r.cfg.VolumeWatchWindow, now); err == nil {
 		sum.Alerts, sum.LiveDatabases = ClassifyLargeNewFiles(entries, r.cfg.VolumeWatchThresholdBytes, r.cfg.VolumeWatchWindow, now, 20)
 		for _, f := range sum.Alerts {
 			_ = r.deps.AuditLog(actor, "autoclean-watch", f.Path,
@@ -786,7 +786,7 @@ func (r *Runner) retentionLines(now time.Time) []RetentionLine {
 // fields on the few entries that could alert (see
 // probeVolumeCandidates); it reads at most 16 header bytes of those
 // files and stats their sidecars, nothing more.
-func scanVolumeWatch(volumesDir string, maxDepth int, thresholdBytes uint64, window time.Duration, now time.Time, openFilesFn func() map[string]bool) ([]VolumeFileEntry, error) {
+func scanVolumeWatch(volumesDir string, maxDepth int, thresholdBytes uint64, window time.Duration, now time.Time) ([]VolumeFileEntry, error) {
 	var entries []VolumeFileEntry
 	vols, err := os.ReadDir(volumesDir)
 	if err != nil {
@@ -838,7 +838,7 @@ func scanVolumeWatch(volumesDir string, maxDepth int, thresholdBytes uint64, win
 			return nil
 		})
 	}
-	probeVolumeCandidates(entries, thresholdBytes, window, now, openFilesFn)
+	probeVolumeCandidates(entries, thresholdBytes, window, now)
 	return entries, nil
 }
 
@@ -878,9 +878,8 @@ func hasSQLiteHeader(path string, scanned os.FileInfo) bool {
 // read and two sidecar stats each, and the /proc open-file scan runs
 // at most once, only when some candidate carries the SQLite header
 // (the open handle matters only for those).
-func probeVolumeCandidates(entries []VolumeFileEntry, thresholdBytes uint64, window time.Duration, now time.Time, openFilesFn func() map[string]bool) {
-	var openSet map[string]bool
-	openScanned := false
+func probeVolumeCandidates(entries []VolumeFileEntry, thresholdBytes uint64, window time.Duration, now time.Time) {
+	candidates := make(map[string]*VolumeFileEntry)
 	for i := range entries {
 		e := &entries[i]
 		if !e.Regular || e.Symlink || e.Size < 0 || uint64(e.Size) <= thresholdBytes {
@@ -902,14 +901,22 @@ func probeVolumeCandidates(entries []VolumeFileEntry, thresholdBytes uint64, win
 			e.ShmPresent = true
 			e.ShmModTime = info.ModTime()
 		}
-		if !openScanned {
-			openScanned = true
-			if openFilesFn != nil {
-				openSet = openFilesFn()
-			}
-		}
-		e.OpenByProcess = openSet[e.Path]
+		candidates[e.Path] = e
 	}
+	if len(candidates) == 0 {
+		return
+	}
+	// All our own probe handles have closed.  A deleted or renamed database
+	// must never count as a handle to a snapshot now occupying its old path.
+	walkOpenFiles(func(fd, target string) {
+		e := candidates[target]
+		if e == nil || e.OpenByProcess {
+			return
+		}
+		if info, err := os.Stat(fd); err == nil && os.SameFile(info, e.scanned) {
+			e.OpenByProcess = true
+		}
+	})
 }
 
 func (r *Runner) cleanBackups(dryRun bool, now time.Time) CategoryResult {
@@ -1217,6 +1224,13 @@ func dirSize(root string) (uint64, error) {
 // old and closed-looking to be selected — the age floor is the backstop.
 func openFiles() map[string]bool {
 	out := map[string]bool{}
+	walkOpenFiles(func(_, target string) {
+		out[strings.TrimSuffix(target, " (deleted)")] = true
+	})
+	return out
+}
+
+func walkOpenFiles(visit func(fd, target string)) {
 	procs, _ := os.ReadDir("/proc")
 	for _, p := range procs {
 		if !p.IsDir() {
@@ -1227,12 +1241,12 @@ func openFiles() map[string]bool {
 		}
 		fds, _ := os.ReadDir(filepath.Join("/proc", p.Name(), "fd"))
 		for _, fd := range fds {
-			if target, err := os.Readlink(filepath.Join("/proc", p.Name(), "fd", fd.Name())); err == nil {
-				out[strings.TrimSuffix(target, " (deleted)")] = true
+			path := filepath.Join("/proc", p.Name(), "fd", fd.Name())
+			if target, err := os.Readlink(path); err == nil {
+				visit(path, target)
 			}
 		}
 	}
-	return out
 }
 
 // SortedCategoryIDs is a small helper for stable output in callers.

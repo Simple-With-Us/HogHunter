@@ -438,8 +438,8 @@ type VolumeFinding struct {
 //     database is open), or the -wal file exists, is non-empty, and
 //     has an in-window mtime; or
 //   - a process on the host held the file open at scan time (the
-//     scan matches host paths through /proc/*/fd — the same
-//     mechanism the stale-temp sweep uses; Docker volume files are
+//     scan checks the path and file identity through /proc/*/fd.
+//     A deleted handle cannot hide a replacement.  Docker volume files are
 //     host files, and a container process's descriptor for its
 //     database renders to the host path, verified live against
 //     both databases named above).
