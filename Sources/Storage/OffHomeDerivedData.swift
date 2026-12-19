@@ -96,7 +96,7 @@ enum OffHomeDerivedData {
             let point = mount.path.lowercased()
             let under = point == "/" ? "/" : point + "/"
             guard target == point || target.hasPrefix(under) else { continue }
-            if best == nil || point.count > bestPoint {
+            if best == nil || point.count > bestPoint.count {
                 best = mount
                 bestPoint = point
             }
