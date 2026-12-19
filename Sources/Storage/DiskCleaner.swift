@@ -1750,7 +1750,9 @@ final class DiskCleaner: @unchecked Sendable {
         // not there, or is refused, is not named.
         for root in [settingFolder, stagedRoot].compactMap({ $0 }) {
             guard OffHomeDerivedData.rootRefusal(at: root) == nil else { continue }
-            let path = (root.path as NSString).standardizingPath
+            // The gate is asked of every component of a path as the caller
+            // spelled it, so a root is named the same way.
+            let path = root.path
             if Self.scanContext?.offHomeRoots.contains(path) != true { Self.scanContext?.offHomeRoots.append(path) }
         }
         var items: [CleanItem] = []
@@ -1788,10 +1790,13 @@ final class DiskCleaner: @unchecked Sendable {
               scanAllows(root),
               let children = try? scanContentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         else { return [] }
-        return children.sorted { $0.path < $1.path }.filter { child in
-            guard isHandsOff(child, wholeTree: false),
-                  let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
-            return values.isDirectory == true && values.isSymbolicLink != true
+        return children.sorted { $0.path < $1.path }.compactMap { child in
+            guard !isHandsOff(child, wholeTree: false),
+                  let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink != true else { return nil }
+            // The row names a folder, so it carries a folder's URL whatever form
+            // the listing gave the entry.
+            return URL(fileURLWithPath: child.path, isDirectory: true)
         }
     }
 
@@ -1820,14 +1825,15 @@ final class DiskCleaner: @unchecked Sendable {
     }
 
     /// Xcode names a project folder `Name-<hash>`.  The hash says nothing to a
-    /// person, so the row carries the name alone.
+    /// person, so the row carries the name alone.  The hash is the last part of
+    /// the folder's name, whatever the name itself holds.
     private static func offHomeDerivedDataTitle(for child: URL) -> String {
         let name = child.lastPathComponent
         if let cache = offHomeSharedCacheTitles[name] { return "Xcode Shared Cache (Custom Location): \(cache)" }
-        let parts = name.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
-        if parts.count == 2, parts[1].count == 26,
-           parts[1].allSatisfy({ ($0.isLowercase && $0.isLetter) || $0.isNumber }) {
-            return "Xcode DerivedData (Custom Location): \(parts[0])"
+        let parts = name.split(separator: "-", omittingEmptySubsequences: false)
+        if parts.count > 1, let hash = parts.last, hash.count == 26,
+           hash.allSatisfy({ ($0.isLowercase && $0.isLetter) || $0.isNumber }) {
+            return "Xcode DerivedData (Custom Location): \(parts.dropLast().joined(separator: "-"))"
         }
         return "Xcode DerivedData (Custom Location): \(name)"
     }
@@ -1840,10 +1846,12 @@ final class DiskCleaner: @unchecked Sendable {
     ]
 
     /// An absolute path, shortened to `~` under the home folder.  These rows
-    /// sit outside it, so a person sees exactly where each one is.
+    /// sit outside it, so a person sees exactly where each one is.  Both sides
+    /// are compared as the scan named them: `standardizingPath` shortens
+    /// `/private/var` back to the `/var` link, which is not where the row is.
     private func offHomeDisplayPath(_ url: URL) -> String {
-        let home = (userHomeURL.path as NSString).standardizingPath
-        let path = (url.path as NSString).standardizingPath
+        let home = userHomeURL.path
+        let path = url.path
         guard path.hasPrefix(home + "/") else { return path }
         return "~" + path.dropFirst(home.count)
     }
@@ -2458,7 +2466,7 @@ final class DiskCleaner: @unchecked Sendable {
                         fileCount: 1,
                         lastModified: stats.lastModified,
                         isSelected: false,
-                        detail: "A recording Z Code kept of one chat's model requests and responses; the chat's history is stored elsewhere.\u{00A0} Listed once it has been idle an hour"
+                        detail: "A recording Z Code kept of one chat's model requests and responses;\u{00A0} the chat's history is stored elsewhere.\u{00A0} Listed once it has been idle an hour"
                     ))
                 }
             }
@@ -2480,10 +2488,12 @@ final class DiskCleaner: @unchecked Sendable {
     }
 
     /// The file is one of Z Code's model-io logs: a plain file, not a link,
-    /// directly inside one of its two folders, by name.
+    /// directly inside one of its two folders, by name.  The folder is compared
+    /// as the scan named it, because `standardizingPath` shortens
+    /// `/private/var` back to the `/var` link and would match nothing.
     private func isZCodeModelIOLog(_ url: URL) -> Bool {
         let folder = (url.path as NSString).deletingLastPathComponent
-        let home = (userHomeURL.path as NSString).standardizingPath
+        let home = userHomeURL.path
         guard Self.zCodeModelIOFolders.contains(where: { folder == home + "/" + $0 }),
               Self.isZCodeModelIOLogName(url.lastPathComponent),
               let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {

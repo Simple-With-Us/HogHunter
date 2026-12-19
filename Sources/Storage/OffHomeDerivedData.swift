@@ -51,13 +51,18 @@ enum OffHomeDerivedData {
         guard let setting else { return nil }
         let trimmed = setting.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("/"), !trimmed.contains("\0") else { return nil }
-        let path = (trimmed as NSString).standardizingPath
+        // The folder is kept exactly as the setting names it.  `standardizingPath`
+        // shortens `/private/var` back to the `/var` link on a Mac, and a root
+        // whose path runs through a link is refused, so a real folder under
+        // `/var` would be refused for a path nobody chose.  The default folder
+        // is compared physically, so `..` and a link standing in for it still
+        // answer the same.
         let fallback = home.appendingPathComponent(defaultPath, isDirectory: true)
-        if let physical = physicalPath(path), let fallbackPhysical = physicalPath(fallback.path),
+        if let physical = physicalPath(trimmed), let fallbackPhysical = physicalPath(fallback.path),
            physical == fallbackPhysical {
             return nil
         }
-        return URL(fileURLWithPath: path, isDirectory: true)
+        return URL(fileURLWithPath: trimmed, isDirectory: true)
     }
 
     /// Why a root off the home volume is not read, or nil.  It is a folder no
@@ -71,8 +76,11 @@ enum OffHomeDerivedData {
         let path = root.path
         var info = stat()
         guard lstat(path, &info) == 0 else { return "it cannot be read" }
-        if info.st_mode & S_IFMT != S_IFDIR { return "it is not a real folder" }
+        // The link question is asked first: a link is not a folder of its own,
+        // so reading its mode first would answer "not a real folder" for every
+        // root that is reached through one.
         if physicalPath(path) != path { return "its path runs through a link" }
+        if info.st_mode & S_IFMT != S_IFDIR { return "it is not a real folder" }
         if info.st_uid != uid { return "it belongs to someone else" }
         var parent = stat()
         guard lstat((path as NSString).deletingLastPathComponent, &parent) == 0 else { return "its parent cannot be read" }
