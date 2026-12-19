@@ -2503,9 +2503,12 @@ final class DiskCleaner: @unchecked Sendable {
     }
 
     /// The log has not been written to in the hour before `moment`.  A chat
-    /// that woke since the scan appends to its own file, so the clean asks too.
+    /// that woke since the scan appends to its own file, so the clean asks too,
+    /// and it asks the file system: a URL a listing handed over carries the
+    /// values that listing fetched, and the file has been written to since.
     private func isIdleZCodeModelIOLog(_ url: URL, at moment: Date) -> Bool {
-        guard let written = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else {
+        guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+              let written = attributes[.modificationDate] as? Date else {
             return false
         }
         return written < moment
