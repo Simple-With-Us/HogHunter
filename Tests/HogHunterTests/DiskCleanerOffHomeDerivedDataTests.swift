@@ -20,7 +20,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     private var staged: URL!
     private var trashed: [URL] = []
 
-    static let hash = "abcdefghijklmnopqrstuvwxyz"
+    static let nameAlphabet = "abcdefghijklmnopqrstuvwxyz"
     static let session = "312eef5a-9c13-4aec-b943-312a6d4a1433"
     static let workspace = "/Users/dev/Code/BotFleet/BotFleet.xcodeproj/project.xcworkspace"
 
@@ -131,12 +131,12 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     // MARK: - What says a folder is Xcode's
 
     func testAProjectFolderXcodeBuiltIsXcodes() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         XCTAssertNil(XcodeDerivedDataShape.settingChildRefusal(at: project))
     }
 
     func testAResolutionThatNeverReachedABuildIsXcodes() throws {
-        let project = try folder(setting.appendingPathComponent("Clutch-web-\(DiskCleanerOffHomeDerivedDataTests.hash)", isDirectory: true))
+        let project = try folder(setting.appendingPathComponent("Clutch-web-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", isDirectory: true))
         _ = try folder(project.appendingPathComponent("Logs/Build", isDirectory: true))
         _ = try folder(project.appendingPathComponent("SourcePackages/checkouts", isDirectory: true))
         try write(Data("{}".utf8), to: project.appendingPathComponent("SourcePackages/workspace-state.json"))
@@ -144,20 +144,20 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     }
 
     func testAFolderWithAnythingElseAtTheTopIsNotXcodes() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         try write(Data("keep".utf8), to: project.appendingPathComponent("notes.txt"))
         XCTAssertEqual(XcodeDerivedDataShape.settingChildRefusal(at: project), "it holds something Xcode did not write")
     }
 
     func testAFolderWithNeitherABuildNorAResolutionIsNotXcodes() throws {
-        let project = try folder(setting.appendingPathComponent("Notes-\(DiskCleanerOffHomeDerivedDataTests.hash)", isDirectory: true))
+        let project = try folder(setting.appendingPathComponent("Notes-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", isDirectory: true))
         _ = try folder(project.appendingPathComponent("Logs/Build", isDirectory: true))
         XCTAssertEqual(XcodeDerivedDataShape.settingChildRefusal(at: project),
                        "nothing here says Xcode built or resolved a project")
     }
 
     func testAFolderHoldingALinkAtTheTopIsNotXcodes() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         let elsewhere = try folder(setting.appendingPathComponent("elsewhere", isDirectory: true))
         try fm.removeItem(at: project.appendingPathComponent("Logs"))
         try fm.createSymbolicLink(at: project.appendingPathComponent("Logs"), withDestinationURL: elsewhere)
@@ -165,38 +165,38 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     }
 
     func testABuildHoldingSomethingElseIsNotXcodes() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         try write(Data("keep".utf8), to: project.appendingPathComponent("Build/notes.txt"))
         XCTAssertEqual(XcodeDerivedDataShape.settingChildRefusal(at: project), "Build holds something Xcode did not write")
     }
 
     func testASourcePackagesHoldingSomethingElseIsNotXcodes() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         try write(Data("keep".utf8), to: project.appendingPathComponent("SourcePackages/keep.bin"))
         XCTAssertEqual(XcodeDerivedDataShape.settingChildRefusal(at: project),
                        "SourcePackages holds something SwiftPM did not write")
     }
 
     func testABuiltFolderWithoutAnInfoPlistIsNotXcodes() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         try fm.removeItem(at: project.appendingPathComponent("info.plist"))
         XCTAssertEqual(XcodeDerivedDataShape.settingChildRefusal(at: project), "no info.plist beside Build")
     }
 
     func testAnInfoPlistThatNamesNoWorkspaceIsNotXcodes() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         try write(infoPlist(naming: nil), to: project.appendingPathComponent("info.plist"))
         XCTAssertEqual(XcodeDerivedDataShape.settingChildRefusal(at: project), "info.plist does not read as Xcode's")
     }
 
     func testAnInfoPlistThatDoesNotReadIsNotXcodes() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         try write(Data("not a plist".utf8), to: project.appendingPathComponent("info.plist"))
         XCTAssertEqual(XcodeDerivedDataShape.settingChildRefusal(at: project), "info.plist does not read as Xcode's")
     }
 
     func testAnInfoPlistThatIsALinkIsRefusedBeforeItIsRead() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         let elsewhere = try write(infoPlist(naming: DiskCleanerOffHomeDerivedDataTests.workspace),
                                   to: setting.appendingPathComponent("elsewhere.plist"))
         try fm.removeItem(at: project.appendingPathComponent("info.plist"))
@@ -337,7 +337,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     // MARK: - Rows
 
     func testXcodesProjectsAndSharedCachesAreListedOneRowEachOffByDefault() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         let cache = try sharedCache()
         let rows = developerRows(cleaner())
         XCTAssertEqual(rows.map { $0.url.path }.sorted(), [project.path, cache.path])
@@ -356,7 +356,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     }
 
     func testAFolderXcodeDidNotWriteIsNotListedBesideTheOnesItDid() throws {
-        _ = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        _ = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         try write(Data("keep".utf8), to: setting.appendingPathComponent("Notes/notes.txt"))
         XCTAssertEqual(developerRows(cleaner()).map(\.title), ["Xcode DerivedData (Custom Location): BotFleet-server"])
     }
@@ -367,19 +367,19 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     }
 
     func testNothingIsListedWhileXcodeNamesNoFolderAndNothingIsStaged() throws {
-        _ = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        _ = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         XCTAssertTrue(developerRows(cleaner(xcodeNames: false, staging: base.appendingPathComponent("absent"))).isEmpty)
     }
 
     func testNothingIsListedWhileXcodesFolderLiesInAFleetTree() throws {
         let muse = try folder(base.appendingPathComponent("work/.muse/DerivedData", isDirectory: true))
-        _ = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: muse)
+        _ = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: muse)
         XCTAssertTrue(developerRows(cleaner(xcodeNames: true, folder: muse)).isEmpty)
     }
 
     func testAChildThatIsALinkIsNotListed() throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
-        try fm.createSymbolicLink(at: setting.appendingPathComponent("Linked-\(DiskCleanerOffHomeDerivedDataTests.hash)"), withDestinationURL: project)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
+        try fm.createSymbolicLink(at: setting.appendingPathComponent("Linked-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)"), withDestinationURL: project)
         XCTAssertEqual(developerRows(cleaner()).map { $0.url.path }, [project.path])
     }
 
@@ -409,7 +409,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     }
 
     func testAKeepMarkerInsideAProjectKeepsItsRow() async throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         XCTAssertTrue(fm.createFile(atPath: project.appendingPathComponent("Build/Products/Debug/\(KeepSentinel.fileName)").path, contents: Data()))
         let cleaner = cleaner()
         XCTAssertTrue(developerRows(cleaner).isEmpty, "a marker the bounded walk can see hides the row")
@@ -424,7 +424,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     /// this row, so a project that cannot be sized exactly would hold the
     /// regimen in a retry forever.
     func testAProjectSizedOnlyAsALowerBoundDoesNotMakeTheScanPartial() async throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         try fm.createSymbolicLink(at: project.appendingPathComponent("Build/Products/Debug/link"),
                                   withDestinationURL: project.appendingPathComponent("Build/Products/Debug/App.o"))
         let cleaner = cleaner()
@@ -437,7 +437,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     }
 
     func testAnyOtherDeveloperRowSizedOnlyAsALowerBoundStillMakesTheScanPartial() async throws {
-        _ = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        _ = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         let yarn = try folder(home.appendingPathComponent("Library/Caches/Yarn", isDirectory: true))
         try write(Data(repeating: 65, count: 4096), to: yarn.appendingPathComponent("data.bin"))
         try fm.createSymbolicLink(at: yarn.appendingPathComponent("link"), withDestinationURL: yarn.appendingPathComponent("data.bin"))
@@ -449,7 +449,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     /// One real project folder is past the 25,000 entry cap, against a quick
     /// scan's 30,000 in all.
     func testOffVolumeRowsDoNotSpendTheScansEntryBudget() async throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         let products = project.appendingPathComponent("Build/Products/Debug")
         for entry in 0..<25_100 {
             XCTAssertTrue(fm.createFile(atPath: products.appendingPathComponent("unit-\(entry)").path, contents: Data("x".utf8)))
@@ -471,7 +471,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     }
 
     func testAListedProjectGoesToTheTrash() async throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         let cleaner = cleaner()
         var row = try XCTUnwrap(developerRows(cleaner).first)
         XCTAssertTrue(cleaner.isSafeToDelete(url: project, category: .developer))
@@ -492,7 +492,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     }
 
     func testAProjectThatChangedSinceTheScanIsLeftInPlace() async throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         let cleaner = cleaner()
         var row = try XCTUnwrap(developerRows(cleaner).first)
         row.isSelected = true
@@ -505,7 +505,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     }
 
     func testAProjectIsRefusedOnceXcodeNoLongerNamesItsFolder() async throws {
-        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.hash)", under: setting)
+        let project = try builtProject("BotFleet-server-\(DiskCleanerOffHomeDerivedDataTests.nameAlphabet)", under: setting)
         var row = try XCTUnwrap(developerRows(cleaner()).first)
         row.isSelected = true
         let later = cleaner(xcodeNames: false)
