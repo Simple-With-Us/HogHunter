@@ -199,8 +199,25 @@ final class DirectorySizeWalker {
     }
 
     /// Shared non-interactive preflight for background inventory readers.
-    static func automaticCanonicalPath(_ path: String, mountPaths: [String]) -> String? {
-        resolvePath(path, allowsPath: automaticAccessPolicy(mountPaths: mountPaths), willReadMetadata: { _ in })
+    /// `allowing` names roots the caller lists off the home volume; every other
+    /// reader passes none and is refused what it was refused before.
+    static func automaticCanonicalPath(_ path: String, mountPaths: [String], allowing roots: [String] = []) -> String? {
+        resolvePath(path, allowsPath: accessPolicy(mountPaths: mountPaths, allowing: roots), willReadMetadata: { _ in })
+    }
+
+    /// The automatic policy, widened for named roots: a path is also allowed
+    /// when it is one of them, below one of them, or on the way down to one,
+    /// because resolving a path reads every folder above it.  The Disk Cleaner
+    /// names the DerivedData roots it lists off the home volume this way
+    /// (HH-285); nothing else may reach a protected volume through here.
+    static func accessPolicy(mountPaths: [String], allowing roots: [String] = []) -> (String) -> Bool {
+        let automatic = automaticAccessPolicy(mountPaths: mountPaths)
+        guard !roots.isEmpty else { return automatic }
+        return { path in
+            automatic(path) || roots.contains { root in
+                root == path || root.hasPrefix(path + "/") || path.hasPrefix(root + "/")
+            }
+        }
     }
 
     private func canonicalPath(_ path: String) -> String? {

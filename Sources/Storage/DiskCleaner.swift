@@ -709,6 +709,10 @@ final class DiskCleaner: @unchecked Sendable {
         var remaining: Int
         var incomplete = false
         var memo: [String: DirectoryStats] = [:]
+        /// The DerivedData roots this scan lists off the home volume (HH-285).
+        /// The path gate is asked of every path again, so they stay for the
+        /// rest of the scan once they are named.
+        var offHomeRoots: [String] = []
         init(depth: ScanDepth, now: TimeInterval, mountPaths: [String]) {
             self.depth = depth
             deadline = now + depth.duration
@@ -741,7 +745,8 @@ final class DiskCleaner: @unchecked Sendable {
     private func scanURL(_ url: URL) -> URL? {
         guard !scanShouldStop() else { return nil }
         let mounts = Self.scanContext?.mountPaths ?? mountPathsProvider()
-        guard let path = DirectorySizeWalker.automaticCanonicalPath(url.path, mountPaths: mounts) else {
+        guard let path = DirectorySizeWalker.automaticCanonicalPath(url.path, mountPaths: mounts,
+                                                                    allowing: Self.scanContext?.offHomeRoots ?? []) else {
             // Missing roots are normal; unknown/access-denied roots cannot prove completeness.
             if errno != ENOENT { markScanIncomplete() }
             return nil
@@ -839,6 +844,12 @@ final class DiskCleaner: @unchecked Sendable {
     /// iCloud Drive file.
     private let cloudStateProvider: (URL) -> CloudFileState?
     private let evictCloudItem: (URL) throws -> Void
+    /// Tests substitute the folder Xcode's setting names for DerivedData, so
+    /// no test reads the real preferences.  `nil` reads them from the home.
+    private let xcodeDerivedDataSettingProvider: (() -> String?)?
+    /// Tests inject the folder the staged roots sit in, so no test reads
+    /// `/Volumes`.  `nil` is `OffHomeDerivedData.stagedRoot`.
+    private let stagedDerivedDataRoot: URL?
 
     init(fileManager: FileManager = .default,
          freeBytesProvider: @escaping () -> UInt64? = { DiskSpace.current()?.freeBytes },
@@ -860,7 +871,9 @@ final class DiskCleaner: @unchecked Sendable {
          tempEnumerationProvider: TempEnumerationProvider? = nil,
          tempRepoProbeProvider: @escaping (URL) -> TempRepoProbe? = DiskCleaner.defaultTempRepoProbe,
          cloudStateProvider: @escaping (URL) -> CloudFileState? = DiskCleaner.readCloudState,
-         evictCloudItem: ((URL) throws -> Void)? = nil) {
+         evictCloudItem: ((URL) throws -> Void)? = nil,
+         xcodeDerivedDataSettingProvider: (() -> String?)? = nil,
+         stagedDerivedDataRoot: URL? = nil) {
         self.mountPathsProvider = mountPathsProvider
         self.scanUptime = scanUptime
         self.freeBytesProvider = freeBytesProvider
@@ -889,6 +902,8 @@ final class DiskCleaner: @unchecked Sendable {
         self.evictCloudItem = evictCloudItem ?? { url in
             try fileManager.evictUbiquitousItem(at: url)
         }
+        self.xcodeDerivedDataSettingProvider = xcodeDerivedDataSettingProvider
+        self.stagedDerivedDataRoot = stagedDerivedDataRoot
     }
 
     // MARK: - iCloud Drive files
@@ -962,9 +977,9 @@ final class DiskCleaner: @unchecked Sendable {
                 progress?(category.title)
                 let items = scanCategory(category, installedApps: installedApps)
                     .filter { !scanShouldStop() && !exclusions.isPathExcluded($0.path) && ($0.category == .apfsSnapshots || scanAllows($0.url)) && !isHandsOff($0.url, wholeTree: false) }
-                // A Debug Builds row is unselected, and a lane is too big to size inside the
-                // scan's limits, so its lower bound says nothing about what the scan missed.
-                if context.incomplete || items.contains(where: { $0.isApproximate && !isUnderHogHunterDebugBuilds($0.url) }) { incomplete.append(category) }
+                // A Debug Builds row or an off-volume DerivedData row is unselected, and its tree is too big to size
+                // inside the scan's limits, so its lower bound says nothing about what the scan missed.
+                if context.incomplete || items.contains(where: { $0.isApproximate && !isUnderHogHunterDebugBuilds($0.url) && !isUnderOffHomeDerivedData($0.url) }) { incomplete.append(category) }
                 reports.append(CleanCategoryReport(category: category, items: items,
                     totalBytes: items.reduce(0) { $0 &+ $1.bytes },
                     selectedBytes: items.filter(\.isSelected).reduce(0) { $0 &+ $1.bytes }, itemCount: items.count))
@@ -1696,10 +1711,180 @@ final class DiskCleaner: @unchecked Sendable {
                 isApproximate: stats.isApproximate,
                 lastModified: stats.lastModified,
                 isSelected: false,
-                detail: "Debug builds and test hosts from one Hog Hunter checkout; they rebuild on demand.  Select only when no build is running"
+                detail: "Debug builds and test hosts from one Hog Hunter checkout; they rebuild on demand.\u{00A0} Select only when no build is running"
             ))
         }
         return items
+    }
+
+    // MARK: - DerivedData off the home volume (HH-285)
+
+    /// The folder Xcode's setting names for DerivedData, when that is not the
+    /// default folder the Developer Junk list already has.
+    private var xcodeSettingDerivedDataFolder: URL? {
+        let setting: String?
+        if let provider = xcodeDerivedDataSettingProvider {
+            setting = provider()
+        } else {
+            setting = OffHomeDerivedData.readSetting(in: userHomeURL)
+        }
+        return OffHomeDerivedData.settingFolder(setting: setting, home: userHomeURL)
+    }
+
+    private var stagedDerivedDataRootURL: URL {
+        stagedDerivedDataRoot ?? OffHomeDerivedData.stagedRoot
+    }
+
+    /// One row for each project folder and shared cache in the folder Xcode's
+    /// setting names for DerivedData, and one for each root staged under
+    /// `/Volumes/External/mm-dd`.  Both sat on the external volume with build
+    /// output, 24.6 GB and 36 GB on 2026-12-16, and both were a hand clean each
+    /// time.  Each row is listed only as what it is (`XcodeDerivedDataShape`)
+    /// and is off by default, for the Debug Builds rows' reason: a row says
+    /// nothing about whether a build is running.
+    private func scanOffHomeDerivedData() -> [CleanItem] {
+        let settingFolder = xcodeSettingDerivedDataFolder
+        let stagedRoot = stagedDerivedDataRootURL
+        // The path gate refuses every path on another volume.  These two
+        // folders are let through it by name, and nothing else is; one that is
+        // not there, or is refused, is not named.
+        for root in [settingFolder, stagedRoot].compactMap({ $0 }) {
+            guard OffHomeDerivedData.rootRefusal(at: root) == nil else { continue }
+            // The gate is asked of every component of a path as the caller
+            // spelled it, so a root is named the same way.
+            let path = root.path
+            if Self.scanContext?.offHomeRoots.contains(path) != true { Self.scanContext?.offHomeRoots.append(path) }
+        }
+        var items: [CleanItem] = []
+        if let settingFolder {
+            for child in offHomeChildren(of: settingFolder) {
+                if scanShouldStop() { break }
+                guard XcodeDerivedDataShape.settingChildRefusal(at: child, fileManager: fileManager) == nil else { continue }
+                let shared = XcodeDerivedDataShape.sharedCaches.contains(child.lastPathComponent)
+                items.append(contentsOf: offHomeDerivedDataRow(
+                    at: child,
+                    title: Self.offHomeDerivedDataTitle(for: child),
+                    detail: shared
+                        ? "Xcode's shared cache, where its setting keeps DerivedData; it fills again as projects build."
+                        : "Build output of one Xcode project, where its setting keeps DerivedData; Xcode rebuilds it on demand."))
+            }
+        }
+        for root in offHomeChildren(of: stagedRoot) {
+            if scanShouldStop() { break }
+            guard XcodeDerivedDataShape.buildRootRefusal(at: root, fileManager: fileManager) == nil else { continue }
+            items.append(contentsOf: offHomeDerivedDataRow(
+                at: root,
+                title: "Staged Xcode Build Root (\(root.lastPathComponent))",
+                detail: "DerivedData a verify build staged on the external drive; Xcode rebuilds it on demand."))
+        }
+        return items
+    }
+
+    /// The folders directly under an off-volume root, after the questions every
+    /// such root must answer (`OffHomeDerivedData.rootRefusal`), or none.  The
+    /// listing goes through the scan's own path gate, so a link standing in for
+    /// the folder is refused before anything reads where it goes.
+    private func offHomeChildren(of root: URL) -> [URL] {
+        guard OffHomeDerivedData.rootRefusal(at: root) == nil,
+              !KeepSentinel.isKept(url: root, fileManager: fileManager),
+              scanAllows(root),
+              let children = try? scanContentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        else { return [] }
+        return children.sorted { $0.path < $1.path }.compactMap { child in
+            guard !isHandsOff(child, wholeTree: false),
+                  let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink != true else { return nil }
+            // The row names a folder, so it carries a folder's URL whatever form
+            // the listing gave the entry.
+            return URL(fileURLWithPath: child.path, isDirectory: true)
+        }
+    }
+
+    /// The row for one off-volume DerivedData folder, or none when it is empty.
+    /// Its tree runs past the scan's per-target limits, so its size is a lower
+    /// bound measured like a Debug Builds row.
+    private func offHomeDerivedDataRow(at url: URL, title: String, detail: String) -> [CleanItem] {
+        let stats = debugBuildsRowStats(at: url)
+        guard stats.bytes > 0 else { return [] }
+        let onAnotherVolume = isOnExternalVolume(url.path)
+        let destination = onAnotherVolume
+            ? "It is on another drive, so a safety copy does not cover it and it goes to that drive's own Trash.\u{00A0} "
+            : ""
+        return [CleanItem(
+            category: .developer,
+            title: title,
+            subtitle: offHomeDisplayPath(url),
+            url: url,
+            bytes: stats.bytes,
+            fileCount: stats.fileCount,
+            isApproximate: stats.isApproximate,
+            lastModified: stats.lastModified,
+            isSelected: false,
+            detail: "\(detail)\u{00A0} \(destination)Select only when no build is running"
+        )]
+    }
+
+    /// Xcode names a project folder `Name-<hash>`.  The hash says nothing to a
+    /// person, so the row carries the name alone.  The hash is the last part of
+    /// the folder's name, whatever the name itself holds.
+    private static func offHomeDerivedDataTitle(for child: URL) -> String {
+        let name = child.lastPathComponent
+        if let cache = offHomeSharedCacheTitles[name] { return "Xcode Shared Cache (Custom Location): \(cache)" }
+        let parts = name.split(separator: "-", omittingEmptySubsequences: false)
+        if parts.count > 1, let hash = parts.last, hash.count == 26,
+           hash.allSatisfy({ ($0.isLowercase && $0.isLetter) || $0.isNumber }) {
+            return "Xcode DerivedData (Custom Location): \(parts.dropLast().joined(separator: "-"))"
+        }
+        return "Xcode DerivedData (Custom Location): \(name)"
+    }
+
+    private static let offHomeSharedCacheTitles = [
+        "CompilationCache.noindex": "Compilation Cache",
+        "ModuleCache.noindex": "Module Cache",
+        "SDKExplicitPrecompiledModules": "SDK Precompiled Modules",
+        "SDKStatCaches.noindex": "SDK Stat Caches"
+    ]
+
+    /// An absolute path, shortened to `~` under the home folder.  These rows
+    /// sit outside it, so a person sees exactly where each one is.  Both sides
+    /// are compared as the scan named them: `standardizingPath` shortens
+    /// `/private/var` back to the `/var` link, which is not where the row is.
+    private func offHomeDisplayPath(_ url: URL) -> String {
+        let home = userHomeURL.path
+        let path = url.path
+        guard path.hasPrefix(home + "/") else { return path }
+        return "~" + path.dropFirst(home.count)
+    }
+
+    /// A row's folder off the home volume: a direct child of the folder Xcode's
+    /// setting names, or of the staging folder.
+    private func isUnderOffHomeDerivedData(_ url: URL) -> Bool {
+        let parent = (url.path as NSString).deletingLastPathComponent
+        return parent == stagedDerivedDataRootURL.path || parent == xcodeSettingDerivedDataFolder?.path
+    }
+
+    /// True while `url` is still a DerivedData folder this cleaner lists off the
+    /// home volume.  The scan is evidence, not permission: minutes can pass
+    /// before a clean, and the setting or the folder can change, so every
+    /// question the scan asked is asked again here.
+    private func isOffHomeDerivedDataItem(_ url: URL) -> Bool {
+        let parent = (url.path as NSString).deletingLastPathComponent
+        if let folder = xcodeSettingDerivedDataFolder, parent == folder.path,
+           OffHomeDerivedData.rootRefusal(at: folder) == nil {
+            return XcodeDerivedDataShape.settingChildRefusal(at: url, fileManager: fileManager) == nil
+        }
+        let staged = stagedDerivedDataRootURL
+        if parent == staged.path, OffHomeDerivedData.rootRefusal(at: staged) == nil {
+            return XcodeDerivedDataShape.buildRootRefusal(at: url, fileManager: fileManager) == nil
+        }
+        return false
+    }
+
+    /// What may be cleaned on a volume other than the home volume: a Developer
+    /// Junk row that is one of the DerivedData folders listed off the home
+    /// volume (HH-285), and nothing else.
+    static func otherVolumePathIsCleanable(category: CleanCategory, isOffHomeDerivedData: Bool) -> Bool {
+        category == .developer && isOffHomeDerivedData
     }
 
     /// Scans developer build artifacts and package manager caches.
@@ -1753,6 +1938,7 @@ final class DiskCleaner: @unchecked Sendable {
         }
 
         items.append(contentsOf: scanHogHunterDebugBuilds())
+        items.append(contentsOf: scanOffHomeDerivedData())
 
         if !scanShouldStop() {
             // iOS Simulator Devices — installed simulators + runtimes.  Opt-in only:
@@ -2252,7 +2438,80 @@ final class DiskCleaner: @unchecked Sendable {
             }
         }
 
+        // 8. Z Code's model-io logs (~/.zcode/cli/rollout, ~/.zcode/cli/debug)
+        // One file per chat, a raw recording of every model request and
+        // response.  The 3.19.0 runtime caps a file at 64 MiB and keeps three,
+        // but prunes only when a new chat starts a log, so seven files held
+        // 24 GB on 2026-12-16.  A chat's history is in ~/.zcode/cli/db and
+        // does not need them.  The unattended rule takes a file idle a day;
+        // here a chat quiet for an hour is old enough to be chosen by hand,
+        // and a live one keeps writing.
+        if !scanShouldStop() {
+            let oneHourAgo = Date().addingTimeInterval(-Self.zCodeModelIOIdle)
+            for folder in Self.zCodeModelIOFolders {
+                let root = userHomeURL.appendingPathComponent(folder, isDirectory: true)
+                guard let logs = try? scanContentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+                for log in logs.sorted(by: { $0.path < $1.path }) {
+                    if scanShouldStop() { break }
+                    guard isZCodeModelIOLog(log), isIdleZCodeModelIOLog(log, at: oneHourAgo) else { continue }
+                    let stats = directoryStats(at: log)
+                    guard !stats.isApproximate, stats.bytes > 0 else { continue }
+                    let session = String(log.lastPathComponent.dropFirst(Self.zCodeModelIONamePrefix.count).dropLast(Self.zCodeModelIONameSuffix.count))
+                    items.append(CleanItem(
+                        category: .aiArtifacts,
+                        title: "Z Code model-io Log (\(session.prefix(8)))",
+                        subtitle: "~/\(folder)/\(log.lastPathComponent)",
+                        url: log,
+                        bytes: stats.bytes,
+                        fileCount: 1,
+                        lastModified: stats.lastModified,
+                        isSelected: false,
+                        detail: "A recording Z Code kept of one chat's model requests and responses;\u{00A0} the chat's history is stored elsewhere.\u{00A0} Listed once it has been idle an hour"
+                    ))
+                }
+            }
+        }
+
         return items.sorted { $0.bytes > $1.bytes }
+    }
+
+    /// Where Z Code keeps a raw recording of each chat's model traffic, and
+    /// the name it gives one.
+    private static let zCodeModelIOFolders = [".zcode/cli/rollout", ".zcode/cli/debug"]
+    private static let zCodeModelIONamePrefix = "model-io-"
+    private static let zCodeModelIONameSuffix = ".jsonl"
+    private static let zCodeModelIOIdle: TimeInterval = 3600
+
+    private static func isZCodeModelIOLogName(_ name: String) -> Bool {
+        name.hasPrefix(zCodeModelIONamePrefix) && name.hasSuffix(zCodeModelIONameSuffix)
+            && name.count > zCodeModelIONamePrefix.count + zCodeModelIONameSuffix.count
+    }
+
+    /// The file is one of Z Code's model-io logs: a plain file, not a link,
+    /// directly inside one of its two folders, by name.  The folder is compared
+    /// as the scan named it, because `standardizingPath` shortens
+    /// `/private/var` back to the `/var` link and would match nothing.
+    private func isZCodeModelIOLog(_ url: URL) -> Bool {
+        let folder = (url.path as NSString).deletingLastPathComponent
+        let home = userHomeURL.path
+        guard Self.zCodeModelIOFolders.contains(where: { folder == home + "/" + $0 }),
+              Self.isZCodeModelIOLogName(url.lastPathComponent),
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
+            return false
+        }
+        return values.isRegularFile == true && values.isSymbolicLink != true
+    }
+
+    /// The log has not been written to in the hour before `moment`.  A chat
+    /// that woke since the scan appends to its own file, so the clean asks too,
+    /// and it asks the file system: a URL a listing handed over carries the
+    /// values that listing fetched, and the file has been written to since.
+    private func isIdleZCodeModelIOLog(_ url: URL, at moment: Date) -> Bool {
+        guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+              let written = attributes[.modificationDate] as? Date else {
+            return false
+        }
+        return written < moment
     }
 
     /// Scans local AI model weights (.gguf, .safetensors, .bin) from Ollama, Hugging Face, LM Studio, and Whisper.
@@ -2775,6 +3034,12 @@ final class DiskCleaner: @unchecked Sendable {
                         continue
                     }
                 }
+                if isZCodeModelIOLog(item.url),
+                   !isIdleZCodeModelIOLog(item.url, at: Date().addingTimeInterval(-Self.zCodeModelIOIdle)) {
+                    // A chat that woke since the scan is writing this file again.
+                    errors.append("Skipped \(item.title): Z Code wrote to it since the scan, so it was left in place")
+                    continue
+                }
                 if item.category == .apfsSnapshots {
                     // Handled upfront before safety snapshot creation to preserve reversibility.
                     continue
@@ -2912,9 +3177,12 @@ final class DiskCleaner: @unchecked Sendable {
 
         // Never touch a volume other than the one that holds the home
         // directory.  The external disk carries the lanes and the fleet's
-        // working copies, and a reclaim has no business there.
+        // working copies, and a reclaim has no business there.  The one
+        // exception is a DerivedData folder this cleaner lists off the home
+        // volume (HH-285), and only while it is still what it was when listed.
         if isOnExternalVolume(path) {
-            return false
+            let listed = category == .developer && isOffHomeDerivedDataItem(url)
+            guard Self.otherVolumePathIsCleanable(category: category, isOffHomeDerivedData: listed) else { return false }
         }
 
         // Never touch Hog Hunter's own namespaces (bundle caches, Application
@@ -2978,6 +3246,8 @@ final class DiskCleaner: @unchecked Sendable {
             // Below the Debug builds root only, never the root: it holds every
             // checkout, and one marked lane must not go with the rest.
             if path.hasPrefix(hogHunterDebugBuildsRoot + "/") { return true }
+            // A DerivedData folder off the home volume (HH-285), asked again.
+            if isOffHomeDerivedDataItem(url) { return true }
             return allowedDeveloperPrefixes.contains { path == $0 || path.hasPrefix($0 + "/") }
 
         case .orphanedData:
@@ -3008,7 +3278,8 @@ final class DiskCleaner: @unchecked Sendable {
                                path.contains("/.botfleet-server.node_modules.") ||
                                (path.contains("/.botfleet/native/") && path.hasSuffix(".ndjson.1"))
             let hasAllowedPrefix = allowedAIPrefixes.contains { path.hasPrefix($0) && path != $0 }
-            return hasAllowedPrefix || isStaleUpdate
+            // Z Code's model-io logs go by name and folder only (HH-285).
+            return hasAllowedPrefix || isStaleUpdate || isZCodeModelIOLog(url)
 
         case .localAIModels:
             let allowedModelPrefixes = [
