@@ -121,7 +121,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
     }
 
     private func offHomeRows(_ items: [CleanItem]) -> [CleanItem] {
-        items.filter(offHomeTitles)
+        items.filter { offHomeTitles($0.title) }
     }
 
     private func developerRows(_ cleaner: DiskCleaner) -> [CleanItem] {
@@ -519,7 +519,7 @@ final class DiskCleanerOffHomeDerivedDataTests: XCTestCase {
         let root = try stagedRoot("j7-ios", under: staged)
         var row = try XCTUnwrap(developerRows(cleaner(xcodeNames: false)).first)
         row.isSelected = true
-        let later = cleaner(xcodeNames: false, staging: folder(try base.appendingPathComponent("mm-11", isDirectory: true)))
+        let later = cleaner(xcodeNames: false, staging: try folder(base.appendingPathComponent("mm-11", isDirectory: true)))
         XCTAssertFalse(later.isSafeToDelete(url: root, category: .developer))
         _ = await later.clean(items: [row], createSnapshot: false, exclusions: CleanerExclusions())
         XCTAssertEqual(trashed, [])
