@@ -159,6 +159,11 @@ private struct GeneralSettingsTab: View {
     @AppStorage(HogStore.Key.showMenuBarPercent) private var showMenuBarPercent: Bool = true
     @AppStorage(HogStore.Key.cpuScale) private var cpuScale = CpuScale.perCore.rawValue
     @AppStorage(DashboardCpuChartStyle.preferenceKey) private var dashboardCpuChartStyle = DashboardCpuChartStyle.defaultStyle.rawValue
+    @AppStorage(HogStore.Key.focusTameStrength) private var focusTameStrength = ProcessControl.TameStrength.strong.rawValue
+    @AppStorage(HogStore.Key.focusPrioritizeStrength) private var focusPrioritizeStrength = ActivityFocus.Strength.mild.rawValue
+    @AppStorage(HogStore.Key.focusDurationMinutes) private var focusDurationMinutes: Int = 0
+    @AppStorage(HogStore.Key.focusRemindersEnabled) private var focusRemindersEnabled: Bool = true
+    @AppStorage(HogStore.Key.focusReminderIntervalMinutes) private var focusReminderIntervalMinutes: Int = 30
 
     var body: some View {
         Form {
@@ -211,9 +216,74 @@ private struct GeneralSettingsTab: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Section("Tame & Prioritize") {
+                Picker("Tame Strength", selection: $focusTameStrength) {
+                    ForEach(ProcessControl.TameStrength.allCases, id: \.rawValue) { strength in
+                        Text(strength.lead).tag(strength.rawValue)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+                Text(tameStrengthDetail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Picker("Prioritize Strength", selection: $focusPrioritizeStrength) {
+                    ForEach(ActivityFocus.Strength.allCases, id: \.rawValue) { strength in
+                        Text(strength.lead).tag(strength.rawValue)
+                    }
+                }
+                .pickerStyle(.radioGroup)
+                Text(prioritizeStrengthDetail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Picker("Prioritize Duration", selection: $focusDurationMinutes) {
+                    Text("No Limit").tag(0)
+                    Text("15 Minutes").tag(15)
+                    Text("30 Minutes").tag(30)
+                    Text("45 Minutes").tag(45)
+                    Text("60 Minutes").tag(60)
+                    Text("90 Minutes").tag(90)
+                    Text("120 Minutes").tag(120)
+                }
+                Text("No Limit runs until you stop it.\u{00A0} A limit ends the session on its own and puts every change back.\u{00A0} Thirty minutes is a suggested starting point — change it to whatever fits.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Toggle("Prioritize Reminders", isOn: $focusRemindersEnabled)
+                if focusRemindersEnabled {
+                    Stepper("Remind Every \(focusReminderIntervalMinutes) Minutes", value: $focusReminderIntervalMinutes, in: 5...120, step: 5)
+                    Text("A reminder only asks whether to keep prioritizing or stop.\u{00A0} It never changes a process, and a new one never appears while one is already showing.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text("Strength, duration and reminders are separate settings; changing one never changes the others.\u{00A0} A strength change applies the next time you use Tame or Prioritize — a process already changed keeps the strength it was changed with, and nothing is reapplied on its own.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("Tame lowers a process's priority, and macOS does not let Hog Hunter raise it back:  only a privileged process can do that.\u{00A0} A tamed process stays slowed until it quits, and Restore Priority says plainly when it cannot put a process back.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .formStyle(.grouped)
         .frame(width: SettingsView.windowWidth - 80)
+    }
+
+    private var tameStrengthDetail: String {
+        (ProcessControl.TameStrength(rawValue: focusTameStrength) ?? .strong).technicalDetail
+    }
+
+    private var prioritizeStrengthDetail: String {
+        (ActivityFocus.Strength(rawValue: focusPrioritizeStrength) ?? .mild).technicalDetail
     }
 
     private var scaleExplanation: String {

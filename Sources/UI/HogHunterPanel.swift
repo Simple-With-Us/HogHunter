@@ -397,6 +397,7 @@ struct HogHunterPanel: View {
             .fixedSize(horizontal: false, vertical: true)
             pillRow(memoryPills + thermalPills)
             captions
+            ActivityFocusBar(store: store, session: store.focus)
             HHSectionHeader("Top Processes") { controls }
             list.frame(maxHeight: .infinity)
             footer
@@ -498,6 +499,7 @@ struct HogHunterPanel: View {
             quickViewHeader
             flaggedIssuesSection
             quickViewSummary
+            ActivityFocusBar(store: store, session: store.focus)
             CompactActivityLists(vps: store.maintain.vpsStore, isOverview: false)
                 .frame(minHeight: 100, maxHeight: .infinity, alignment: .topLeading)
         }

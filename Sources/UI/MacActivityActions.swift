@@ -7,11 +7,17 @@ extension HogRow {
     /// the server computes them for its own processes.  Quit and Force Quit
     /// follow `canQuit`; Tame and Restore Priority follow `canTame`, and only
     /// the one that changes something is offered — Tame for a running hog,
-    /// Restore Priority for a tamed one.  Sample follows `canSample`.
+    /// Restore Priority for a tamed one.  Prioritize follows `canTame` too:
+    /// it is offered for any row that may be a Focus target, and the menu
+    /// itself disables it while another target's session is running.
+    /// Sample follows `canSample`.
     var allowedActions: [String] {
         var actions: [String] = []
         if canQuit { actions += ["quit", "force-quit"] }
-        if canTame { actions.append(isTamed ? "untame" : "tame") }
+        if canTame {
+            actions.append(isTamed ? "untame" : "tame")
+            actions.append("prioritize")
+        }
         if canSample { actions.append("sample") }
         return actions
     }
@@ -74,7 +80,7 @@ struct MacProcessActions<RowContent: View>: View {
     @State private var isSampling = false
 
     private enum Action: String, Identifiable {
-        case quit, forceQuit, tame, untame
+        case quit, forceQuit, tame, untame, prioritize
         var id: String { rawValue }
         var title: String {
             switch self {
@@ -82,6 +88,7 @@ struct MacProcessActions<RowContent: View>: View {
             case .forceQuit: return "Force Quit"
             case .tame: return "Tame"
             case .untame: return "Restore Priority"
+            case .prioritize: return "Prioritize"
             }
         }
     }
@@ -135,13 +142,18 @@ struct MacProcessActions<RowContent: View>: View {
                     case .forceQuit: store.quit(row, force: true)
                     case .tame: store.tame(row)
                     case .untame: store.untame(row)
+                    case .prioritize: store.prioritize(row)
                     }
                 }
             }
             Button("Cancel", role: .cancel) { pending = nil }
         } message: {
-            if pending?.action == .tame || pending?.action == .untame {
-                Text("This changes scheduling priority and may affect response times.\u{00A0} Hog Hunter rechecks the process identity and its protections before acting.")
+            if pending?.action == .prioritize {
+                Text(prioritizeMessage)
+            } else if pending?.action == .tame {
+                Text("This lowers the app's CPU priority so other apps get CPU time first.\u{00A0} Hog Hunter cannot raise the priority back afterwards — macOS only lets a privileged process do that — so the app stays slowed until it quits.\u{00A0} Hog Hunter rechecks the process identity and its protections before acting.")
+            } else if pending?.action == .untame {
+                Text("This asks macOS to put the app's priority back.\u{00A0} For a process Hog Hunter slowed, macOS refuses — only a privileged process can raise a priority back — so it may stay slowed until it quits, and Hog Hunter will say so plainly if it cannot put it back.")
             } else if pending?.action == .forceQuit {
                 let count = max(1, pending?.row.keys.count ?? row.keys.count)
                 let ends = count == 1
@@ -154,6 +166,22 @@ struct MacProcessActions<RowContent: View>: View {
                 Text("Asks \(pending?.row.name ?? row.name) to quit.\u{00A0} It may show a save prompt or refuse.\u{00A0} \(included)\u{00A0} Unsaved work may be lost.\u{00A0} Hog Hunter rechecks the process identity and its protections before acting.")
             }
         }
+    }
+
+    /// What the Prioritize confirmation says, from the settings as they
+    /// stand:  whose priority changes, the adjustment behind it, and how
+    /// the session ends.  Read at render, so the words match the strength
+    /// and duration the action will actually use.
+    private var prioritizeMessage: String {
+        let settings = ActivityFocusSettings.load(from: .standard)
+        var text = settings.prioritizeStrength.lead
+            + "\u{00A0} " + settings.prioritizeStrength.technicalDetail
+        if let minutes = settings.durationMinutes {
+            text += "\u{00A0} It ends on its own after \(minutes) minutes and puts every change back."
+        } else {
+            text += "\u{00A0} It runs until you stop it."
+        }
+        return text
     }
 
     /// A history row in the quick view has no live process and no Open
@@ -176,6 +204,22 @@ struct MacProcessActions<RowContent: View>: View {
             } else {
                 Button("Tame…") { pending = PendingAction(action: .tame, row: row) }
                     .disabled(!actions.contains("tame"))
+            }
+            if store.focus.active?.target.pid == row.keys.first?.pid {
+                // This row is the running session's target:  the one
+                // active session ends here, explicitly.
+                Button("End Priority") { store.endPriority() }
+            } else if case .unavailable(let reason) = store.focusStartAvailability {
+                // Prioritize stays visible but disabled, with the
+                // backend's own reason beside it:  the feature and
+                // its blocker are both on the menu, and the action is
+                // never offered only to be refused at click time.
+                Button("Prioritize…") { }
+                    .disabled(true)
+                Text("Prioritize is unavailable: \(reason)")
+            } else {
+                Button("Prioritize…") { pending = PendingAction(action: .prioritize, row: row) }
+                    .disabled(!actions.contains("prioritize") || store.focus.isActive)
             }
             Button("Sample for 3 Seconds") { sample() }
                 .disabled(!actions.contains("sample") || isSampling)
