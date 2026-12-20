@@ -15,9 +15,10 @@ enum PanelTab: String, CaseIterable, Identifiable {
     case storage = "Storage"
     case maintenance = "Maintenance"
     case network = "Network"
+    case windowsResources = "Windows Resources"
 
     var id: String { rawValue }
-    static var hostSections: [Self] { allCases.filter { $0 != .overview } }
+    static var hostSections: [Self] { allCases.filter { $0 != .overview && $0 != .windowsResources } }
 }
 
 struct HogHunterPanel: View {
@@ -95,7 +96,7 @@ struct HogHunterPanel: View {
     /// The remaining pages each own a distinct part of the snapshot.
     static func serverSection(for tab: PanelTab) -> VPSResourceSection? {
         switch tab {
-        case .overview: return nil
+        case .overview, .windowsResources: return nil
         case .activity: return .activity
         case .storage: return .storage
         case .maintenance: return .maintenance
@@ -116,7 +117,7 @@ struct HogHunterPanel: View {
                 HStack {
                     Text(pageTitle)
                         .font(.system(size: 20, weight: .semibold))
-                    if selectedTab != .overview && hostScope == .mac && store.isStale {
+                    if PanelTab.hostSections.contains(selectedTab) && hostScope == .mac && store.isStale {
                         lateReadingsControl
                     }
                     Spacer(minLength: 8)
@@ -137,6 +138,8 @@ struct HogHunterPanel: View {
                     } else if selectedTab == .overview {
                         overview
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else if selectedTab == .windowsResources {
+                        ScrollView { WindowsResourcesPage(store: .shared) }
                     } else if selectedTab == .maintenance && hostScope == .mac {
                         MaintainView(store: store.maintain, showHeader: true)
                     } else if (selectedTab != .network || hostScope != .mac)
@@ -247,6 +250,8 @@ struct HogHunterPanel: View {
             ForEach(PanelTab.hostSections.filter { hostScope == .mac || $0 != .network }) { tab in
                 sectionButton(tab)
             }
+            Divider().padding(.vertical, 4)
+            sectionButton(.windowsResources)
             Spacer(minLength: 0)
             Button {
                 openSettingsWindow()
@@ -269,21 +274,22 @@ struct HogHunterPanel: View {
     private var scopeTabs: some View {
         HStack(spacing: 4) {
             ForEach(HostScope.allCases) { scope in
+                let selected = PanelTab.hostSections.contains(selectedTab) && hostScope == scope
                 Button {
                     hostScope = scope
-                    if selectedTab == .overview || (scope == .server && selectedTab == .network) {
+                    if !PanelTab.hostSections.contains(selectedTab) || (scope == .server && selectedTab == .network) {
                         selectedTab = .activity
                     }
                 } label: {
                     Text(scope.title)
-                        .font(.system(size: 11, weight: (selectedTab != .overview && hostScope == scope) ? .semibold : .regular))
+                        .font(.system(size: 11, weight: selected ? .semibold : .regular))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 5)
-                        .background((selectedTab != .overview && hostScope == scope) ? Color.accentColor.opacity(0.16) : .clear,
+                        .background(selected ? Color.accentColor.opacity(0.16) : .clear,
                                     in: RoundedRectangle(cornerRadius: 6))
                 }
                 .buttonStyle(.plain)
-                .accessibilityAddTraits((selectedTab != .overview && hostScope == scope) ? [.isSelected] : [])
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
                 .accessibilityLabel(scope.title)
             }
         }
@@ -306,7 +312,7 @@ struct HogHunterPanel: View {
 
     /// Only host-specific pages name one host.
     private var pageTitle: String {
-        selectedTab == .overview ? "Overview" : "\(hostScope.title) \(selectedTab.rawValue)"
+        PanelTab.hostSections.contains(selectedTab) ? "\(hostScope.title) \(selectedTab.rawValue)" : selectedTab.rawValue
     }
 
     private func tabSymbol(_ tab: PanelTab) -> String {
@@ -316,6 +322,7 @@ struct HogHunterPanel: View {
         case .storage: return "internaldrive"
         case .maintenance: return "wrench.and.screwdriver"
         case .network: return "network"
+        case .windowsResources: return "desktopcomputer"
         }
     }
 
@@ -328,7 +335,7 @@ struct HogHunterPanel: View {
             case .overview: overview
             case .activity: activityContent
             case .storage: EmptyView()
-            case .maintenance, .network: EmptyView()
+            case .maintenance, .network, .windowsResources: EmptyView()
             }
         }
     }
@@ -343,7 +350,7 @@ struct HogHunterPanel: View {
                 remoteMaintenanceCard
             case .storage:
                 Button("Open Server Disk Cleaner") { selectedTab = .maintenance }
-            case .overview, .activity:
+            case .overview, .activity, .windowsResources:
                 EmptyView()
             }
             // The card directly, the way the Activity branch draws it:
@@ -1324,6 +1331,7 @@ struct HogHunterPanel: View {
             case .activity, .network: return "Hog Hunter — server status"
             case .storage: return "Hog Hunter — server storage"
             case .maintenance: return "Hog Hunter — server maintenance"
+            case .windowsResources: return "Hog Hunter, Windows Resources"
             }
         }
         switch selectedTab {
@@ -1332,6 +1340,7 @@ struct HogHunterPanel: View {
         case .storage: return "Hog Hunter — storage and disk cleaner"
         case .maintenance: return "Hog Hunter — maintenance"
         case .network: return "Hog Hunter — network activity"
+        case .windowsResources: return "Hog Hunter, Windows Resources"
         }
     }
 

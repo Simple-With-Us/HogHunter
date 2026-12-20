@@ -65,6 +65,18 @@ jobs:
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/server-maintenance -p 'test_*.py'
 
+  windows-resources:
+    runs-on: windows-2022
+    timeout-minutes: 6
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install, sample twice, and remove the Windows resource collector
+        shell: powershell
+        run: .\windows-companion\Test-HogHunterResources.ps1
+
   test:
     runs-on: macos-26
     # Build and test took ~13 min on run 43848232127; a slow runner can need
@@ -154,6 +166,9 @@ jobs:
 
       - name: Require the storage cleaner render
         run: test -s "$HOGHUNTER_RENDER_DIR/hh236-storage-cleaner-tab.png"
+
+      - name: Require Windows resource renders
+        run: test -s "$HOGHUNTER_RENDER_DIR/windows-resources-dashboard.png" && test -s "$HOGHUNTER_RENDER_DIR/windows-resources-float-stale.png"
 
       - name: Build iOS companion
         run: |
