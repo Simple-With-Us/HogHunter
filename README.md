@@ -25,6 +25,7 @@ Review reclaimable Mac clutter and cleanup options from iPhone.
 ## What it shows
 
 - Menu bar: live machine CPU percent.
+- **Windows Resources** - a Mac dashboard page and optional floating window for Windows CPU, RAM, disk, and NVIDIA GPU readings over Tailscale. See [Windows collector setup](windows-companion/README.md).
 - Panel meters: CPU and memory.
 - **Server** - a strip under the meters with the remote server's CPU, memory and disk, and a **Server** tab with the full report (CPU, RAM, swap, disks, the app databases and the largest folders).  The strip appears when a server host is configured, in Settings > Maintenance.
 - **Now** — live snapshot.  100% CPU is one core fully busy (same idea as Activity Monitor).
