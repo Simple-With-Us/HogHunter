@@ -7,6 +7,7 @@ struct WindowsResourcesPage: View {
     @State private var consumer = UUID()
     @State private var editing = false
     @State private var draft = ""
+    @State private var draftName = ""
     @State private var configurationError: String?
 
     var body: some View {
@@ -24,6 +25,7 @@ struct WindowsResourcesPage: View {
                     if store.endpoint != nil {
                         Button(editing ? "Cancel" : "Change Source") {
                             draft = store.endpoint?.absoluteString ?? ""
+                            draftName = store.displayName ?? ""
                             configurationError = nil
                             editing.toggle()
                         }
@@ -33,7 +35,7 @@ struct WindowsResourcesPage: View {
             }
             if let snapshot = store.snapshot {
                 TimelineView(.periodic(from: .now, by: 15)) { timeline in
-                    WindowsResourcesCard(snapshot: snapshot, now: timeline.date, compact: compact)
+                    WindowsResourcesCard(snapshot: snapshot, now: timeline.date, compact: compact, displayName: store.displayName)
                 }
             } else if store.endpoint != nil {
                 Text(store.isLoading ? "Reading Windows Resources…" : "Waiting for a Windows Snapshot.")
@@ -65,9 +67,17 @@ struct WindowsResourcesPage: View {
                     .onSubmit {
                         if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { saveSource(draft) }
                     }
-                Button("Connect") { saveSource(draft) }
+                Button(store.endpoint == nil ? "Connect" : "Save") { saveSource(draft) }
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if store.endpoint != nil { Button("Remove") { saveSource("") } }
+            }
+            HStack {
+                Text("Display Name").font(.callout)
+                TextField("Display Name", text: $draftName, prompt: Text("Use Windows Host Name"))
+                    .accessibilityLabel("Display Name")
+                    .onSubmit {
+                        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { saveSource(draft) }
+                    }
             }
             if let configurationError {
                 Text(configurationError).font(.caption).foregroundStyle(.red)
@@ -80,9 +90,11 @@ struct WindowsResourcesPage: View {
     private func saveSource(_ value: String) {
         do {
             try store.configure(value)
+            store.setDisplayName(store.endpoint == nil ? "" : draftName)
             editing = false
             configurationError = nil
             draft = store.endpoint?.absoluteString ?? ""
+            draftName = store.displayName ?? ""
         } catch {
             configurationError = error.localizedDescription
         }
@@ -93,11 +105,14 @@ struct WindowsResourcesCard: View {
     let snapshot: WindowsResourceSnapshot
     let now: Date
     let compact: Bool
+    var displayName: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: compact ? 7 : 10) {
             HStack(alignment: .firstTextBaseline) {
-                Text(snapshot.host).font(.headline)
+                Text(displayName ?? snapshot.host).font(.headline)
+                    .lineLimit(compact ? 2 : 1)
+                    .accessibilityLabel(displayName ?? snapshot.host)
                 Spacer(minLength: 4)
                 let sampledAt = snapshot.generatedAt.formatted(date: .abbreviated, time: .shortened)
                 Text(sampledAt)
@@ -197,7 +212,7 @@ private final class WindowsResourcesFloat: NSObject, NSWindowDelegate {
             panel.orderFrontRegardless()
             return
         }
-        let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 310, height: 440),
+        let panel = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 310, height: 350),
                             styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.title = "Windows Resources"

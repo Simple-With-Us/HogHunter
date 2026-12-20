@@ -5,6 +5,24 @@ import XCTest
 
 @MainActor
 final class WindowsResourcesRenderingTests: XCTestCase {
+    func testDisplayNamePersistsLocallyAndClearsToHostFallback() throws {
+        let suite = "hh.windows-resource-name.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = WindowsResourceStore(defaults: defaults)
+        XCTAssertNil(store.displayName)
+        try store.configure("https://windows.fixture.ts.net:10443/hoghunter/resources.json")
+        let endpoint = store.endpoint
+        store.setDisplayName("  Rendering Workstation  ")
+        XCTAssertEqual(store.displayName, "Rendering Workstation")
+        let reopened = WindowsResourceStore(defaults: defaults)
+        XCTAssertEqual(reopened.displayName, "Rendering Workstation")
+        XCTAssertEqual(reopened.endpoint, endpoint)
+        reopened.setDisplayName("  \t\n  ")
+        XCTAssertNil(WindowsResourceStore(defaults: defaults).displayName)
+        XCTAssertEqual(reopened.endpoint, endpoint)
+    }
+
     func testResourceCardFitsDashboardAndFloatingPanel() throws {
         let date = WindowsResourceSnapshotTests.fixtureDate
         let data = Data(WindowsResourceSnapshotTests.fixture.utf8)
@@ -18,7 +36,8 @@ final class WindowsResourcesRenderingTests: XCTestCase {
 
     private func render(snapshot: WindowsResourceSnapshot, now: Date, compact: Bool, width: CGFloat,
                         appearance: NSAppearance.Name, filename: String) throws {
-        let host = NSHostingView(rootView: WindowsResourcesCard(snapshot: snapshot, now: now, compact: compact)
+        let host = NSHostingView(rootView: WindowsResourcesCard(snapshot: snapshot, now: now, compact: compact,
+                                                                 displayName: "Rendering Workstation")
             .frame(width: width, alignment: .leading)
             .background(Color(nsColor: .windowBackgroundColor)))
         let scheme = NSAppearance(named: appearance)

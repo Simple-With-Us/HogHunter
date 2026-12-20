@@ -6,8 +6,10 @@ import Foundation
 final class WindowsResourceStore: ObservableObject {
     static let shared = WindowsResourceStore()
     static let endpointKey = "windowsResourceEndpoint"
+    static let displayNameKey = "windowsResourceDisplayName"
 
     @Published private(set) var endpoint: URL?
+    @Published private(set) var displayName: String?
     @Published private(set) var snapshot: WindowsResourceSnapshot?
     @Published private(set) var error: String?
     @Published private(set) var isLoading = false
@@ -22,6 +24,20 @@ final class WindowsResourceStore: ObservableObject {
         self.defaults = defaults
         self.fetch = fetch
         endpoint = defaults.string(forKey: Self.endpointKey).flatMap { try? WindowsResourceEndpoint.parse($0) }
+        displayName = defaults.string(forKey: Self.displayNameKey).flatMap(Self.cleanedDisplayName)
+    }
+
+    private static func cleanedDisplayName(_ raw: String) -> String? {
+        let value = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return value.isEmpty ? nil : value
+    }
+
+    func setDisplayName(_ raw: String) {
+        let next = Self.cleanedDisplayName(raw)
+        guard next != displayName else { return }
+        if let next { defaults.set(next, forKey: Self.displayNameKey) }
+        else { defaults.removeObject(forKey: Self.displayNameKey) }
+        displayName = next
     }
 
     func configure(_ raw: String) throws {

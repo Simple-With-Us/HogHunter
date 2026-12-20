@@ -45,7 +45,7 @@ From the same Administrator PowerShell, with `$snapshot` set as above:
 }
 ```
 
-Copy the **full** URL printed by Tailscale, including `/hoghunter/resources.json`. On the Mac, open Hog Hunter's Dashboard, select **Windows Resources**, paste the URL and click **Connect**. Do not post the private host name or URL publicly. The Mac uses normal TLS validation and does not accept redirects. If Windows goes offline or the snapshot stops updating, the last reading remains visible with its timestamp and a stale marker once it is three minutes old.
+Copy the **full** URL printed by Tailscale, including `/hoghunter/resources.json`. On the Mac, open Hog Hunter's Dashboard, select **Windows Resources**, paste the URL and click **Connect**. To use a custom name on the Dashboard and floating panel, open **Change Source**, edit **Display Name**, and click **Save**. Leave the name blank to show the Windows hostname. The name is stored only on that Mac, not on Windows. Do not post the private host name or URL publicly. The Mac uses normal TLS validation and does not accept redirects. If Windows goes offline or the snapshot stops updating, the last reading remains visible with its timestamp and a stale marker once it is three minutes old.
 
 If Windows Tailscale is not configured to run unattended, signing out or rebooting Windows may make the readings unreachable until someone signs back in. This setup does not change that Tailscale option.
 
