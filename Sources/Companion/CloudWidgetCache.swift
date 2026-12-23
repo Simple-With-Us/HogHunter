@@ -63,13 +63,13 @@ enum CloudWidgetCache {
         return hosts
     }
 
-    static func write(_ hosts: [CloudWidgetHost]) -> Bool {
+    static func write(_ hosts: [CloudWidgetHost], force: Bool = false) -> Bool {
         guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: suite) != nil,
               let defaults = UserDefaults(suiteName: suite) else { return false }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         guard let data = try? encoder.encode(hosts), data.count <= 16 * 1024 else { return false }
-        guard defaults.data(forKey: key) != data else { return false }
+        guard force || defaults.data(forKey: key) != data else { return false }
         defaults.set(data, forKey: key)
         return true
     }

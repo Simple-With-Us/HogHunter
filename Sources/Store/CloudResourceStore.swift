@@ -4,7 +4,18 @@ import WidgetKit
 
 @MainActor
 final class CloudResourceStore: ObservableObject {
-    static let shared = CloudResourceStore(publishWidgetUpdates: true)
+    struct WidgetSink {
+        var read: () -> [CloudWidgetHost]
+        var write: ([CloudWidgetHost], Bool) -> Bool
+        var reload: () -> Void
+
+        static let live = Self(read: CloudWidgetCache.read, write: CloudWidgetCache.write) {
+            WidgetCenter.shared.reloadTimelines(ofKind: CloudWidgetCache.singleKind)
+            WidgetCenter.shared.reloadTimelines(ofKind: CloudWidgetCache.groupKind)
+        }
+    }
+
+    static let shared = CloudResourceStore(widgetSink: .live)
     private static let settingsKey = "cloudResourceSources.v1"
     private static let migrationKey = "cloudResourceSources.didImportWindows.v1"
 
@@ -13,7 +24,7 @@ final class CloudResourceStore: ObservableObject {
     @Published private(set) var readings: [UUID: CloudResourceReading] = [:]
 
     private let defaults: UserDefaults
-    private let publishWidgetUpdates: Bool
+    private let widgetSink: WidgetSink?
     private var cachedCloudHosts: [UUID: CloudWidgetHost]
     private let fetch: (URL) async throws -> WindowsResourceSnapshot
     private var generation = UUID()
@@ -22,12 +33,12 @@ final class CloudResourceStore: ObservableObject {
     private var lastBuiltInWrite: Date?
     private var pollTask: Task<Void, Never>?
 
-    init(defaults: UserDefaults = .standard, publishWidgetUpdates: Bool = false,
+    init(defaults: UserDefaults = .standard, widgetSink: WidgetSink? = nil,
          fetch: @escaping (URL) async throws -> WindowsResourceSnapshot = WindowsResourceClient.fetch(endpoint:)) {
         self.defaults = defaults
         self.fetch = fetch
-        self.publishWidgetUpdates = publishWidgetUpdates
-        let cached = publishWidgetUpdates ? CloudWidgetCache.read() : []
+        self.widgetSink = widgetSink
+        let cached = widgetSink?.read() ?? []
         builtInHosts = cached.filter(\.isBuiltIn)
         cachedCloudHosts = cached.filter { !$0.isBuiltIn }.reduce(into: [:]) { $0[$1.id] = $1 }
         let saved = CloudResourceSource.read(defaults.data(forKey: Self.settingsKey))
@@ -52,17 +63,18 @@ final class CloudResourceStore: ObservableObject {
         sources = saved
     }
 
-    func setBuiltInHosts(_ hosts: [CloudWidgetHost]) {
-        let now = Date()
+    func setBuiltInHosts(_ hosts: [CloudWidgetHost], replacingConnection: Bool = false, now: Date = Date()) {
         let prior = builtInHosts
         let membershipChanged = prior.map(\.id) != hosts.map(\.id)
         let stateChanged = prior.map { $0.state(at: now) } != hosts.map { $0.state(at: now) }
-        let immediate = membershipChanged || stateChanged
-        guard prior != hosts else { return }
+        // Pairings use the same stable role IDs even when the machine changes.
+        // Replace the on-disk figures now, even if a recent poll used its budget.
+        let immediate = replacingConnection || membershipChanged || stateChanged
+        guard prior != hosts || replacingConnection else { return }
         builtInHosts = hosts
         if immediate || lastBuiltInWrite.map({ now.timeIntervalSince($0) >= 15 }) != false {
             lastBuiltInWrite = now
-            publishWidgets(forceReload: immediate)
+            publishWidgets(forceReload: immediate, rewriteUnchanged: replacingConnection, now: now)
         }
     }
 
@@ -105,7 +117,7 @@ final class CloudResourceStore: ObservableObject {
         let wasIdle = consumers.isEmpty
         consumers.insert(id)
         if wasIdle {
-            if publishWidgetUpdates, CloudWidgetCache.read().filter({ !$0.isBuiltIn }).map(\.id) != sources.map(\.id) {
+            if let widgetSink, widgetSink.read().filter({ !$0.isBuiltIn }).map(\.id) != sources.map(\.id) {
                 publishWidgets(forceReload: true)
             }
             restart()
@@ -162,9 +174,8 @@ final class CloudResourceStore: ObservableObject {
         if token == generation, !Task.isCancelled { publishWidgets(forceReload: false) }
     }
 
-    private func publishWidgets(forceReload: Bool) {
-        guard publishWidgetUpdates else { return }
-        let now = Date()
+    private func publishWidgets(forceReload: Bool, rewriteUnchanged: Bool = false, now: Date = Date()) {
+        guard let widgetSink else { return }
         let summaries = sources.map { source in
             let reading = readings[source.id] ?? CloudResourceReading()
             let sample = reading.sample
@@ -194,11 +205,10 @@ final class CloudResourceStore: ObservableObject {
                                    disk: disks.max(), state: state)
         }
         cachedCloudHosts = summaries.reduce(into: [:]) { $0[$1.id] = $1 }
-        guard CloudWidgetCache.write(builtInHosts + summaries),
+        guard widgetSink.write(builtInHosts + summaries, rewriteUnchanged),
               forceReload || lastWidgetReload.map({ now.timeIntervalSince($0) >= 300 }) != false else { return }
         lastWidgetReload = now
-        WidgetCenter.shared.reloadTimelines(ofKind: CloudWidgetCache.singleKind)
-        WidgetCenter.shared.reloadTimelines(ofKind: CloudWidgetCache.groupKind)
+        widgetSink.reload()
     }
 
     private func ratio(_ used: Int64, _ total: Int64) -> Int {

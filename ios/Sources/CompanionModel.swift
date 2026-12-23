@@ -1483,7 +1483,7 @@ final class CompanionModel {
     }
 
     private func clearWidgetData() {
-        CloudResourceStore.shared.setBuiltInHosts([])
+        CloudResourceStore.shared.setBuiltInHosts([], replacingConnection: true)
         guard let defaults = sharedWidgetDefaults(), removeWidgetData(from: defaults) else { return }
         WidgetCenter.shared.reloadTimelines(ofKind: "HogHunterWidgets")
     }
@@ -1497,7 +1497,10 @@ final class CompanionModel {
         // internals stay out of it.  The widget gets only the server's state,
         // reading times and CPU and memory percentages (`widgetCopy`).
         let widgetSnapshot = fetched.widgetCopy()
-        if !isDemoMode { CloudResourceStore.shared.setBuiltInHosts(CloudWidgetPairedAdapter.hosts(from: fetched)) }
+        if !isDemoMode {
+            CloudResourceStore.shared.setBuiltInHosts(CloudWidgetPairedAdapter.hosts(from: fetched),
+                                                      replacingConnection: replacingConnection)
+        }
         let data = try? CompanionJSON.encode(widgetSnapshot)
         guard let defaults = sharedWidgetDefaults() else { return }
         let removedOldData = replacingConnection && removeWidgetData(from: defaults)

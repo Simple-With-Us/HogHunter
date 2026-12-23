@@ -38,6 +38,39 @@ final class CloudWidgetTests: XCTestCase {
         XCTAssertEqual(CloudWidgetPairedAdapter.hosts(from: snapshot, now: now).map(\.id), [CloudWidgetHost.macRole])
     }
 
+    func testPairingReplacementWithIdenticalRolesWritesAndReloadsImmediately() throws {
+        let suite = "hh.widget-pairing.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var persisted: [CloudWidgetHost] = []
+        var reloads = 0
+        var rewrites = 0
+        let sink = CloudResourceStore.WidgetSink(read: { persisted }, write: { hosts, force in
+            guard force || hosts != persisted else { return false }
+            persisted = hosts
+            if force { rewrites += 1 }
+            return true
+        }, reload: { reloads += 1 })
+        let store = CloudResourceStore(defaults: defaults, widgetSink: sink)
+        let now = Date()
+        func hosts(at sample: Date, cpu: Int) -> [CloudWidgetHost] {
+            [CloudWidgetHost(id: CloudWidgetHost.macRole, name: "Paired Mac", sampledAt: sample,
+                             cpu: cpu, memory: 30, disk: 20, state: .current),
+             CloudWidgetHost(id: CloudWidgetHost.serverRole, name: "Paired Server", sampledAt: sample,
+                             cpu: cpu, memory: 20, disk: nil, state: .current)]
+        }
+        store.setBuiltInHosts(hosts(at: now, cpu: 12), now: now)
+        let next = now.addingTimeInterval(1)
+        let newPair = hosts(at: next, cpu: 84)
+        store.setBuiltInHosts(newPair, now: next)
+        XCTAssertEqual(persisted.map(\.cpu), [12, 12], "Ordinary updates obey the write budget")
+        XCTAssertEqual(reloads, 1)
+        store.setBuiltInHosts(newPair, replacingConnection: true, now: next)
+        XCTAssertEqual(persisted, newPair, "Replacing a pairing purges prior readings even within the budget")
+        XCTAssertEqual(reloads, 2)
+        XCTAssertEqual(rewrites, 1)
+    }
+
     func testRenderSingleAndMultiHostAtWidgetSizes() throws {
         try render(.systemSmall, size: CGSize(width: 160, height: 160), single: true, name: "cloud-widget-small")
         try render(.systemMedium, size: CGSize(width: 330, height: 160), single: true, name: "cloud-widget-single-medium")
