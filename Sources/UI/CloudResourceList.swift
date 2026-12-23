@@ -4,9 +4,9 @@ import SwiftUI
 @MainActor
 struct CloudResourceList: View {
     @ObservedObject var store: CloudResourceStore
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var id = UUID()
     @State private var editor: Editor?
+
+    private func percent(_ value: Int?) -> String { value.map { "\($0)%" } ?? "Unavailable" }
 
     private struct Editor: Identifiable {
         let id = UUID()
@@ -15,6 +15,18 @@ struct CloudResourceList: View {
 
     var body: some View {
         List {
+            if !store.builtInHosts.isEmpty {
+                ForEach(store.builtInHosts) { host in
+                    Section(host.name) {
+                        TimelineView(.periodic(from: .now, by: 15)) { context in
+                            LabeledContent("Status", value: host.state(at: context.date).label)
+                        }
+                        LabeledContent("CPU", value: percent(host.cpu))
+                        LabeledContent("Memory Used", value: percent(host.memory))
+                        if host.disk != nil { LabeledContent("Disk Used", value: percent(host.disk)) }
+                    }
+                }
+            }
             if store.sources.isEmpty {
                 Section {
                     Label("No Cloud Devices", systemImage: "server.rack")
@@ -44,19 +56,6 @@ struct CloudResourceList: View {
                     Button("Read Now", systemImage: "arrow.clockwise") { store.refresh() }
                 }
             }
-        }
-        .onAppear {
-            #if os(macOS)
-            store.start(id)
-            #else
-            if scenePhase == .active { store.start(id) }
-            #endif
-        }
-        .onDisappear { store.stop(id) }
-        .onChange(of: scenePhase) { _, phase in
-            #if os(iOS)
-            if phase == .active { store.start(id) } else { store.stop(id) }
-            #endif
         }
         .sheet(item: $editor) { editor in
             CloudResourceEditor(store: store, source: editor.source)

@@ -162,6 +162,7 @@ targets:
       - path: ios/Widgets/HogHunterWidgetViews.swift
       - path: Sources/Companion/CompanionSnapshot.swift
       - path: Sources/Companion/CloudWidgetCache.swift
+      - path: Sources/Companion/CloudWidgetPairedAdapter.swift
       - path: Sources/Network/WindowsResourceClient.swift
       - path: Sources/Network/WindowsResourceSnapshot.swift
       - path: Sources/Network/CloudResourceSource.swift

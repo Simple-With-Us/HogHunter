@@ -217,6 +217,7 @@ struct StatusChip: View {
 struct CompanionRootView: View {
     @Bindable var model: CompanionModel
     @State private var showingCloudResources = false
+    @State private var cloudConsumer = UUID()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -255,8 +256,14 @@ struct CompanionRootView: View {
                     }
                 }
         }
-        .onAppear { model.start() }
+        .onAppear {
+            model.start()
+            updateCloudPolling(scenePhase)
+        }
+        .onDisappear { CloudResourceStore.shared.stop(cloudConsumer) }
+        .onChange(of: model.isDemoMode) { _, _ in updateCloudPolling(scenePhase) }
         .onChange(of: scenePhase) { _, phase in
+            updateCloudPolling(phase)
             // Returning to the foreground re-polls at once, so the age on
             // screen is not the age when the app was last left.
             if phase == .active, case .live = model.phase {
@@ -277,6 +284,11 @@ struct CompanionRootView: View {
             RemoteConnectSheet(model: model)
                 .presentationDetents([.medium, .large])
         }
+    }
+
+    private func updateCloudPolling(_ phase: ScenePhase) {
+        if phase == .active, !model.isDemoMode { CloudResourceStore.shared.start(cloudConsumer) }
+        else { CloudResourceStore.shared.stop(cloudConsumer) }
     }
 
     private var remotePresented: Binding<Bool> {
@@ -304,7 +316,7 @@ struct CompanionRootView: View {
                     CloudResourceWidgetView(entry: .preview(.now, single: true), single: true, previewFamily: .systemMedium)
                         .padding(12).frame(width: 330, height: 160)
                         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))
-                    CloudResourceWidgetView(entry: .preview(.now, single: false), single: false, previewFamily: .systemLarge)
+                    CloudResourceWidgetView(entry: .preview(.now, single: false, overflow: true), single: false, previewFamily: .systemLarge)
                         .padding(12).frame(width: 330, height: 330)
                         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))
                 }

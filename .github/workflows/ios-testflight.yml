@@ -76,6 +76,7 @@ on:
       # not Sources/Companion/**.
       - 'Sources/Companion/CompanionSnapshot.swift'
       - 'Sources/Companion/CloudWidgetCache.swift'
+      - 'Sources/Companion/CloudWidgetPairedAdapter.swift'
       - 'CloudWidgets/CloudResourceWidgets.swift'
       - 'Sources/Network/WindowsResourceClient.swift'
       - 'Sources/Network/WindowsResourceSnapshot.swift'
@@ -201,6 +202,7 @@ jobs:
             --path-prefix 'project.yml' \
             --path-prefix 'Sources/Companion/CompanionSnapshot.swift' \
             --path-prefix 'Sources/Companion/CloudWidgetCache.swift' \
+            --path-prefix 'Sources/Companion/CloudWidgetPairedAdapter.swift' \
             --path-prefix 'CloudWidgets/CloudResourceWidgets.swift' \
             --path-prefix 'Sources/Network/WindowsResourceClient.swift' \
             --path-prefix 'Sources/Network/WindowsResourceSnapshot.swift' \
@@ -330,6 +332,7 @@ jobs:
             --path-prefix 'project.yml' \
             --path-prefix 'Sources/Companion/CompanionSnapshot.swift' \
             --path-prefix 'Sources/Companion/CloudWidgetCache.swift' \
+            --path-prefix 'Sources/Companion/CloudWidgetPairedAdapter.swift' \
             --path-prefix 'CloudWidgets/CloudResourceWidgets.swift' \
             --path-prefix 'Sources/Network/WindowsResourceClient.swift' \
             --path-prefix 'Sources/Network/WindowsResourceSnapshot.swift' \

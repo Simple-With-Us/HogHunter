@@ -23,12 +23,29 @@ struct CloudWidgetHost: Codable, Equatable, Identifiable {
     let memory: Int?
     let disk: Int?
     let state: State
+    var validUntil: Date?
+
+    // These are stable roles, not hostnames or pairing identifiers. The phone
+    // clears the old readings on forget, rejection or replacement.
+    static let macRole = UUID(uuidString: "00000000-0000-4000-8000-000000000001")!
+    static let serverRole = UUID(uuidString: "00000000-0000-4000-8000-000000000002")!
+    var isBuiltIn: Bool { id == Self.macRole || id == Self.serverRole }
+
+    static func percentage(_ value: Double?) -> Int? {
+        guard let value, value.isFinite, value >= 0 else { return nil }
+        return Int(min(value, 100).rounded())
+    }
 
     static let staleAfter: TimeInterval = 180
 
+    var freshnessDeadline: Date? {
+        guard state == .current else { return nil }
+        return validUntil ?? sampledAt?.addingTimeInterval(Self.staleAfter)
+    }
+
     func state(at date: Date) -> State {
-        guard state == .current, let sampledAt else { return state }
-        return date.timeIntervalSince(sampledAt) >= Self.staleAfter ? .stale : .current
+        guard state == .current else { return state }
+        return freshnessDeadline.map { date >= $0 ? .stale : .current } ?? .stale
     }
 }
 

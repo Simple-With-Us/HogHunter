@@ -13,7 +13,8 @@ Do not use Tailscale Funnel. The tailnet administrator controls which peers can
 read the route. An HTTPS URL alone does not prove that a route is private.
 Hog Hunter does not change the tailnet, copy Mac credentials to iPhone, or enable
 access to a management server. Reads use normal TLS, GET only, no redirects, a
-64 KiB payload limit, and run while the Cloud Resources list is open. A device's
+64 KiB payload limit. Reads run while Hog Hunter is running on the Mac and
+while the iPhone app is in the foreground. A device's
 last reading remains visibly labeled with its age if a later read fails.
 
 ## Linux snapshot producer
@@ -30,12 +31,14 @@ access to the one snapshot. Never serve its entire directory or root status file
 
 ## Widgets (HH-294)
 
-On both platforms, Cloud Device is available in small, medium, and large;
-choose one device in Edit Widget. Cloud Devices is available in medium and
-large. It shows all configured cloud devices or a chosen subset. If the widget
-fills up, it shows the remaining count. Tap to open Cloud Resources. The widgets
-show the app's last readings, with freshness and age. An open Cloud Resources
-list fetches new samples; WidgetKit does not contact a cloud device on its own.
+On both platforms, Host is available in small, medium, and large; choose one
+host in Edit Widget. Hosts is available in medium and large. Choose all hosts
+or a subset: the local or paired Mac, the configured server where already
+permitted, and configured cloud devices. Medium shows up to two hosts with
+metrics, and large shows up to six. The widget labels the visible count when
+hosts are left out. Tap to see the full list in Cloud Resources. Widgets show
+the app's last readings, with freshness and age. Opening the iPhone app can
+refresh the cache; WidgetKit does not contact cloud devices on its own.
 The shared container holds only IDs, short display names, percentages, sample
 times, and status. The existing iPhone Mac/Server widget is unchanged.
 

@@ -3,7 +3,7 @@ import SwiftUI
 import WidgetKit
 
 struct CloudWidgetDevice: AppEntity {
-    static var typeDisplayRepresentation: TypeDisplayRepresentation { "Cloud Device" }
+    static var typeDisplayRepresentation: TypeDisplayRepresentation { "Host" }
     static var defaultQuery: CloudWidgetDeviceQuery { CloudWidgetDeviceQuery() }
 
     let id: String
@@ -26,7 +26,7 @@ struct CloudWidgetDeviceQuery: EntityQuery {
 }
 
 struct SelectCloudHost: WidgetConfigurationIntent {
-    static var title: LocalizedStringResource { "Cloud Device" }
+    static var title: LocalizedStringResource { "Host" }
     @Parameter(title: "Device") var device: CloudWidgetDevice?
 }
 
@@ -34,12 +34,12 @@ enum CloudGroupMode: String, AppEnum {
     case all, selected
     static var typeDisplayRepresentation: TypeDisplayRepresentation { "Devices" }
     static var caseDisplayRepresentations: [CloudGroupMode: DisplayRepresentation] {
-        [.all: "All Cloud Devices", .selected: "Selected Cloud Devices"]
+        [.all: "All Hosts", .selected: "Selected Hosts"]
     }
 }
 
 struct SelectCloudGroup: WidgetConfigurationIntent {
-    static var title: LocalizedStringResource { "Cloud Devices" }
+    static var title: LocalizedStringResource { "Hosts" }
     @Parameter(title: "Show", default: .all) var mode: CloudGroupMode
     @Parameter(title: "Selected Devices") var devices: [CloudWidgetDevice]?
 }
@@ -49,19 +49,24 @@ struct CloudWidgetEntry: TimelineEntry {
     let hosts: [CloudWidgetHost]
     let emptyTitle: String
 
-    static func preview(_ date: Date, single: Bool) -> Self {
-        let devices = [CloudWidgetHost(id: UUID(), name: "Windows", sampledAt: date,
-                                       cpu: 28, memory: 61, disk: 44, state: .current),
-                       CloudWidgetHost(id: UUID(), name: "Linux", sampledAt: date,
-                                       cpu: 12, memory: 42, disk: 66, state: .current)]
-        return Self(date: date, hosts: single ? Array(devices.prefix(1)) : devices, emptyTitle: "No Cloud Devices")
+    static func preview(_ date: Date, single: Bool, overflow: Bool = false) -> Self {
+        func host(_ id: UUID, _ name: String, _ cpu: Int, _ memory: Int, _ disk: Int,
+                  _ state: CloudWidgetHost.State = .current) -> CloudWidgetHost {
+            CloudWidgetHost(id: id, name: name, sampledAt: date, cpu: cpu, memory: memory, disk: disk, state: state)
+        }
+        var devices = [host(CloudWidgetHost.macRole, "Mac", 20, 54, 63),
+                       host(CloudWidgetHost.serverRole, "Server", 32, 44, 38, .stale),
+                       host(UUID(), "Windows", 28, 61, 44), host(UUID(), "Linux", 12, 42, 66)]
+        if overflow {
+            devices += (5...8).map { host(UUID(), "Device \($0)", $0, 24, 30) }
+        }
+        return Self(date: date, hosts: single ? Array(devices.prefix(1)) : devices, emptyTitle: "No Hosts")
     }
 
     var timeline: Timeline<Self> {
         let deadlines = Set(hosts.compactMap { host -> Date? in
-            guard host.state == .current, let sample = host.sampledAt else { return nil }
-            let deadline = sample.addingTimeInterval(CloudWidgetHost.staleAfter)
-            return deadline > date ? deadline : nil
+            guard let deadline = host.freshnessDeadline, deadline > date else { return nil }
+            return deadline
         })
         let updates = deadlines.sorted().map { Self(date: $0, hosts: hosts, emptyTitle: emptyTitle) }
         return Timeline(entries: [self] + updates, policy: .after(date.addingTimeInterval(300)))
@@ -79,9 +84,9 @@ struct CloudSingleProvider: AppIntentTimelineProvider {
     private func entry(_ configuration: SelectCloudHost) -> CloudWidgetEntry {
         let hosts = CloudWidgetCache.read()
         guard let selected = configuration.device else {
-            return CloudWidgetEntry(date: .now, hosts: [], emptyTitle: hosts.isEmpty ? "No Cloud Devices" : "Choose a Device")
+            return CloudWidgetEntry(date: .now, hosts: [], emptyTitle: hosts.isEmpty ? "No Hosts" : "Choose a Host")
         }
-        return CloudWidgetEntry(date: .now, hosts: hosts.filter { $0.id.uuidString == selected.id }, emptyTitle: "Device Not Found")
+        return CloudWidgetEntry(date: .now, hosts: hosts.filter { $0.id.uuidString == selected.id }, emptyTitle: "Host Not Found")
     }
 }
 
@@ -98,9 +103,9 @@ struct CloudGroupProvider: AppIntentTimelineProvider {
         if configuration.mode == .selected {
             let selected = Set((configuration.devices ?? []).map(\.id))
             return CloudWidgetEntry(date: .now, hosts: hosts.filter { selected.contains($0.id.uuidString) },
-                                    emptyTitle: selected.isEmpty ? "Choose Devices" : "Devices Not Found")
+                                    emptyTitle: selected.isEmpty ? "Choose Hosts" : "Hosts Not Found")
         }
-        return CloudWidgetEntry(date: .now, hosts: hosts, emptyTitle: "No Cloud Devices")
+        return CloudWidgetEntry(date: .now, hosts: hosts, emptyTitle: "No Hosts")
     }
 }
 
@@ -111,8 +116,8 @@ struct CloudSingleWidget: Widget {
             CloudResourceWidgetView(entry: entry, single: true)
                 .containerBackground(.fill.tertiary, for: .widget)
         }
-        .configurationDisplayName("Cloud Device")
-        .description("See the last reading from one Windows or Linux device.")
+        .configurationDisplayName("Host")
+        .description("See the last reading from one Mac, server, or cloud machine.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }
@@ -124,8 +129,8 @@ struct CloudGroupWidget: Widget {
             CloudResourceWidgetView(entry: entry, single: false)
                 .containerBackground(.fill.tertiary, for: .widget)
         }
-        .configurationDisplayName("Cloud Devices")
-        .description("See the last readings for all or selected cloud devices.")
+        .configurationDisplayName("Hosts")
+        .description("See the last readings for all or selected hosts that fit. Tap for the full list.")
         .supportedFamilies([.systemMedium, .systemLarge])
     }
 }
@@ -137,23 +142,23 @@ struct CloudResourceWidgetView: View {
     var previewFamily: WidgetFamily?
 
     private var family: WidgetFamily { previewFamily ?? actualFamily }
-    private var capacity: Int { single ? 1 : family == .systemLarge ? 4 : 2 }
+    private var capacity: Int { single ? 1 : family == .systemLarge ? 6 : 2 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if entry.hosts.isEmpty {
                 Label(entry.emptyTitle, systemImage: "server.rack")
                     .font(.headline)
-                Text("Open Hog Hunter for Cloud Resources.").font(.caption).foregroundStyle(.secondary)
+                Text("Open Hog Hunter for the full host list.").font(.caption).foregroundStyle(.secondary)
             } else {
                 if !single {
-                    Label("Cloud Devices", systemImage: "server.rack").font(.caption.weight(.semibold))
+                    Label("Hosts", systemImage: "server.rack").font(.caption.weight(.semibold))
                 }
                 ForEach(entry.hosts.prefix(capacity)) { host in
                     if single { singleHost(host) } else { groupRow(host) }
                 }
                 if entry.hosts.count > capacity {
-                    Text("+\(entry.hosts.count - capacity) more").font(.caption2).foregroundStyle(.secondary)
+                    Text("\(capacity) of \(entry.hosts.count) shown · Tap for all").font(.caption2).foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 0)

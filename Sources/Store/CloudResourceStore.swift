@@ -9,14 +9,17 @@ final class CloudResourceStore: ObservableObject {
     private static let migrationKey = "cloudResourceSources.didImportWindows.v1"
 
     @Published private(set) var sources: [CloudResourceSource]
+    @Published private(set) var builtInHosts: [CloudWidgetHost]
     @Published private(set) var readings: [UUID: CloudResourceReading] = [:]
 
     private let defaults: UserDefaults
     private let publishWidgetUpdates: Bool
+    private var cachedCloudHosts: [UUID: CloudWidgetHost]
     private let fetch: (URL) async throws -> WindowsResourceSnapshot
     private var generation = UUID()
     private var consumers: Set<UUID> = []
     private var lastWidgetReload: Date?
+    private var lastBuiltInWrite: Date?
     private var pollTask: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard, publishWidgetUpdates: Bool = false,
@@ -24,6 +27,9 @@ final class CloudResourceStore: ObservableObject {
         self.defaults = defaults
         self.fetch = fetch
         self.publishWidgetUpdates = publishWidgetUpdates
+        let cached = publishWidgetUpdates ? CloudWidgetCache.read() : []
+        builtInHosts = cached.filter(\.isBuiltIn)
+        cachedCloudHosts = cached.filter { !$0.isBuiltIn }.reduce(into: [:]) { $0[$1.id] = $1 }
         let saved = CloudResourceSource.read(defaults.data(forKey: Self.settingsKey))
         #if os(macOS)
         if !defaults.bool(forKey: Self.migrationKey),
@@ -44,6 +50,20 @@ final class CloudResourceStore: ObservableObject {
         }
         #endif
         sources = saved
+    }
+
+    func setBuiltInHosts(_ hosts: [CloudWidgetHost]) {
+        let now = Date()
+        let prior = builtInHosts
+        let membershipChanged = prior.map(\.id) != hosts.map(\.id)
+        let stateChanged = prior.map { $0.state(at: now) } != hosts.map { $0.state(at: now) }
+        let immediate = membershipChanged || stateChanged
+        guard prior != hosts else { return }
+        builtInHosts = hosts
+        if immediate || lastBuiltInWrite.map({ now.timeIntervalSince($0) >= 15 }) != false {
+            lastBuiltInWrite = now
+            publishWidgets(forceReload: immediate)
+        }
     }
 
     func save(_ source: CloudResourceSource) throws {
@@ -70,11 +90,13 @@ final class CloudResourceStore: ObservableObject {
         let previous = sources
         sources = updated
         // Do not label a prior read as a reading from its replacement host.
-        readings = readings.filter { id, _ in
-            guard let old = previous.first(where: { $0.id == id }),
-                  let new = updated.first(where: { $0.id == id }) else { return false }
-            return old.endpoint == new.endpoint && old.platform == new.platform
-        }
+        let reusableIDs = Set(updated.compactMap { new -> UUID? in
+            guard let old = previous.first(where: { $0.id == new.id }),
+                  old.endpointID == new.endpointID && old.platform == new.platform else { return nil }
+            return new.id
+        })
+        readings = readings.filter { reusableIDs.contains($0.key) }
+        cachedCloudHosts = cachedCloudHosts.filter { reusableIDs.contains($0.key) }
         publishWidgets(forceReload: true)
         restart()
     }
@@ -83,7 +105,7 @@ final class CloudResourceStore: ObservableObject {
         let wasIdle = consumers.isEmpty
         consumers.insert(id)
         if wasIdle {
-            if publishWidgetUpdates, CloudWidgetCache.read().map(\.id) != sources.map(\.id) {
+            if publishWidgetUpdates, CloudWidgetCache.read().filter({ !$0.isBuiltIn }).map(\.id) != sources.map(\.id) {
                 publishWidgets(forceReload: true)
             }
             restart()
@@ -146,6 +168,17 @@ final class CloudResourceStore: ObservableObject {
         let summaries = sources.map { source in
             let reading = readings[source.id] ?? CloudResourceReading()
             let sample = reading.sample
+            if sample == nil, let cached = cachedCloudHosts[source.id] {
+                let state: CloudWidgetHost.State
+                switch reading.failure {
+                case .offline: state = .offline
+                case .unsupported: state = .unsupported
+                default: state = cached.state(at: now)
+                }
+                return CloudWidgetHost(id: source.id, name: source.name, sampledAt: cached.sampledAt,
+                                       cpu: cached.cpu, memory: cached.memory, disk: cached.disk,
+                                       state: state, validUntil: cached.validUntil)
+            }
             let state: CloudWidgetHost.State
             switch reading.status(at: now) {
             case .waiting: state = .waiting
@@ -160,7 +193,8 @@ final class CloudResourceStore: ObservableObject {
                                    memory: sample.map { ratio($0.memory.usedBytes, $0.memory.totalBytes) },
                                    disk: disks.max(), state: state)
         }
-        guard CloudWidgetCache.write(summaries),
+        cachedCloudHosts = summaries.reduce(into: [:]) { $0[$1.id] = $1 }
+        guard CloudWidgetCache.write(builtInHosts + summaries),
               forceReload || lastWidgetReload.map({ now.timeIntervalSince($0) >= 300 }) != false else { return }
         lastWidgetReload = now
         WidgetCenter.shared.reloadTimelines(ofKind: CloudWidgetCache.singleKind)
