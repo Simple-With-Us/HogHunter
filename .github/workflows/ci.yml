@@ -170,6 +170,12 @@ jobs:
       - name: Require Windows resource renders
         run: test -s "$HOGHUNTER_RENDER_DIR/windows-resources-dashboard.png" && test -s "$HOGHUNTER_RENDER_DIR/windows-resources-float-stale.png"
 
+      - name: Require cloud widget renders
+        run: |
+          for layout in small single-medium all-large; do
+            test -s "$HOGHUNTER_RENDER_DIR/cloud-widget-$layout.png" || exit 1
+          done
+
       - name: Build iOS companion
         run: |
           xcodebuild -scheme HogHunterIOS -destination 'generic/platform=iOS Simulator' -derivedDataPath build-ios build \

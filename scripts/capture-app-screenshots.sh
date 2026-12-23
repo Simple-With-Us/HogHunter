@@ -89,6 +89,7 @@ EXTRA_SCREENS = [
     ("widget-server", ["-HogHunterWidgetPreview", "-HogHunterWidgetServer"]),
     ("widget-mac", ["-HogHunterWidgetPreview", "-HogHunterWidgetMac"]),
     ("widget-large", ["-HogHunterWidgetPreview", "-HogHunterWidgetLarge"]),
+    ("cloud-widgets", ["-HogHunterCloudWidgetPreview"]),
 ]
 
 
