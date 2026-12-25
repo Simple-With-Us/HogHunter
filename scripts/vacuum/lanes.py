@@ -75,6 +75,8 @@ NEVER_TOUCH_UNDER_HOME = (
 # head equals HEAD, because GitHub holds the commits.  That says the work can be recovered, not that anyone is
 # done with it, so such a lane is held and reported, never retired (HH-249, decided Dec 2, 2026; HH-298).
 MERGED_EVIDENCE_STATES = frozenset({"MERGED"})
+# Ends the reason for a lane only the owner can decide about.  Every run names those lanes (janitor._held_note).
+HELD_FOR_OWNER = "held for the owner to decide"
 # The only ignored folders the dependency step may delete, and ignored folders that never block removal.
 # A safety invariant, not a tunable: widening it is a code change, never a config value.
 REGENERABLE_NAMES = frozenset(
@@ -1057,7 +1059,8 @@ def report_gate_retire(co: dict, report: LaneReport, ctx: LaneContext) -> str:
     if co.get("safety") != "SAFE-TO-REMOVE":
         return f"safety is {co.get('safety')!r}"
     if co.get("pr_state") == "CLOSED":
-        return f"PR #{co.get('pr_number')} was closed without merging; held for the owner to decide"
+        pr = f"PR #{co['pr_number']}" if co.get("pr_number") else "the PR"
+        return f"{pr} was closed without merging; {HELD_FOR_OWNER}"
     if co.get("pr_state") not in MERGED_EVIDENCE_STATES:
         return f"no merged-PR evidence (PR state {co.get('pr_state')!r})"
     floor = ctx.settings.retire_min_days

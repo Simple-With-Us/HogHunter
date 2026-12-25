@@ -86,6 +86,7 @@ FAKE_HOME = isolate_process_environment()
 
 from vacuum import alerts  # noqa: E402
 from vacuum import budget  # noqa: E402
+from vacuum import janitor  # noqa: E402
 from vacuum import lanes  # noqa: E402
 from vacuum.config import default_keep_worktree_regex, load_config, step_enabled, steps_for_trigger  # noqa: E402
 from vacuum.engine import VacuumEngine  # noqa: E402
@@ -1320,6 +1321,7 @@ class TestRecheck(unittest.TestCase):
             ({"pr_state": "BEYOND-MERGED"}, "no merged-PR evidence"),
             # Everything else about the row passes, as the doctor lists it:  exact head, clean, old, idle.
             ({"pr_state": "CLOSED"}, "PR #7 was closed without merging; held for the owner"),
+            ({"pr_state": "CLOSED", "pr_number": None}, "the PR was closed without merging; held for the owner"),
             ({"idle_days": 1.0}, "idle_days"),
             ({"lane_age_days": 1.0}, "lane_age_days"),
             ({"idle_days": None}, "idle_days"),
@@ -1481,6 +1483,28 @@ class TestRetire(unittest.TestCase):
         self.assertEqual([r["path"] for r in plan.refused], [str(bad)])
         self.assertTrue(good.exists() and bad.exists())
         self.assertEqual(json.loads(json.dumps(plan.as_dict()))["candidates"][0]["path"], str(good))
+
+    def test_every_run_names_the_lanes_held_for_the_owner(self) -> None:
+        closed = self.sb.lane("claude-closed")
+        held = f"{closed}: PR #7 was closed without merging; held for the owner to decide"
+        rows = [self.sb.row(closed, pr_state="CLOSED")]
+        outcome, _ = self.retire(rows)
+        self.assertEqual((outcome.retired, outcome.detail), (0, f"no lanes eligible (1 refused); {held}"))
+        merged = self.sb.lane("claude-merged")
+        outcome, _ = self.retire(rows + [self.sb.row(merged)])
+        self.assertEqual(outcome.retired, 1, outcome.detail)
+        self.assertTrue(outcome.detail.startswith(f"retired {merged}"), outcome.detail)
+        self.assertTrue(outcome.detail.endswith(held), outcome.detail)
+        self.assertTrue(closed.exists())
+
+    def test_held_lanes_past_the_third_are_counted_and_other_refusals_are_not_named(self) -> None:
+        refused = [{"path": f"/lanes/{i}", "reason": f"PR #{i} was closed without merging; {lanes.HELD_FOR_OWNER}"} for i in range(5)]
+        note = janitor._held_note(refused + [{"path": "/lanes/other", "reason": "a process is using it"}])
+        self.assertTrue(note.endswith("; and 2 more"), note)
+        self.assertIn("/lanes/2: PR #2", note)
+        self.assertNotIn("/lanes/3", note)
+        self.assertNotIn("other", note)
+        self.assertEqual(janitor._held_note([{"path": "/lanes/other", "reason": "a process is using it"}]), "")
 
     def test_failed_removal_is_logged_and_the_run_carries_on(self) -> None:
         first = self.sb.lane("claude-first")
