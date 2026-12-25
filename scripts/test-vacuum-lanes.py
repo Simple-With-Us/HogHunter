@@ -1058,10 +1058,11 @@ class TestRecheck(unittest.TestCase):
         self.assert_blocked(self.removable([row]), "unpushed commits: 1 on a detached HEAD")
 
     def test_unpushed_commit_without_merged_evidence_blocks(self) -> None:
-        # The report gate already demands MERGED or CLOSED; the live rule refuses on its own as well.
+        # The report gate already demands MERGED; the live rule refuses on its own as well.
         self.sb.commit(self.lane)
-        why = lanes.recheck_for_removal(str(self.lane), self.sb.row(self.lane, pr_state="OPEN"), self.sb.ctx())[1]
-        self.assertEqual(why, "unpushed commits: 1")
+        for state in ("OPEN", "CLOSED"):
+            why = lanes.recheck_for_removal(str(self.lane), self.sb.row(self.lane, pr_state=state), self.sb.ctx())[1]
+            self.assertEqual(why, "unpushed commits: 1", state)
 
     def test_unpushed_commits_on_the_reported_branch_are_accepted_with_a_note(self) -> None:
         # A squash-merged lane whose remote branch was pruned: the doctor's MERGED PR covers this head.
@@ -1317,6 +1318,8 @@ class TestRecheck(unittest.TestCase):
             ({"pr_state": "OPEN"}, "no merged-PR evidence"),
             ({"pr_state": "NONE"}, "no merged-PR evidence"),
             ({"pr_state": "BEYOND-MERGED"}, "no merged-PR evidence"),
+            # Everything else about the row passes, as the doctor lists it:  exact head, clean, old, idle.
+            ({"pr_state": "CLOSED"}, "PR #7 was closed without merging; held for the owner"),
             ({"idle_days": 1.0}, "idle_days"),
             ({"lane_age_days": 1.0}, "lane_age_days"),
             ({"idle_days": None}, "idle_days"),
