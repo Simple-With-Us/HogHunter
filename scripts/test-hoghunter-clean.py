@@ -5763,6 +5763,26 @@ def test_tree_content_refusal_does_not_spend_its_budget_inside_git(hh):
                 "30 unjudged .git entries must not exhaust a cap of 10"
 
 
+def test_tree_content_refusal_keeps_a_tree_whose_git_folder_cannot_be_read(hh):
+    """Not judged is not the same as not looked at: what could not be read is
+    not known to be ours to delete (review of PR 502)."""
+    with fake_home(hh) as home:
+        tree = home / "tree"
+        shut = tree / ".git" / "objects"
+        shut.mkdir(parents=True)
+        real = os.scandir
+
+        def scandir(path):
+            if str(path) == str(shut):
+                raise PermissionError(13, "Permission denied")
+            return real(path)
+
+        assert hh.tree_content_refusal(tree, lambda *a: None) is None, "the control"
+        with mock.patch.object(hh.os, "scandir", side_effect=scandir):
+            why = hh.tree_content_refusal(tree, lambda *a: None)
+        assert why == "could not read a folder inside it (PermissionError)", why
+
+
 def test_hh302_the_low_space_rule_and_this_one_agree_on_a_spent_test_build(hh):
     """At 30 GB free xcode-scratch offers the same build's intermediates.  The
     whole build goes first, and what is then missing is no failure."""

@@ -4093,7 +4093,11 @@ def tree_content_refusal(tree: Path, entry_refusal: Callable[[str, str, str, boo
                 listing = list(entries)
         except OSError as exc:
             return f"could not read a folder inside it ({type(exc).__name__})"
-        count += len(listing)
+        # A .git subtree is walked so that an unreadable folder in it keeps the
+        # tree, but its entries are not judged here, so they are not charged
+        # against the cap the rest of the tree needs; the clock still bounds it.
+        if owned_on_device is not None or ".git" not in folder_rel.split("/"):
+            count += len(listing)
         if count > _MAX_WALK_ENTRIES:
             return f"too many entries to inspect (over {_MAX_WALK_ENTRIES})"
         if time.monotonic() > deadline:
@@ -4131,12 +4135,7 @@ def tree_content_refusal(tree: Path, entry_refusal: Callable[[str, str, str, boo
                     reason = entry_refusal(entry.path, rel, entry.name, is_dir)
                     if reason:
                         return reason
-            if is_dir and not (owned_on_device is None and entry.name == ".git"):
-                # A .git subtree is never judged here (child_judge is False for
-                # it and repository_refusal rules on the repository itself), so
-                # walking every object in it only spends the entry budget.
-                # The owned_on_device mode still walks it: that mode's own
-                # per-entry ownership and link checks are the point there.
+            if is_dir:
                 stack.append((entry.path, rel, child_judge))
     return None
 
