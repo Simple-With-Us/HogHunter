@@ -713,8 +713,8 @@ final class CompanionAppStorageTests: XCTestCase {
             walks.withLock { $0 += 1 }
             return [Self.usage("com.example.big", hiddenBytes: 900), Self.usage("com.example.small", hiddenBytes: 100)]
         }
-        let refresh = { CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: { [] }, now: $0) }
-        let served = { CompanionSnapshotBuilder.noteSnapshotServed(now: $0) }
+        let refresh: (Date) -> Void = { CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: { [] }, now: $0) }
+        let served: (Date) -> Void = { CompanionSnapshotBuilder.noteSnapshotServed(now: $0) }
         let t0 = Date()
 
         // The old launch walk and the old timer: sharing alone used to walk here.
