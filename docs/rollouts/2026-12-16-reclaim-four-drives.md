@@ -52,10 +52,23 @@ What changed:
 
 The step that runs this rule, `hoghunter_reclaim`, belongs to the `full` cadence, every four hours, and the rule is safe tier, so it applies in either band.  The first full run after this lands is the proof on the Mac.
 
+## The Step Reports The Setting's Folder (2026-12-24)
+
+Jet read the first full run on the new code (Dec 17) and asked why the older step could still clear a child the `xcode-artifacts` rule refuses.  It could.  From #485 `_xcode_derived_data_path` took the setting's folder, and the step's only gates are age, the keep marker, the link check and the build check; the order #486 gave the run puts reclaim first, but it makes the second step ask nothing of the first.  So the step reports that folder and clears none of it (`_report_idle_children`): its reason counts the project folders idle 90 minutes and names the Hog Hunter disk reclaim step, and the setting's folder is the `xcode-artifacts` rule's alone.  The same answer is given when that folder's path is typed in Settings > Maintenance (`_same_folder`), because typing it is how the deleting would have come back.  The default folder and any other typed path keep the step's older behavior.
+
+## The Rows The Cleaner Lists (2026-12-19)
+
+The on-demand half was written in the lane and left uncommitted when the Z Code chat that wrote it ran out of context.  OpenCode took it, with review fixes (a type error in the volume refusal, cached resource values in the idle check, `/private/var` paths, hyphenated project names), and landed it as #491 (`f9e9a43`), which closed HH-285.  The salvage branch that PR's description names holds the lane's base commit and not these files, so this is the record of what they do; the mechanism is in § Automatic Disk Clean — Detail of `docs/agent-notes-detail.md`.
+
+- **Off-volume DerivedData.**  The Disk Cleaner lists, unticked and row by row, each project folder and shared cache in the folder Xcode's setting names and each root staged under `/Volumes/External/mm-dd`.  A row appears only for what is positively Xcode's, and the clean asks every question again.  A row on another drive says that the safety snapshot does not cover it and that it goes to that drive's own Trash.
+- **Z Code's model-io logs.**  Each `model-io-*.jsonl` under `~/.zcode/cli/rollout` or `~/.zcode/cli/debug` that has been idle an hour is an AI & Agent Junk row, unticked; the clean asks the idle time again.
+- **The phone** lists both kinds under its existing cleaner opt-in, also unticked.  No route or opt-in changed.
+
 ## Known Limits
 
 - When `hoghunter_reclaim` uses its full 600 s, about 180 s remain for the lane steps.  Retirement then has 90 s and the doctor 45 s, so on a calm Mac the doctor is cut off and the steps run on the cached report.  The cache is refreshed by janitor runs, where retirement starts with nearly the whole budget.  The reclaim step's order and rule are unchanged on purpose.
-- The server's `maintain.py` still lists merged lanes rather than retiring them; that is a separate change with its own issue.
+- The Vacuum's older `xcode_derived_data` step still clears by age in the default DerivedData folder and in any other path typed in Settings > Maintenance.  Only the folder Xcode's setting names is reported there, and `_derived_data_dir_problem` keeps each folder the step may clear to a real DerivedData folder that is not the home folder or one of its parents.
+- The server's `maintain.py` still lists merged lanes rather than retiring them; that is a separate change with its own issue (HH-286).
 - `~/.zcode/cli/log`, `~/.zcode/cli/db` and the rest of `~/.zcode` are not touched.  Only the two folders above are read, and only for the recorder's file names.
 
 ## Verification
@@ -86,8 +99,8 @@ The Maintain runtime activated `db700d1` at 7:59 PM Central, three minutes after
 
 ## Still To Come
 
-- The engine does not read `/Volumes/External/mm-dd`: its roots are seats' work folders holding repositories, outside the home volume by design (HH-261 and the Dec 11 record), so the 52 GiB it held needed a person.  Reading that volume for them is an owner decision; the on-demand Disk Cleaner can offer them sooner.
-- The on-demand Disk Cleaner lists the model-io logs, that staged build output and the DerivedData in Xcode's setting folder only once the Swift scanner knows them.
+- The engine does not read `/Volumes/External/mm-dd`: its roots are seats' work folders holding repositories, outside the home volume by design (HH-261 and the Dec 11 record), so the 52 GiB it held needed a person.  Reading that volume for them is an owner decision; the on-demand Disk Cleaner has offered them since #491 (The Rows The Cleaner Lists), row by row and unticked, and the rules still do not read them.
+- The on-demand Disk Cleaner lists the model-io logs, that staged build output and the DerivedData in Xcode's setting folder only once the Swift scanner knows them.  Done in #491 on 2026-12-19: see The Rows The Cleaner Lists.
 - The server's merged lanes need a retirement strategy that runs on its own.
 - Left for the owner to decide, because both are in use or are not regenerable by a rule: the 8.27 GB `localhost/botfleet/cua-local-vm:driver-0.20.0-v8` image on the server, and 3.6 GB of scratch under the server's `/tmp`.
 - On the Mac, for the owner: the video working copies (`vc-901`, `vc-902`, about 99 GiB) are byte-identical to their Photos library originals, 446 files of 446 compared on Dec 16, so they hold nothing the library does not; whether the conversion job that made them still needs them is the owner's call, and no rule names them because they are not caches.  Six `mm-dd` roots were kept because their `.git/index` had just been rewritten; they are eligible a day later.
