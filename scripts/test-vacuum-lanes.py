@@ -86,11 +86,13 @@ FAKE_HOME = isolate_process_environment()
 
 from vacuum import alerts  # noqa: E402
 from vacuum import budget  # noqa: E402
+from vacuum import janitor  # noqa: E402
 from vacuum import lanes  # noqa: E402
 from vacuum.config import default_keep_worktree_regex, load_config, step_enabled, steps_for_trigger  # noqa: E402
 from vacuum.engine import VacuumEngine  # noqa: E402
 from vacuum.janitor import apply_retire_worktrees, plan_retire_worktrees, retire_worktrees  # noqa: E402
 from vacuum.models import RunRecord, StepResult, StepStatus, TriggerKind  # noqa: E402
+from vacuum.store import VacuumStore  # noqa: E402
 from vacuum import budget as _vacuum_budget  # noqa: E402
 
 # The lane check asks ps once per process whether the host already has stuck lsof
@@ -1320,6 +1322,7 @@ class TestRecheck(unittest.TestCase):
             ({"pr_state": "BEYOND-MERGED"}, "no merged-PR evidence"),
             # Everything else about the row passes, as the doctor lists it:  exact head, clean, old, idle.
             ({"pr_state": "CLOSED"}, "PR #7 was closed without merging; held for the owner"),
+            ({"pr_state": "CLOSED", "pr_number": None}, "the PR was closed without merging; held for the owner"),
             ({"idle_days": 1.0}, "idle_days"),
             ({"lane_age_days": 1.0}, "lane_age_days"),
             ({"idle_days": None}, "idle_days"),
@@ -1481,6 +1484,28 @@ class TestRetire(unittest.TestCase):
         self.assertEqual([r["path"] for r in plan.refused], [str(bad)])
         self.assertTrue(good.exists() and bad.exists())
         self.assertEqual(json.loads(json.dumps(plan.as_dict()))["candidates"][0]["path"], str(good))
+
+    def test_every_run_names_the_lanes_held_for_the_owner(self) -> None:
+        closed = self.sb.lane("claude-closed")
+        held = f"{closed}: PR #7 was closed without merging; held for the owner to decide"
+        rows = [self.sb.row(closed, pr_state="CLOSED")]
+        outcome, _ = self.retire(rows)
+        self.assertEqual((outcome.retired, outcome.detail), (0, f"no lanes eligible (1 refused); {held}"))
+        merged = self.sb.lane("claude-merged")
+        outcome, _ = self.retire(rows + [self.sb.row(merged)])
+        self.assertEqual(outcome.retired, 1, outcome.detail)
+        self.assertTrue(outcome.detail.startswith(f"retired {merged}"), outcome.detail)
+        self.assertTrue(outcome.detail.endswith(held), outcome.detail)
+        self.assertTrue(closed.exists())
+
+    def test_held_lanes_past_the_third_are_counted_and_other_refusals_are_not_named(self) -> None:
+        refused = [{"path": f"/lanes/{i}", "reason": f"PR #{i} was closed without merging; {lanes.HELD_FOR_OWNER}"} for i in range(5)]
+        note = janitor._held_note(refused + [{"path": "/lanes/other", "reason": "a process is using it"}])
+        self.assertTrue(note.endswith("; and 2 more"), note)
+        self.assertIn("/lanes/2: PR #2", note)
+        self.assertNotIn("/lanes/3", note)
+        self.assertNotIn("other", note)
+        self.assertEqual(janitor._held_note([{"path": "/lanes/other", "reason": "a process is using it"}]), "")
 
     def test_failed_removal_is_logged_and_the_run_carries_on(self) -> None:
         first = self.sb.lane("claude-first")
@@ -2579,6 +2604,23 @@ class TestEngineRun(unittest.TestCase):
         self.assertFalse(self.lane.exists())
         self.assertGreater(step.bytes_freed, 0)
         self.assertIn("worktree remove", step.reason)
+
+    def test_a_real_run_leaves_a_closed_lane_alone_and_its_history_names_it(self) -> None:
+        head = self.sb.head(self.lane)
+        for number, name in ((7, "PR #7"), (None, "the PR")):
+            with self.subTest(pr_number=number):
+                self.doctor = doctor_returning(self.sb.report([self.sb.row(self.lane, pr_state="CLOSED", pr_number=number)]))
+                runner = Runner()
+                _engine, record = self.run_engine(runner=runner)
+                store = VacuumStore(self.cfg, home=self.sb.home)
+                store.append_run(record)
+                saved = next(s for s in store.load_history()[-1]["steps"] if s["step_id"] == "janitor_worktree_retire")
+                self.assertIn(f"{self.lane}: {name} was closed without merging; held for the owner to decide", saved["reason"])
+                self.assertNotIn("None", saved["reason"])
+                self.assertEqual(saved["bytes_freed"], 0)
+                self.assertEqual(runner.removals(), [])
+                self.assertEqual(self.sb.head(self.lane), head)
+                self.assertEqual(self.sb.git(self.lane, "status", "--porcelain"), "")
 
     def test_unusable_doctor_skips_the_step_with_the_reason(self) -> None:
         self.doctor = doctor_returning({}, rc=2)

@@ -23,6 +23,7 @@ from .config import expand_path
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 DETAIL_LIMIT = 600
+HELD_SHOWN = 3
 NEVER_MATCH = r"(?!)"
 # The wait one `git worktree remove` is given (lanes.call).  A removal is not
 # started with less than this left of the budget, because a removal killed
@@ -132,6 +133,16 @@ def _clip(parts: list[str]) -> str:
     return "; ".join(out)
 
 
+def _held_note(refused: list) -> str:
+    """The lanes only the owner can decide about, for the step reason of every run.  The other refusals are
+    a count here and are itemized in a dry run."""
+    held = [f"{item['path']}: {item['reason']}" for item in refused if lanes.HELD_FOR_OWNER in item.get("reason", "")]
+    if not held:
+        return ""
+    more = f"; and {len(held) - HELD_SHOWN} more" if len(held) > HELD_SHOWN else ""
+    return "; ".join(held[:HELD_SHOWN]) + more
+
+
 def apply_retire_worktrees(
     plan: RetirePlan,
     cfg: dict[str, Any],
@@ -154,7 +165,8 @@ def apply_retire_worktrees(
         return RetireOutcome(0, 0, f"lane doctor unusable: {reason}; nothing removed", actions)
     if not plan.choices:
         note = f"no lanes eligible ({len(plan.refused)} refused)" if plan.refused else "no lanes eligible"
-        return RetireOutcome(0, 0, note, actions)
+        held = _held_note(plan.refused)
+        return RetireOutcome(0, 0, f"{note}; {held}" if held else note, actions)
 
     ctx = lanes.LaneContext(home, keep_regex(cfg), lanes.lane_settings(cfg, home), runner, clock)
     retired = 0
@@ -230,7 +242,9 @@ def apply_retire_worktrees(
             }
         )
         parts.append(f"retired {choice.path} ({size_text}) via {command}")
-    return RetireOutcome(retired, freed, _clip(parts) if parts else "no worktrees retired", actions, incomplete)
+    detail = _clip(parts) if parts else "no worktrees retired"
+    held = _held_note(plan.refused)
+    return RetireOutcome(retired, freed, f"{detail}; {held}" if held else detail, actions, incomplete)
 
 
 def retire_worktrees(
