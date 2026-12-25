@@ -156,6 +156,17 @@ final class ServerMaintenanceControlTests: XCTestCase {
 
         rows[1]["reclaimable_bytes"] = 4_096
         answer["strategies"] = rows
+        // Every row is sized, but the engine left lanes for the next run.
+        let deferred = try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(answer)), for: request)
+        XCTAssertEqual(deferred.reclaimableBytes, 12_288)
+        XCTAssertEqual(deferred.reclaimableComplete, false)
+        XCTAssertEqual(CompanionServerActions.summary(deferred).reclaimableComplete, false)
+
+        answer["reclaimable_complete"] = nil
+        let olderEngine = try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(answer)), for: request)
+        XCTAssertEqual(olderEngine.reclaimableComplete, true)
+
+        answer["reclaimable_complete"] = true
         let complete = try ServerMaintenanceResult.parse(.init(exitCode: 0, output: encoded(answer)), for: request)
         XCTAssertEqual(complete.reclaimableBytes, 12_288)
         XCTAssertEqual(complete.reclaimableComplete, true)

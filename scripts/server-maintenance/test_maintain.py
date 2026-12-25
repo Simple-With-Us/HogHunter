@@ -1237,6 +1237,72 @@ class MaintenanceTests(unittest.TestCase):
         answers["status"] = "?? notes.txt\0"
         self.assertEqual(eligible(), 1, "an old untracked file is not an edit")
         self.assertTrue(files[0].exists())
+        answers["status"] = " M src/app.ts\0"
+        self.now = time.time() + 4 * 86400
+        self.assertEqual(eligible(), 1, "past three days an old edit does not hold the folder")
+        self.assertEqual(self.tool.execute("run", ["fleet-lane-deps"], True)["strategies"][0]["removed_count"], 1)
+        self.assertFalse(files[0].exists())
+
+    def test_edited_lane_loses_only_the_folders_past_three_days(self):
+        old = self.lane_with_deps("mixed")[0]
+        young = self.make_file("mnt/fleet-extra/apps/lanes/App/mixed/dist/out.js")
+        self.fleet_extra_at(96)
+        self.tool.runner = lambda argv, **_: (0, " M src/app.ts\0" if "status" in argv else "")
+        real, two_days = self.tool.lane_dep_tree_idle_bytes, 2 * 86400
+
+        def measured(directory, age, *args, **kwargs):
+            if str(directory).endswith("dist") and age > two_days:
+                return None
+            return real(directory, age, *args, **kwargs)
+
+        self.now = time.time() + 4 * 86400
+        with patch.object(self.tool, "lane_dep_tree_idle_bytes", side_effect=measured):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["strategies"][0]["removed_count"], 1)
+        self.assertEqual((old.exists(), young.exists()), (False, True))
+
+    def test_edit_made_after_the_scan_restores_the_three_day_floor(self):
+        files = self.lane_with_deps("edited-later")
+        self.now = time.time() + 2 * 86400
+        status = []
+        self.tool.runner = lambda argv, **_: (0, "".join(status) if "status" in argv else "")
+        candidates = self.tool.lane_deps_candidates(age=m.LANE_DEPS_PRESSURE_AGE)
+        self.assertEqual(len(candidates), 1)
+        real_scandir = os.scandir
+
+        def edit_during_walk(path, *args):
+            if str(path).endswith("node_modules"):
+                status.append(" M src/app.ts\0")
+            return real_scandir(path, *args)
+
+        with patch.object(m.os, "scandir", side_effect=edit_during_walk):
+            self.assertEqual(self.tool.remove_lane_deps(candidates, age=m.LANE_DEPS_PRESSURE_AGE), 0)
+        self.assertTrue(status, "the edit landed during the walk")
+        self.assertEqual(self.tool.remove_lane_deps(candidates, age=m.LANE_DEPS_PRESSURE_AGE), 0)
+        self.assertTrue(files[0].exists())
+
+    def test_tree_too_large_for_the_time_left_waits_whole(self):
+        large, small = self.lane_with_deps("large", files=40), self.lane_with_deps("small", files=2)
+        candidates = self.tool.lane_deps_candidates()
+        self.tool.monotonic = lambda: 0.0
+        self.tool.deadline = 30.0
+        with patch.object(m, "LANE_DEPS_TREE_RATE", 1):
+            self.assertEqual(self.tool.remove_lane_deps(candidates), 1)
+        self.assertEqual(self.tool.lane_deps_unstarted, 1)
+        self.assertTrue(all(f.exists() for f in large))
+        self.assertFalse(any(f.exists() for f in small))
+        self.assertEqual(self.tool.remove_lane_deps(candidates), 1, "a run with room finishes it")
+        self.assertFalse(any(f.exists() for f in large))
+
+    def test_lane_status_is_read_once_before_its_walks_and_again_before_each_removal(self):
+        self.lane_with_deps("several")
+        for name in ("dist", "build"):
+            self.make_file(f"mnt/fleet-extra/apps/lanes/App/several/{name}/out.js")
+        candidates = self.tool.lane_deps_candidates()
+        self.assertEqual(len(candidates), 3)
+        with patch.object(self.tool, "lane_idle_floor", wraps=self.tool.lane_idle_floor) as judged:
+            self.assertEqual(self.tool.remove_lane_deps(candidates), 3)
+        self.assertEqual(judged.call_count, 4)
 
     def test_process_that_enters_a_lane_during_the_run_stops_its_removal(self):
         first, second = self.lane_with_deps("a", files=5), self.lane_with_deps("b")

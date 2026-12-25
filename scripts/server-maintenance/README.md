@@ -16,7 +16,7 @@ The 85% line and the 24-hour floor are HH-249 decisions 2 and 5, and match the M
 
 At every floor the lane itself must also be idle for 24 hours:  no process has its working directory anywhere inside it, its last reflog entry and its `HEAD` file are at least that old, and no uncommitted file changed since.  The reflog is read by its last entry because Git's own expiry rewrites the file in every lane at once, and the index is not read because any `git status` rewrites it.  A fact that cannot be read means the lane is in use.
 
-Removal takes the largest folder first.  Every idle check runs before a folder is walked and again between that walk and its first unlink, with the process list read last.  It starts no folder with less than 20 seconds of budget left, because a folder cut short has fresh timestamps and would wait out the age floor again.  Hard links inside one folder (esbuild links its binary several times) are removed together, unless the file changes in any way after the first name goes.
+Removal takes the largest folder first.  Every idle check runs before a folder is walked and again between that walk and its first unlink, with the process list read last.  It starts no folder without the time to finish it, because a folder cut short has fresh timestamps and would wait out the age floor again:  at least 20 seconds of budget, and one second for every 8,000 entries counted in the walk.  A folder that does not fit is left whole, counted, and tried again by the next run.  Hard links inside one folder (esbuild links its binary several times) are removed together, unless the file changes in any way after the first name goes.
 
 An explicit scan or run covers the whole fleet unless a manual operator selects exactly one linked lane.
 

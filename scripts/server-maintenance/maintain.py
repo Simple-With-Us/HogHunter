@@ -117,6 +117,10 @@ REFLOG_TIME = re.compile(rb"> (\d{9,11}) [+-]\d{4}(?:\t|$)")
 # No tree is started with less than this left of the work budget:  a tree cut
 # short has fresh timestamps and would wait out the age floor again.
 LANE_DEPS_TREE_RESERVE = 20
+# Entries a second one tree is allowed for.  Walk and unlink together measured
+# 19,400 a second on fleet-extra on 2026-12-25 with warm caches, so a tree needs
+# this much slack to finish on a cold or busy volume.
+LANE_DEPS_TREE_RATE = 8000
 # Holds an inode by name without reading it or following a link.
 PIN_FLAGS = getattr(os, "O_PATH", os.O_RDONLY | os.O_NONBLOCK) | os.O_NOFOLLOW
 LANE_SELECTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -984,26 +988,27 @@ class Maintenance:
         lane_real = str(self.resolved(lane_path))
         return any(cwd == lane_real or cwd.startswith(lane_real + "/") for cwd in self.process_cwds)
 
-    def lane_is_idle(self, lane_path, age=LANE_DEPS_AGE):
-        """True only when nothing shows work in this lane for LANE_IDLE_AGE:  no
+    def lane_idle_floor(self, lane_path, age=LANE_DEPS_AGE):
+        """The age this lane's folders must reach, or None while the lane is in
+        use.  It is idle only when nothing shows work for LANE_IDLE_AGE:  no
         process sits inside it, its HEAD has not moved and no uncommitted file
-        changed.  Under the shorter pressure floor a lane with uncommitted edits
-        to tracked files also counts as in use.  The index is not
-        read, because any seat's `git status` rewrites it (HH-249).  The reflog
-        is read by its last entry, not its mtime:  Git's own expiry rewrites the
-        file in every lane at once.  A fact that cannot be read means the lane
-        is in use."""
+        changed.  An idle lane with uncommitted edits to tracked files keeps
+        LANE_DEPS_AGE even when `age` is the shorter pressure floor.  The index
+        is not read, because any seat's `git status` rewrites it (HH-249).  The
+        reflog is read by its last entry, not its mtime:  Git's own expiry
+        rewrites the file in every lane at once.  A fact that cannot be read
+        means the lane is in use."""
         fresh = lambda s: self.clock() - max(s.st_mtime, s.st_ctime) < LANE_IDLE_AGE
         if self.process_in_lane(lane_path):
-            return False
+            return None
         try:
             identity = self.lane_git_identity()
             if not self.lane_git_binding(lane_path, identity[0]):
-                return False
+                return None
             worktree = Path(os.fsdecode(self.lane_git_marker(lane_path / ".git", identity[0])[len(b"gitdir: "):-1]))
             try:
                 if fresh((worktree / "HEAD").lstat()):
-                    return False
+                    return None
             except FileNotFoundError:
                 pass
             try:
@@ -1015,27 +1020,27 @@ class Maintenance:
             if entries:
                 moved = REFLOG_TIME.search(entries[-1])
                 if moved is None or self.clock() - int(moved.group(1)) < LANE_IDLE_AGE:
-                    return False
+                    return None
             code, out = self.runner(["/usr/bin/git", "-c", "core.fsmonitor=false", "-C", str(lane_path),
                                      "status", "--porcelain", "--no-renames", "-z", "--untracked-files=all"],
                                     identity=identity)
             if code != 0:
-                return False
+                return None
             for record in filter(None, out.split("\0")):
-                if age < LANE_DEPS_AGE and not record.startswith("??"):
-                    return False
+                if not record.startswith("??"):
+                    age = max(age, LANE_DEPS_AGE)
                 try:
                     if fresh((lane_path / record[3:]).lstat()):
-                        return False
+                        return None
                 except FileNotFoundError:
                     continue
         except StopWork as exc:
             if str(exc) in ("subprocess output limit", "subprocess timeout"):
-                return False
+                return None
             raise
         except (OSError, ValueError):
-            return False
-        return True
+            return None
+        return age
 
     def lane_deps_lanes(self, root, intended, active, lane_scope=None, partition=None, rotation=None):
         """Selectors and paths of the linked worktrees this scope covers, in visiting order."""
@@ -1126,7 +1131,15 @@ class Maintenance:
                         found.append((entry.path, ds, size))
                 elif depth < 2 and entry.name not in LANE_DEPS_SKIP_OUTER_DIRS:
                     stack.append((Path(entry.path), depth + 1))
-        return found if not found or self.lane_is_idle(lane_path, age) else []
+        if not found:
+            return found
+        floor = self.lane_idle_floor(lane_path, age)
+        if floor is None:
+            return []
+        if floor > age:
+            # Uncommitted edits:  every folder is judged again under the longer floor.
+            return self.lane_deps_in_lane(lane_path, active, intended, floor, dict(budget, visited=0))
+        return found
 
     def lane_deps_candidates(self, lane_scope=None, partition=None, rotation=None, age=LANE_DEPS_AGE, share=1.0):
         """Find idle regenerable dependency/build dirs inside linked worktrees.
@@ -1190,6 +1203,7 @@ class Maintenance:
         lane_deps_unstarted and wait, untouched, for the next run."""
         removed = 0
         self.lane_deps_unstarted = 0
+        floors = {}
         sizes = getattr(self, "lane_dep_tree_sizes", {})
         for full_path, before in sorted(candidates, key=lambda item: (-sizes.get(item[0], 0), item[0])):
             self.check()
@@ -1203,8 +1217,14 @@ class Maintenance:
             if self.protected(tree.parent):
                 raise ValueError("directory became protected")
             lane_root = self.lane_root_for(tree)
-            if (lane_root is None or not self.lane_is_idle(lane_root, age)
-                    or self.lane_tree_blocked_by_git(lane_root, tree)):
+            if lane_root is None:
+                continue
+            # Read once a lane.  This only saves walking a lane already known to
+            # be in use;  the check that counts is the one after the walk.
+            if lane_root not in floors:
+                floors[lane_root] = self.lane_idle_floor(lane_root, age)
+            floor = floors[lane_root]
+            if floor is None or self.lane_tree_blocked_by_git(lane_root, tree):
                 continue
             try:
                 after = tree.lstat()
@@ -1213,7 +1233,8 @@ class Maintenance:
             if (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_ctime_ns) != (
                     after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns):
                 continue
-            if (after.st_dev, after.st_ino) in active:
+            if ((after.st_dev, after.st_ino) in active
+                    or self.clock() - max(after.st_mtime, after.st_ctime) < floor):
                 continue
             entries = []
             failed = False
@@ -1245,7 +1266,7 @@ class Maintenance:
                     if s.st_dev != before.st_dev or (s.st_dev, s.st_ino) in active:
                         failed = True
                         break
-                    if self.clock() - max(s.st_mtime, s.st_ctime) < age:
+                    if self.clock() - max(s.st_mtime, s.st_ctime) < floor:
                         failed = True
                         break
                     if stat.S_ISLNK(s.st_mode):
@@ -1263,14 +1284,23 @@ class Maintenance:
             if self.protected(tree.parent):
                 raise ValueError("directory became protected")
             # The walk can take many seconds, long enough for a seat to come back.
-            # Every gate is read again before the first unlink, the processes last.
+            # Every gate is read again before the first unlink, the processes last,
+            # and for every tree:  a lane can be taken up between two of its own.
             lane_root = self.lane_root_for(tree)
-            if (lane_root is None or not self.lane_is_idle(lane_root, age)
+            if lane_root is None:
+                continue
+            floors[lane_root] = self.lane_idle_floor(lane_root, age)
+            if (floors[lane_root] is None or floors[lane_root] > floor
                     or self.lane_tree_blocked_by_git(lane_root, tree)):
                 continue
             active = self.active_files()
             if (self.process_in_lane(lane_root) or (before.st_dev, before.st_ino) in active
                     or any((s.st_dev, s.st_ino) in active for _path, s, _is_dir, _is_link in entries)):
+                continue
+            # Its real size is known now, so a large tree waits whole for a run
+            # with room for it instead of being left half removed.
+            if self.deadline - self.monotonic() < max(LANE_DEPS_TREE_RESERVE, len(entries) / LANE_DEPS_TREE_RATE):
+                self.lane_deps_unstarted += 1
                 continue
             entries_removed = 0
             # Unlinking one name of a hard-linked file moves the ctime every other
