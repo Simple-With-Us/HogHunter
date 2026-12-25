@@ -137,12 +137,13 @@ struct ServerMaintenanceResult: Decodable, Equatable, Sendable {
     let lock: Lock
     let cancellation: Cancellation
     let durationSeconds: Double
+    private let engineReclaimableComplete: Bool?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version", tool, mode, manual, dryRun = "dry_run", pressure, status, reason, before, after
         case reclaimedBytes = "reclaimed_bytes", observedFreeDeltaBytes = "observed_free_delta_bytes"
         case removedFileBytes = "removed_file_bytes", candidateCount = "candidate_count", strategies, lock, cancellation
-        case durationSeconds = "duration_seconds"
+        case durationSeconds = "duration_seconds", engineReclaimableComplete = "reclaimable_complete"
     }
 
     /// Candidate sizes describe inventory. An incomplete inventory may not
@@ -160,9 +161,11 @@ struct ServerMaintenanceResult: Decodable, Equatable, Sendable {
         return total
     }
 
+    /// Every row can be sized while the engine still left lanes unchecked, so
+    /// its own word is needed as well.  An older engine does not send one.
     var reclaimableComplete: Bool? {
         guard reclaimableBytes != nil else { return nil }
-        return strategies.allSatisfy { $0.reclaimableBytes != nil }
+        return engineReclaimableComplete != false && strategies.allSatisfy { $0.reclaimableBytes != nil }
     }
 
     static func parse(_ response: ServerMaintenanceResponse, for request: PendingMaintenanceRequest) throws -> Self {

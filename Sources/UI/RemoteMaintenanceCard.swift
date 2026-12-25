@@ -139,7 +139,7 @@ struct RemoteMaintenanceCard: View {
             }
             if isScan {
                 if let estimate = result.reclaimableBytes {
-                    LabeledContent(result.reclaimableComplete == true ? "Estimated Candidate Size" : "Estimated Size (Sized Items Only)") {
+                    LabeledContent(result.reclaimableComplete == true ? "Estimated Candidate Size" : "Estimated Size (Checked Items Only)") {
                         Text(HogFormat.memory(estimate.magnitude)).monospacedDigit()
                     }
                     if result.strategies.contains(where: { $0.id == ServerMaintenanceStrategy.images.rawValue && ($0.reclaimableBytes ?? 0) > 0 }) {

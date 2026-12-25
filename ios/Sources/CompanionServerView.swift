@@ -1510,11 +1510,11 @@ struct ServerActionResultView: View {
                         Section {
                             let hasSubtotal = maintenance.reclaimableComplete == false && maintenance.reclaimableBytesText != nil
                             LabeledContent(
-                                hasSubtotal ? "Sized Items Only" : "Eligible Candidate Size",
+                                hasSubtotal ? "Checked Items Only" : "Eligible Candidate Size",
                                 value: maintenance.reclaimableBytesText ?? "Unavailable"
                             )
                             if maintenance.reclaimableComplete == false {
-                                Text("Some candidate sizes are unavailable.")
+                                Text("Some items were not sized or not checked.")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                             }

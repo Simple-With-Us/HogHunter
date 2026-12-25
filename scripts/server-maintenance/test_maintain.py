@@ -801,15 +801,18 @@ class MaintenanceTests(unittest.TestCase):
         lane = self.linked_lane("App", "first")
         relative = "日本語[docs]/node_modules"
         dep = self.make_file(f"mnt/fleet-extra/apps/lanes/App/first/{relative}/index.js", b"x")
-        with patch.object(self.tool, "runner", side_effect=[(0, ""), (0, ""), (128, "")]) as runner:
+        # Scan: ls-files, check-ignore, status.  Removal: status, then the ls-files recheck that fails.
+        answers = [(0, ""), (0, ""), (0, ""), (0, ""), (128, "")]
+        with patch.object(self.tool, "runner", side_effect=answers) as runner:
             result = self.tool.execute("run", ["fleet-lane-deps"], True)
         self.assertEqual(result["candidate_count"], 1)
         self.assertEqual(result["strategies"][0]["removed_count"], 0)
         self.assertTrue(dep.exists())
-        self.assertEqual(runner.call_count, 3)
+        self.assertEqual(runner.call_count, len(answers))
         for call in runner.call_args_list:
-            self.assertEqual(call.args[0][-2:], ["--", "./" + relative])
             self.assertEqual(call.kwargs["identity"], self.tool.lane_git_identity())
+            if "status" not in call.args[0]:
+                self.assertEqual(call.args[0][-2:], ["--", "./" + relative])
 
     def test_real_git_distinguishes_ignored_tracked_and_untracked_work(self):
         repo = self.tool.path("/mnt/fleet-extra/Code/App")
@@ -1002,32 +1005,403 @@ class MaintenanceTests(unittest.TestCase):
         bucket = self.tool.path("/root/.npm/_cacache/bucket")
         self.assertEqual(calls.count(bucket), 1)
 
-    def test_fleet_lane_deps_bounds_aggregate_visits_and_marks_incomplete_when_truncated(self):
-        self.linked_lane("App", "a-first")
-        nm1 = self.make_file("mnt/fleet-extra/apps/lanes/App/a-first/node_modules/a.js", b"1")
-        self.linked_lane("App", "b-second")
-        nm2 = [self.make_file(f"mnt/fleet-extra/apps/lanes/App/b-second/node_modules/f{i}.js", b"2") for i in range(10)]
+    def lane_with_deps(self, slug, files=1, repo="App"):
+        self.linked_lane(repo, slug)
+        return [self.make_file(f"mnt/fleet-extra/apps/lanes/{repo}/{slug}/node_modules/f{i}.js", b"12") for i in range(files)]
+
+    def fleet_extra_at(self, percent):
+        self.tool.measure_fleet_extra = lambda: {"mount": "/mnt/fleet-extra", "free_bytes": int((100 - percent) * 1024**3),
+                                                 "total_bytes": 100 * 1024**3, "used_percent": percent}
+
+    def test_fleet_lane_deps_lane_over_its_cap_defers_only_itself(self):
+        small = self.lane_with_deps("a-first")
+        large = self.lane_with_deps("b-second", files=10)
+        last = self.lane_with_deps("c-third")
+        with patch.object(m, "LANE_DEPS_WALK_LIMIT", 6):
+            scan = self.tool.execute("scan", ["fleet-lane-deps"], manual=True)
+            run = self.tool.execute("run", ["fleet-lane-deps"], True)
+        row = scan["strategies"][0]
+        self.assertEqual((scan["status"], row["status"], row["candidate_count"]), ("partial", "partial", 2))
+        self.assertTrue(row["inventory_complete"])
+        self.assertEqual(row["lanes"], {"checked": 2, "deferred": 1})
+        self.assertEqual(row["reclaimable_bytes"], 4)
+        self.assertFalse(scan["reclaimable_complete"])
+        self.assertIn("1 lanes were not fully checked", row["reason"])
+        self.assertEqual((run["status"], run["strategies"][0]["removed_count"]), ("partial", 2))
+        self.assertFalse(any(f.exists() for f in small + last))
+        self.assertTrue(all(f.exists() for f in large))
+
+    def test_fleet_lane_deps_total_over_one_lanes_cap_still_completes(self):
+        # HH-295: the whole tree held more than the shared cap, so a volume at
+        # 96% reported "no eligible candidates" while 17 GB was reclaimable.
+        files = [f for i in range(8) for f in self.lane_with_deps(f"lane-{i}", files=3)]
+        with patch.object(m, "LANE_DEPS_WALK_LIMIT", 6):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual((result["status"], result["strategies"][0]["removed_count"]), ("ran", 8))
+        self.assertEqual(result["strategies"][0]["lanes"], {"checked": 8, "deferred": 0})
+        self.assertFalse(any(f.exists() for f in files))
+
+    def test_fleet_lane_deps_without_one_finished_lane_reports_no_inventory(self):
+        files = self.lane_with_deps("only", files=10)
         deb = self.cache()
         with patch.object(m, "LANE_DEPS_WALK_LIMIT", 6):
-            scan = self.tool.execute("scan", ["fleet-lane-deps", "package-cache"], False, manual=True)
-            self.assertEqual(scan["status"], "partial")
-            by_id = {row["id"]: row for row in scan["strategies"]}
-            self.assertEqual(by_id["fleet-lane-deps"]["status"], "partial")
-            self.assertFalse(by_id["fleet-lane-deps"]["inventory_complete"])
-            self.assertEqual(by_id["fleet-lane-deps"]["candidate_count"], 0)
-            self.assertEqual(by_id["fleet-lane-deps"]["removed_count"], 0)
-            self.assertEqual(scan["candidate_count"], by_id["package-cache"]["candidate_count"])
-            self.assertNotIn("reclaimable_bytes", by_id["fleet-lane-deps"])
-            self.assertFalse(scan["reclaimable_complete"])
-            self.assertTrue(by_id["package-cache"]["inventory_complete"])
-            run_res = self.tool.execute("run", ["fleet-lane-deps"], True)
-        self.assertTrue(nm1.exists())
-        self.assertTrue(all(f.exists() for f in nm2))
-        self.assertEqual(run_res["status"], "partial")
-        self.assertEqual(run_res["strategies"][0]["status"], "partial")
-        self.assertFalse(run_res["strategies"][0]["inventory_complete"])
-        self.assertEqual(run_res["strategies"][0]["candidate_count"], 0)
-        self.assertTrue(deb.exists())
+            scan = self.tool.execute("scan", ["fleet-lane-deps", "package-cache"], manual=True)
+            run = self.tool.execute("run", ["fleet-lane-deps"], True)
+        row = {r["id"]: r for r in scan["strategies"]}["fleet-lane-deps"]
+        self.assertEqual((row["status"], row["inventory_complete"], row["candidate_count"]), ("partial", False, 0))
+        self.assertNotIn("reclaimable_bytes", row)
+        self.assertFalse(scan["reclaimable_complete"])
+        self.assertEqual((run["status"], run["strategies"][0]["removed_count"]), ("partial", 0))
+        self.assertTrue(all(f.exists() for f in files + [deb]))
+
+    def test_scheduled_pressure_covers_every_lane_and_rotates_the_start(self):
+        slugs = [f"lane-{i}" for i in range(12)]
+        for slug in slugs:
+            self.lane_with_deps(slug)
+        self.fleet_extra_at(82)
+        first = []
+        for slot in range(m.LANE_DEPS_SHARDS):
+            self.now = 2000000000 // m.LANE_DEPS_SLOT * m.LANE_DEPS_SLOT + slot * m.LANE_DEPS_SLOT
+            probe = self.tool.execute("scheduled", ["fleet-lane-deps"], dry_run=True)
+            row = probe["strategies"][0]
+            self.assertEqual((row["scope"]["kind"], row["candidate_count"]), ("fleet-rotation", len(slugs)))
+            first.append(row["scope"]["index"])
+        self.assertEqual(sorted(first), list(range(m.LANE_DEPS_SHARDS)))
+        cycle, start = 7, 3
+        root = self.tool.path(m.LANE_DEPS_ROOT)
+        order = self.tool.lane_deps_lanes(root, root.stat().st_dev, set(), rotation=(cycle, start))
+        shards = [(self.tool.lane_dep_shard(selector, cycle) - start) % m.LANE_DEPS_SHARDS for selector, _ in order]
+        self.assertEqual((len(order), shards), (len(slugs), sorted(shards)))
+        self.fleet_extra_at(40)  # root pressure alone keeps the daily group
+        calm = self.tool.execute("scheduled", ["fleet-lane-deps"], dry_run=True)
+        self.assertEqual(calm["strategies"][0]["scope"]["kind"], "utc-day-shard")
+
+    def test_inventory_out_of_time_keeps_finished_lanes_and_defers_the_rest(self):
+        lanes = {slug: self.lane_with_deps(slug) for slug in ("a", "b", "c")}
+        ticks, seen = [0.0], set()
+        self.tool.monotonic, self.tool.deadline = (lambda: ticks[0]), 90.0
+
+        def slow_first_look(argv, **_):
+            if "check-ignore" in argv and argv[4] not in seen:
+                seen.add(argv[4])
+                ticks[0] += 15
+            return 0, ""
+
+        self.tool.runner = slow_first_look
+        result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        row = result["strategies"][0]
+        self.assertEqual(row["lanes"], {"checked": 2, "deferred": 1})
+        self.assertEqual((result["status"], row["removed_count"]), ("partial", 2))
+        self.assertFalse(any(f.exists() for f in lanes["a"] + lanes["b"]))
+        self.assertTrue(all(f.exists() for f in lanes["c"]))
+
+    def test_no_tree_is_started_without_time_to_finish_it(self):
+        small, large = self.lane_with_deps("a-small"), self.lane_with_deps("b-large", files=5)
+        ticks = [0.0]
+        self.tool.monotonic, self.tool.deadline = (lambda: ticks[0]), 90.0
+
+        def finish_one(removed):
+            ticks[0] = 75.0
+
+        candidates = self.tool.lane_deps_candidates()
+        self.assertEqual(self.tool.remove_lane_deps(candidates, progress=finish_one), 1)
+        self.assertEqual(self.tool.lane_deps_unstarted, 1)
+        self.assertFalse(any(f.exists() for f in large), "the largest tree goes first")
+        self.assertTrue(all(f.exists() for f in small))
+
+    def test_hard_linked_names_inside_one_tree_are_all_removed(self):
+        lane = self.linked_lane("App", "esbuild")
+        binary = self.make_file("mnt/fleet-extra/apps/lanes/App/esbuild/node_modules/@esbuild/linux-x64/bin/esbuild", b"12345")
+        for other in ("esbuild/bin", "drizzle-kit/node_modules/esbuild/bin"):
+            directory = lane / "node_modules" / other
+            directory.mkdir(parents=True)
+            os.link(binary, directory / "esbuild")
+        result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual((result["status"], result["strategies"][0]["removed_count"]), ("ran", 1))
+        self.assertFalse((lane / "node_modules").exists())
+        self.assertEqual(result["removed_file_bytes"], 5)
+
+    def test_hard_linked_file_rewritten_after_our_first_unlink_survives(self):
+        # Same size and restored mtime:  only the ctime our own unlink left tells
+        # the rewrite apart from the unlink itself.
+        lane = self.linked_lane("App", "rewritten")
+        names = [lane / "node_modules" / d / "tool" for d in ("a", "b", "c")]
+        self.make_file("mnt/fleet-extra/apps/lanes/App/rewritten/node_modules/a/tool", b"12345")
+        for name in names[1:]:
+            name.parent.mkdir()
+            os.link(names[0], name)
+        real_open, real_unlink, seen = os.open, os.unlink, []
+
+        def unlink(*args, **kwargs):
+            real_unlink(*args, **kwargs)
+            seen.append("unlink")
+
+        def rewrite_before_the_next_name(path, *args, **kwargs):
+            if seen == ["unlink"]:
+                seen.append("rewrite")
+                old = names[0].stat()
+                names[0].write_bytes(b"54321")
+                os.utime(names[0], ns=(old.st_atime_ns, old.st_mtime_ns))
+                while names[0].stat().st_ctime_ns == old.st_ctime_ns:
+                    os.utime(names[0], ns=(old.st_atime_ns, old.st_mtime_ns))
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(m.os, "unlink", side_effect=unlink), \
+                patch.object(m.os, "open", side_effect=rewrite_before_the_next_name):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["strategies"][0]["status"], "partial")
+        self.assertEqual([n.read_bytes() for n in names[:2]], [b"54321", b"54321"])
+        self.assertFalse(names[2].exists())
+        self.assertEqual(result["removed_file_bytes"], 0)
+
+    def test_file_changed_after_the_recheck_still_survives(self):
+        kept = self.lane_with_deps("changed", files=2)
+        real_open = os.open
+
+        def rewrite_before_unlink(path, *args, **kwargs):
+            if str(path).endswith("node_modules") and kept[0].read_bytes() == b"12":
+                kept[0].write_bytes(b"34")
+                os.utime(kept[0], ns=(0, kept[0].stat().st_mtime_ns))
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(m.os, "open", side_effect=rewrite_before_unlink):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["strategies"][0]["status"], "partial")
+        self.assertEqual(kept[0].read_bytes(), b"34")
+        self.assertFalse(kept[1].exists())
+
+    def test_dependency_age_floor_is_a_day_only_when_fleet_extra_is_at_85_percent(self):
+        files = self.lane_with_deps("two-days-old")
+        self.now = time.time() + 2 * 86400
+        for percent, hours, count in ((84.9, 72, 0), (85.0, 24, 1)):
+            self.fleet_extra_at(percent)
+            row = self.tool.execute("scan", ["fleet-lane-deps"], manual=True)["strategies"][0]
+            self.assertEqual((row["age_floor_hours"], row["candidate_count"]), (hours, count))
+        self.assertEqual(self.tool.execute("run", ["fleet-lane-deps"], True)["strategies"][0]["removed_count"], 1)
+        self.assertFalse(files[0].exists())
+        young = self.lane_with_deps("hours-old")
+        self.now = time.time() + 23 * 3600
+        self.assertEqual(self.tool.execute("run", ["fleet-lane-deps"], True)["candidate_count"], 0)
+        self.assertTrue(young[0].exists())
+
+    def test_lane_in_use_keeps_its_old_dependency_folders(self):
+        files = self.lane_with_deps("busy")
+        lane = self.tool.path("/mnt/fleet-extra/apps/lanes/App/busy")
+        head = self.tool.path("/mnt/fleet-extra/Code/App/.git/worktrees/busy/HEAD")
+        source = lane / "src/app.ts"
+        source.parent.mkdir()
+        for path in (head, source):
+            path.write_text("x")
+        self.now = time.time() + 30 * 86400
+        eligible = lambda: self.tool.execute("scan", ["fleet-lane-deps"], manual=True)["candidate_count"]
+        self.assertEqual(eligible(), 1)
+        an_hour_ago = self.now - 3600
+        os.utime(head, (an_hour_ago, an_hour_ago))
+        self.assertEqual(eligible(), 0, "HEAD moved an hour ago")
+        os.utime(head, (0, 0))
+        reflog = head.parent / "logs/HEAD"
+        reflog.parent.mkdir()
+        entry = "0" * 40 + " " + "1" * 40 + " Jo <jo@example.invalid> %d -0600\tcommit: x\n"
+        reflog.write_text(entry % (self.now - 9 * 86400))
+        os.utime(reflog, (an_hour_ago, an_hour_ago))
+        self.assertEqual(eligible(), 1, "Git rewriting an old reflog is not work in the lane")
+        reflog.write_text(entry % (self.now - 9 * 86400) + entry % an_hour_ago)
+        self.assertEqual(eligible(), 0, "a commit an hour ago")
+        reflog.write_text("not a reflog\n")
+        self.assertEqual(eligible(), 0, "an unreadable reflog counts as in use")
+        reflog.write_text("")
+        self.assertEqual(eligible(), 1, "every entry expired")
+        answers = {"status": (0, " M src/app.ts\0")}
+        self.tool.runner = lambda argv, **_: answers["status"] if "status" in argv else (0, "")
+        self.assertEqual(eligible(), 1, "an old edit does not hold the folder")
+        os.utime(source, (an_hour_ago, an_hour_ago))
+        self.assertEqual(eligible(), 0, "an uncommitted file changed an hour ago")
+        answers["status"] = (128, "")
+        self.assertEqual(eligible(), 0, "an unreadable lane counts as in use")
+        answers["status"] = (0, "")
+        self.assertEqual(eligible(), 1)
+        self.tool.process_cwds = {str(lane) + "-other", str(lane.parent)}
+        self.assertEqual(eligible(), 1, "a process beside the lane does not hold it")
+        self.tool.process_cwds = {str(source.parent)}
+        self.assertEqual(eligible(), 0, "a process deeper in the lane holds all of it")
+        self.assertTrue(files[0].exists())
+
+    def test_uncommitted_edits_keep_the_three_day_floor_under_pressure(self):
+        files = self.lane_with_deps("paused")
+        self.fleet_extra_at(96)
+        answers = {"status": " M src/app.ts\0"}
+        self.tool.runner = lambda argv, **_: (0, answers["status"] if "status" in argv else "")
+        eligible = lambda: self.tool.execute("scan", ["fleet-lane-deps"], manual=True)["candidate_count"]
+        self.now = time.time() + 2 * 86400
+        self.assertEqual(eligible(), 0)
+        answers["status"] = "?? notes.txt\0"
+        self.assertEqual(eligible(), 1, "an old untracked file is not an edit")
+        self.assertTrue(files[0].exists())
+        answers["status"] = " M src/app.ts\0"
+        self.now = time.time() + 4 * 86400
+        self.assertEqual(eligible(), 1, "past three days an old edit does not hold the folder")
+        self.assertEqual(self.tool.execute("run", ["fleet-lane-deps"], True)["strategies"][0]["removed_count"], 1)
+        self.assertFalse(files[0].exists())
+
+    def test_edited_lane_loses_only_the_folders_past_three_days(self):
+        old = self.lane_with_deps("mixed")[0]
+        young = self.make_file("mnt/fleet-extra/apps/lanes/App/mixed/dist/out.js")
+        self.fleet_extra_at(96)
+        self.tool.runner = lambda argv, **_: (0, " M src/app.ts\0" if "status" in argv else "")
+        real, two_days = self.tool.lane_dep_tree_idle_bytes, 2 * 86400
+
+        def measured(directory, age, *args, **kwargs):
+            if str(directory).endswith("dist") and age > two_days:
+                return None
+            return real(directory, age, *args, **kwargs)
+
+        self.now = time.time() + 4 * 86400
+        with patch.object(self.tool, "lane_dep_tree_idle_bytes", side_effect=measured):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["strategies"][0]["removed_count"], 1)
+        self.assertEqual((old.exists(), young.exists()), (False, True))
+
+    def test_a_lane_is_judged_once_and_its_folders_are_walked_once(self):
+        self.lane_with_deps("edited", files=4)
+        self.tool.runner = lambda argv, **_: (0, " M src/app.ts\0" if "status" in argv else "")
+        self.now = time.time() + 4 * 86400
+        with patch.object(self.tool, "lane_idle_floor", wraps=self.tool.lane_idle_floor) as judged, \
+                patch.object(self.tool, "lane_dep_tree_idle_bytes", wraps=self.tool.lane_dep_tree_idle_bytes) as walked, \
+                patch.object(m, "LANE_DEPS_WALK_LIMIT", 6):
+            self.assertEqual(len(self.tool.lane_deps_candidates(age=m.LANE_DEPS_PRESSURE_AGE)), 1)
+            self.assertEqual((judged.call_count, walked.call_count), (1, 1))
+            self.tool.process_in_lane = lambda _lane: True
+            self.assertEqual(self.tool.lane_deps_candidates(age=m.LANE_DEPS_PRESSURE_AGE), [])
+            self.assertEqual((judged.call_count, walked.call_count), (2, 1), "a lane in use is not walked")
+
+    def test_folder_kept_by_a_check_after_the_inventory_is_said_in_the_row(self):
+        kept, gone = self.lane_with_deps("edited"), self.lane_with_deps("idle")
+        self.fleet_extra_at(96)
+        self.now = time.time() + 2 * 86400
+        asked = []
+
+        def edited_after_the_inventory(argv, **_):
+            if "status" in argv and any("edited" in str(part) for part in argv):
+                asked.append(argv)
+                return 0, " M src/app.ts\0" if len(asked) > 1 else ""
+            return 0, ""
+
+        self.tool.runner = edited_after_the_inventory
+        row = self.tool.execute("run", ["fleet-lane-deps"], True)["strategies"][0]
+        self.assertEqual((row["status"], row["candidate_count"], row["removed_count"]), ("ran", 2, 1))
+        self.assertIn("kept 1 of 2 folders that changed or came back into use", row["reason"])
+        self.assertEqual((kept[0].exists(), gone[0].exists()), (True, False))
+
+    def test_edit_made_after_the_scan_restores_the_three_day_floor(self):
+        files = self.lane_with_deps("edited-later")
+        self.now = time.time() + 2 * 86400
+        status = []
+        self.tool.runner = lambda argv, **_: (0, "".join(status) if "status" in argv else "")
+        candidates = self.tool.lane_deps_candidates(age=m.LANE_DEPS_PRESSURE_AGE)
+        self.assertEqual(len(candidates), 1)
+        real_scandir = os.scandir
+
+        def edit_during_walk(path, *args):
+            if str(path).endswith("node_modules"):
+                status.append(" M src/app.ts\0")
+            return real_scandir(path, *args)
+
+        with patch.object(m.os, "scandir", side_effect=edit_during_walk):
+            self.assertEqual(self.tool.remove_lane_deps(candidates, age=m.LANE_DEPS_PRESSURE_AGE), 0)
+        self.assertTrue(status, "the edit landed during the walk")
+        self.assertEqual(self.tool.remove_lane_deps(candidates, age=m.LANE_DEPS_PRESSURE_AGE), 0)
+        self.assertTrue(files[0].exists())
+
+    def test_tree_too_large_for_the_time_left_waits_whole(self):
+        large, small = self.lane_with_deps("large", files=40), self.lane_with_deps("small", files=2)
+        candidates = self.tool.lane_deps_candidates()
+        self.tool.monotonic = lambda: 0.0
+        self.tool.deadline = 30.0
+        with patch.object(m, "LANE_DEPS_TREE_RATE", 1):
+            self.assertEqual(self.tool.remove_lane_deps(candidates), 1)
+        self.assertEqual(self.tool.lane_deps_unstarted, 1)
+        self.assertTrue(all(f.exists() for f in large))
+        self.assertFalse(any(f.exists() for f in small))
+        self.assertEqual(self.tool.remove_lane_deps(candidates), 1, "a run with room finishes it")
+        self.assertFalse(any(f.exists() for f in large))
+
+    def test_lane_status_is_read_once_before_its_walks_and_again_before_each_removal(self):
+        self.lane_with_deps("several")
+        for name in ("dist", "build"):
+            self.make_file(f"mnt/fleet-extra/apps/lanes/App/several/{name}/out.js")
+        candidates = self.tool.lane_deps_candidates()
+        self.assertEqual(len(candidates), 3)
+        with patch.object(self.tool, "lane_idle_floor", wraps=self.tool.lane_idle_floor) as judged:
+            self.assertEqual(self.tool.remove_lane_deps(candidates), 3)
+        self.assertEqual(judged.call_count, 4)
+
+    def test_process_that_enters_a_lane_during_the_run_stops_its_removal(self):
+        first, second = self.lane_with_deps("a", files=5), self.lane_with_deps("b")
+        inside = str(self.tool.path("/mnt/fleet-extra/apps/lanes/App/b"))
+        candidates = self.tool.lane_deps_candidates()
+        self.assertEqual(len(candidates), 2)
+
+        def seat_returns(_count):
+            self.tool.process_cwds = {inside}
+
+        self.assertEqual(self.tool.remove_lane_deps(candidates, progress=seat_returns), 1)
+        self.assertFalse(any(f.exists() for f in first))
+        self.assertTrue(second[0].exists())
+
+    def test_lane_taken_up_during_the_walk_of_its_own_tree_loses_nothing(self):
+        real_scandir = os.scandir
+        for how in ("cwd", "open file", "edit"):
+            with self.subTest(how):
+                slug = how.replace(" ", "-")
+                files = self.lane_with_deps(slug, files=3)
+                lane = self.tool.path(f"/mnt/fleet-extra/apps/lanes/App/{slug}")
+                cwds, held, status = set(), set(), []
+
+                def inventory():
+                    self.tool.process_cwds = set(cwds)
+                    return set(held)
+
+                def seat_returns(path, *args):
+                    if str(path) == str(lane / "node_modules"):
+                        if how == "cwd":
+                            cwds.add(str(lane / "src"))
+                        elif how == "open file":
+                            held.add((files[0].stat().st_dev, files[0].stat().st_ino))
+                        else:
+                            (lane / "new.ts").write_bytes(b"1")
+                            os.utime(lane / "new.ts", (self.now, self.now))
+                            status.append("?? new.ts\0")
+                    return real_scandir(path, *args)
+
+                self.tool.active_files = inventory
+                self.tool.runner = lambda argv, **_: (0, "".join(status) if "status" in argv else "")
+                candidates = self.tool.lane_deps_candidates(lane_scope=f"App/{slug}")
+                self.assertEqual(len(candidates), 1)
+                cwds.clear(), held.clear(), status.clear()
+                with patch.object(m.os, "scandir", side_effect=seat_returns):
+                    self.assertEqual(self.tool.remove_lane_deps(candidates), 0)
+                self.assertTrue(cwds or held or status, "the seat came back during the walk")
+                self.assertTrue(all(f.exists() for f in files))
+
+    def test_process_inventory_records_working_directories(self):
+        lane = self.linked_lane("App", "live")
+        process = self.tool.path("/proc/4242")
+        (process / "fd").mkdir(parents=True)
+        os.symlink(lane, process / "cwd")
+        found = self.tool.open_files()
+        self.assertEqual(self.tool.process_cwds, {str(lane)})
+        self.assertIn((lane.stat().st_dev, lane.stat().st_ino), found)
+
+    def test_mac_reader_accepts_a_run_with_lanes_left_over(self):
+        self.lane_with_deps("a-first")
+        self.lane_with_deps("b-second", files=10)
+        self.fleet_extra_at(96)
+        with patch.object(m, "LANE_DEPS_WALK_LIMIT", 6):
+            result = parse_server_maintenance_result(json.dumps(self.tool.execute("scheduled", ["fleet-lane-deps"])))
+        row = result["strategies"][0]
+        self.assertEqual((result["status"], row["removed_count"], row["lanes"]["deferred"]), ("partial", 1, 1))
+        # ServerMaintenanceControl.swift: an incomplete row may carry no counts.
+        self.assertTrue(row["inventory_complete"])
 
     def test_unknown_legacy_or_live_lock_is_preserved(self):
         self.tool.lock.mkdir()
