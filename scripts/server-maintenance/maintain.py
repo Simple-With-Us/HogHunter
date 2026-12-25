@@ -1090,8 +1090,12 @@ class Maintenance:
 
     def lane_deps_in_lane(self, lane_path, active, intended, age, budget):
         """This lane's idle regenerable trees as (path, stat, bytes), or None when
-        its walk was cut short:  half a lane is not evidence about that lane."""
+        its walk was cut short:  half a lane is not evidence about that lane.
+        The lane's own state is read once, before its first folder is walked:
+        a lane in use offers nothing, and uncommitted edits raise the floor for
+        every folder in it."""
         found = []
+        judged = False
         stack = [(lane_path, 0)]
         while stack:
             self.check()
@@ -1122,6 +1126,14 @@ class Maintenance:
                         continue
                     if self.clock() - max(ds.st_mtime, ds.st_ctime) < age:
                         continue
+                    if not judged:
+                        judged = True
+                        floor = self.lane_idle_floor(lane_path, age)
+                        if floor is None:
+                            return []
+                        age = floor
+                        if self.clock() - max(ds.st_mtime, ds.st_ctime) < age:
+                            continue
                     if self.lane_tree_blocked_by_git(lane_path, entry.path):
                         continue
                     size = self.lane_dep_tree_idle_bytes(entry.path, age, active, intended, budget=budget)
@@ -1131,14 +1143,6 @@ class Maintenance:
                         found.append((entry.path, ds, size))
                 elif depth < 2 and entry.name not in LANE_DEPS_SKIP_OUTER_DIRS:
                     stack.append((Path(entry.path), depth + 1))
-        if not found:
-            return found
-        floor = self.lane_idle_floor(lane_path, age)
-        if floor is None:
-            return []
-        if floor > age:
-            # Uncommitted edits:  every folder is judged again under the longer floor.
-            return self.lane_deps_in_lane(lane_path, active, intended, floor, dict(budget, visited=0))
         return found
 
     def lane_deps_candidates(self, lane_scope=None, partition=None, rotation=None, age=LANE_DEPS_AGE, share=1.0):
@@ -1200,9 +1204,10 @@ class Maintenance:
     def remove_lane_deps(self, candidates, progress=None, age=LANE_DEPS_AGE):
         """Remove verified idle lane dependency/build trees bottom-up via O_NOFOLLOW
         fds, largest first.  Trees there is no time left to finish are counted in
-        lane_deps_unstarted and wait, untouched, for the next run."""
-        removed = 0
-        self.lane_deps_unstarted = 0
+        lane_deps_unstarted and wait, untouched, for the next run.  Trees a check
+        here kept, after the inventory had offered them, are lane_deps_kept."""
+        removed = begun = 0
+        self.lane_deps_unstarted = self.lane_deps_kept = 0
         floors = {}
         sizes = getattr(self, "lane_dep_tree_sizes", {})
         for full_path, before in sorted(candidates, key=lambda item: (-sizes.get(item[0], 0), item[0])):
@@ -1302,6 +1307,7 @@ class Maintenance:
             if self.deadline - self.monotonic() < max(LANE_DEPS_TREE_RESERVE, len(entries) / LANE_DEPS_TREE_RATE):
                 self.lane_deps_unstarted += 1
                 continue
+            begun += 1
             entries_removed = 0
             # Unlinking one name of a hard-linked file moves the ctime every other
             # name reports.  esbuild links its binary twice inside node_modules, and
@@ -1384,6 +1390,7 @@ class Maintenance:
                         self.lane_deps_partial = True
             finally:
                 os.close(fd)
+        self.lane_deps_kept = len(candidates) - begun - self.lane_deps_unstarted
         return removed
 
     @staticmethod
@@ -2219,6 +2226,9 @@ class Maintenance:
                             item["attempted_count"] += 1
                     if item["status"] != "partial":
                         item.update(status="ran" if item["removed_count"] or item["attempted_count"] else "skipped", reason="completed bounded eligible work")
+                    if strategy == "fleet-lane-deps" and self.lane_deps_kept:
+                        item["reason"] += (f"; kept {self.lane_deps_kept} of {len(candidates)} folders that changed "
+                                           "or came back into use after the inventory")
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     touched = strategy == "fleet-lane-deps" and (self.lane_deps_touched or item["removed_count"])
                     item.update(status="partial" if touched else "failed", reason=type(exc).__name__)

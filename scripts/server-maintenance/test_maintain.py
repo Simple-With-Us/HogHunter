@@ -1261,6 +1261,37 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result["strategies"][0]["removed_count"], 1)
         self.assertEqual((old.exists(), young.exists()), (False, True))
 
+    def test_a_lane_is_judged_once_and_its_folders_are_walked_once(self):
+        self.lane_with_deps("edited", files=4)
+        self.tool.runner = lambda argv, **_: (0, " M src/app.ts\0" if "status" in argv else "")
+        self.now = time.time() + 4 * 86400
+        with patch.object(self.tool, "lane_idle_floor", wraps=self.tool.lane_idle_floor) as judged, \
+                patch.object(self.tool, "lane_dep_tree_idle_bytes", wraps=self.tool.lane_dep_tree_idle_bytes) as walked, \
+                patch.object(m, "LANE_DEPS_WALK_LIMIT", 6):
+            self.assertEqual(len(self.tool.lane_deps_candidates(age=m.LANE_DEPS_PRESSURE_AGE)), 1)
+            self.assertEqual((judged.call_count, walked.call_count), (1, 1))
+            self.tool.process_in_lane = lambda _lane: True
+            self.assertEqual(self.tool.lane_deps_candidates(age=m.LANE_DEPS_PRESSURE_AGE), [])
+            self.assertEqual((judged.call_count, walked.call_count), (2, 1), "a lane in use is not walked")
+
+    def test_folder_kept_by_a_check_after_the_inventory_is_said_in_the_row(self):
+        kept, gone = self.lane_with_deps("edited"), self.lane_with_deps("idle")
+        self.fleet_extra_at(96)
+        self.now = time.time() + 2 * 86400
+        asked = []
+
+        def edited_after_the_inventory(argv, **_):
+            if "status" in argv and any("edited" in str(part) for part in argv):
+                asked.append(argv)
+                return 0, " M src/app.ts\0" if len(asked) > 1 else ""
+            return 0, ""
+
+        self.tool.runner = edited_after_the_inventory
+        row = self.tool.execute("run", ["fleet-lane-deps"], True)["strategies"][0]
+        self.assertEqual((row["status"], row["candidate_count"], row["removed_count"]), ("ran", 2, 1))
+        self.assertIn("kept 1 of 2 folders that changed or came back into use", row["reason"])
+        self.assertEqual((kept[0].exists(), gone[0].exists()), (True, False))
+
     def test_edit_made_after_the_scan_restores_the_three_day_floor(self):
         files = self.lane_with_deps("edited-later")
         self.now = time.time() + 2 * 86400
