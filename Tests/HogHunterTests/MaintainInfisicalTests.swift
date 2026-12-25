@@ -123,8 +123,8 @@ final class MaintainInfisicalTests: XCTestCase {
             infisicalStore: cache
         )
         XCTAssertFalse(infisical.isConfigured)
-        // Defaults: shutdown_simulators is on.
-        XCTAssertEqual(store.stepToggles["shutdown_simulators"], true)
+        // Defaults: shutdown_simulators is off (owner, Dec 25, 2026).
+        XCTAssertEqual(store.stepToggles["shutdown_simulators"], false)
     }
 
     func testMergedWorktreeRetentionUsesInfisicalThenConfigFallback() async throws {

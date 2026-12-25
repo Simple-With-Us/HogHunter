@@ -204,32 +204,6 @@ final class DiskCleanerScanBudgetTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(stats.bytes, 4096)
     }
 
-    func testPartialSimulatorSizeRetainsPrimaryDeviceIdentity() throws {
-        let base = sandbox.appendingPathComponent("Library/Developer/CoreSimulator/Devices")
-        for name in ["Primary", "Secondary"] {
-            let path = "Library/Developer/CoreSimulator/Devices/\(name)/" + Array(repeating: "deep", count: 34).joined(separator: "/") + "/data.bin"
-            _ = try write(path)
-            let plist: [String: Any] = ["name": name, "UDID": name,
-                "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-27-0",
-                "lastUsedAt": Date(timeIntervalSince1970: name == "Primary" ? 200 : 100)]
-            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-            try data.write(to: base.appendingPathComponent("\(name)/device.plist"))
-        }
-        let cleaner = DiskCleaner(scanUptime: { 0 }, mountPathsProvider: { [] }, homeDirectory: sandbox)
-        let devices = cleaner.scanSimulatorDevices(at: base)
-        XCTAssertEqual(devices.count, 2)
-        XCTAssertTrue(devices.allSatisfy(\.isApproximate))
-        XCTAssertEqual(cleaner.primaryIOS27Simulator(in: devices)?.name, "Primary")
-    }
-
-    func testUnreadableSimulatorIdentityCannotInferPrimaryFromSubset() throws {
-        let base = sandbox.appendingPathComponent("Library/Developer/CoreSimulator/Devices")
-        let plistURL = try write("Library/Developer/CoreSimulator/Devices/Unknown/device.plist")
-        try Data("not a property list".utf8).write(to: plistURL)
-        let cleaner = DiskCleaner(scanUptime: { 0 }, mountPathsProvider: { [] }, homeDirectory: sandbox)
-        XCTAssertTrue(cleaner.scanSimulatorDevices(at: base).isEmpty)
-    }
-
     func testEarlierPartialContainerDoesNotHideCompleteSupportFolder() throws {
         _ = try write("Library/Containers/com.removed.partial/root.bin")
         _ = try write("Library/Containers/com.removed.partial/" + Array(repeating: "deep", count: 34).joined(separator: "/") + "/payload.bin")
@@ -342,35 +316,6 @@ final class DiskCleanerScanBudgetTests: XCTestCase {
         let result = await task.value
         XCTAssertTrue(result.isApproximate)
         XCTAssertNil(result.lastModified)
-    }
-
-    func testPartialPrimarySizeDoesNotBlockCleaningAnotherSimulator() async throws {
-        let base = sandbox.appendingPathComponent("Library/Developer/CoreSimulator/Devices")
-        let primary = base.appendingPathComponent("Primary")
-        let secondary = base.appendingPathComponent("Secondary")
-        _ = try write("Library/Developer/CoreSimulator/Devices/Primary/" + Array(repeating: "deep", count: 34).joined(separator: "/") + "/payload.bin")
-        _ = try write("Library/Developer/CoreSimulator/Devices/Secondary/payload.bin")
-        for (url, used) in [(primary, 200.0), (secondary, 100.0)] {
-            let plist: [String: Any] = ["name": url.lastPathComponent, "UDID": url.lastPathComponent,
-                "runtime": "com.apple.CoreSimulator.SimRuntime.iOS-27-0", "lastUsedAt": Date(timeIntervalSince1970: used)]
-            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-                .write(to: url.appendingPathComponent("device.plist"))
-        }
-        let moved = sandbox.appendingPathComponent("Moved")
-        try FileManager.default.createDirectory(at: moved, withIntermediateDirectories: true)
-        let cleaner = DiskCleaner(freeBytesProvider: { nil }, moveToTrash: { url in
-            try FileManager.default.moveItem(at: url, to: moved.appendingPathComponent(url.lastPathComponent))
-        }, scanUptime: { 0 }, mountPathsProvider: { [] }, homeDirectory: sandbox)
-        XCTAssertTrue(cleaner.directoryStats(at: primary).isApproximate)
-        let item = CleanItem(category: .developer, title: "Other simulators", subtitle: "Fixture",
-            url: base, bytes: 999999, fileCount: 2, isApproximate: true, lastModified: nil, isSelected: true)
-        let result = await cleaner.clean(items: [item], createSnapshot: false, exclusions: CleanerExclusions())
-        XCTAssertTrue(result.errors.isEmpty)
-        XCTAssertEqual(result.itemsRemoved, 1)
-        XCTAssertGreaterThan(result.bytesReclaimed, 0)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: primary.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: secondary.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: moved.appendingPathComponent("Secondary").path))
     }
 
     func testMovingNestedLinkDoesNotCreditItsUntouchedTarget() async throws {

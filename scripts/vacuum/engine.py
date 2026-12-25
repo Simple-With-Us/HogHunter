@@ -1061,7 +1061,14 @@ class VacuumEngine:
         return self._clear_idle_children(target.path, _DERIVED_DATA_IDLE_SECONDS, "DerivedData project")
 
     def _core_simulator_caches(self) -> tuple[int, str, StepStatus]:
-        return self._clear_glob_children(self.home / "Library/Developer/CoreSimulator/Caches")
+        """Never runs anything.  Until Dec 25, 2026 it emptied `~/Library/Developer/CoreSimulator/Caches`;
+        the owner then asked that Hog Hunter stop deleting iOS simulators, and their caches belong to them.
+        The step stays in the catalog so the app's toggle for it keeps working; it only reports why it did nothing."""
+        return (
+            0,
+            "not run: iOS simulator content is never deleted; manage simulators in Xcode",
+            StepStatus.SKIPPED,
+        )
 
     def _simctl_delete_unavailable(self) -> tuple[int, str, StepStatus]:
         """Never runs anything.  `xcrun simctl delete unavailable` deletes simulator devices (user simulator state)

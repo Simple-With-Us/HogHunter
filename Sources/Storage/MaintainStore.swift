@@ -684,14 +684,14 @@ final class MaintainStore: ObservableObject {
             id: "shutdown_simulators",
             title: "Shut Down Xcode Simulators",
             description: "Shuts down booted iOS Simulators when no build, test, or Simulator.app is running.",
-            tooltip: "Shuts down booted iOS Simulators when no build is running (preserving 1 simulator for Bitrig).",
+            tooltip: "Off by default.\u{00A0} Shuts down booted iOS Simulators when no build is running (preserving 1 simulator for Bitrig).",
             associatedTool: ToolCatalog.xcode
         ),
         MaintainStepCatalogEntry(
             id: "simctl_delete_unavailable",
             title: "Remove Unavailable Simulator Runtimes",
-            description: "Protects simulator devices and containers; runtime caches are safely cleared by the Simulator cache step.",
-            tooltip: "Removes unavailable iOS simulator runtime remnants.",
+            description: "Never runs.\u{00A0} It reports that it would delete simulator devices, which no cleanup step touches.",
+            tooltip: "Does nothing by design: simulator devices are the owner's to manage in Xcode.",
             associatedTool: ToolCatalog.xcode
         ),
         MaintainStepCatalogEntry(
