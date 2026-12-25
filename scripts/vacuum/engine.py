@@ -883,7 +883,7 @@ class VacuumEngine:
         return freed, reason, StepStatus.RAN if cleared else StepStatus.SKIPPED
 
     def _report_idle_children(
-        self, directory: Path, idle_seconds: float, what: str, place: str, why: str
+        self, directory: Path, idle_seconds: float, place: str, why: str
     ) -> tuple[int, str, StepStatus]:
         """Count the child folders of directory that nothing wrote to within idle_seconds, and delete none.
 
@@ -908,7 +908,7 @@ class VacuumEngine:
             else:
                 idle += 1
         reason = (
-            f"left {idle} idle of {_plural(idle + kept, what + ' folder')} {place}, "
+            f"left {idle} idle of {_plural(idle + kept, 'child folder')} {place}, "
             f"kept {kept} in use or changed recently; this step clears none there, {why}"
         )
         return 0, reason, StepStatus.SKIPPED
@@ -967,6 +967,19 @@ class VacuumEngine:
         custom = Path(value).expanduser()
         return ("unknown", None) if self._derived_data_dir_problem(custom) else ("folder", custom)
 
+    def _default_derived_data(self) -> Path:
+        return self.home / "Library/Developer/Xcode/DerivedData"
+
+    def _is_default_derived_data(self, path: Path) -> bool:
+        """Whether path is the default DerivedData folder, however it is spelled."""
+        default = self._default_derived_data()
+        if path == default:
+            return True
+        try:
+            return path.resolve() == default.resolve()
+        except OSError:
+            return False
+
     def _xcode_derived_data_path(self) -> _DerivedDataTarget:
         """Finds Xcode DerivedData and what this step may do there.
 
@@ -977,7 +990,8 @@ class VacuumEngine:
 
         The folder Xcode's setting names is reported and never cleared, however the step was pointed at it: its
         path is the first thing a person would type in Settings > Maintenance, and typing it must not switch the
-        deleting back on.  For a typed path that takes an answer about the setting, so a look that failed, or a
+        deleting back on.  The default folder is the one exception: it keeps the step's older clearing behavior
+        even when the setting names it, as the playbook and the rollout record state.  For a typed path that takes an answer about the setting, so a look that failed, or a
         setting that is no folder this step may compare with, reports too.  Unknown is never "another folder".
 
         Xcode writes only where its setting points and leaves the default folder in place, empty, so the default
@@ -994,6 +1008,8 @@ class VacuumEngine:
                 return _DerivedDataTarget(
                     p, "report", place=_TYPED_PLACE, why="because Xcode's setting for DerivedData could not be read, and the folder may be the one it names"
                 )
+            if self._is_default_derived_data(p):
+                return _DerivedDataTarget(p, "clear")
             if kind == "folder":
                 same = self._same_folder(p, setting)
                 if same is None:
@@ -1004,8 +1020,10 @@ class VacuumEngine:
                     return _DerivedDataTarget(p, "report", place=_XCODES_PLACE, why=_XCODES_WHY)
             return _DerivedDataTarget(p, "clear")
         if kind == "folder":
+            if self._is_default_derived_data(setting):
+                return _DerivedDataTarget(self._default_derived_data(), "clear")
             return _DerivedDataTarget(setting, "report", place=_XCODES_PLACE, why=_XCODES_WHY)
-        return _DerivedDataTarget(self.home / "Library/Developer/Xcode/DerivedData", "clear")
+        return _DerivedDataTarget(self._default_derived_data(), "clear")
 
     @staticmethod
     def _same_folder(one: Path, other: Path) -> Optional[bool]:
@@ -1033,7 +1051,7 @@ class VacuumEngine:
             return 0, f"DerivedData path missing ({target.path})", StepStatus.SKIPPED
         if target.mode == "report":
             return self._report_idle_children(
-                target.path, _DERIVED_DATA_IDLE_SECONDS, "DerivedData project", target.place, target.why
+                target.path, _DERIVED_DATA_IDLE_SECONDS, target.place, target.why
             )
         return self._clear_idle_children(target.path, _DERIVED_DATA_IDLE_SECONDS, "DerivedData project")
 

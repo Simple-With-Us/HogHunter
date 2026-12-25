@@ -2070,7 +2070,15 @@ class TestLegacyFullSteps(unittest.TestCase):
     def test_derived_data_keeps_a_project_written_recently_and_clears_an_idle_one(self) -> None:
         live = self.folder(self.dd, "Live-abc", 0)
         idle = self.folder(self.dd, "Idle-def", 3 * 3600)
-        freed, reason, status = self.engine()._xcode_derived_data()
+        absent = subprocess.CompletedProcess(
+            [],
+            1,
+            stdout="",
+            stderr="defaults[1:2] The domain/default pair of (com.apple.dt.Xcode, "
+            "IDECustomDerivedDataLocation) does not exist",
+        )
+        with patch("vacuum.engine.work.run_process", return_value=absent):
+            freed, reason, status = self.engine()._xcode_derived_data()
         self.assertEqual(status, StepStatus.RAN, reason)
         self.assertTrue(live.exists())
         self.assertFalse(idle.exists())
@@ -2085,7 +2093,15 @@ class TestLegacyFullSteps(unittest.TestCase):
             (OnlyMatching("swift-frontend"), "swift-frontend is running"),
             (Runner(pgrep_rc=2), "treated as busy"),
         ):
-            freed, reason, status = self.engine(runner)._xcode_derived_data()
+            absent = subprocess.CompletedProcess(
+                [],
+                1,
+                stdout="",
+                stderr="defaults[1:2] The domain/default pair of (com.apple.dt.Xcode, "
+                "IDECustomDerivedDataLocation) does not exist",
+            )
+            with patch("vacuum.engine.work.run_process", return_value=absent):
+                freed, reason, status = self.engine(runner)._xcode_derived_data()
             self.assertEqual((freed, status), (0, StepStatus.SKIPPED), needle)
             self.assertIn(needle, reason)
             self.assertTrue(idle.exists(), needle)
@@ -2175,7 +2191,7 @@ class TestLegacyFullSteps(unittest.TestCase):
         with patch("vacuum.engine.work.run_process", return_value=reported) as ask:
             freed, reason, status = self.engine()._xcode_derived_data()
         self.assertEqual((freed, status), (0, StepStatus.SKIPPED), reason)
-        self.assertIn("left 2 idle of 2 DerivedData project folders in the folder Xcode's setting names", reason)
+        self.assertIn("left 2 idle of 2 child folders in the folder Xcode's setting names", reason)
         self.assertEqual(ask.call_count, 1)
         for kept in (idle, parked):
             self.assertTrue(kept.exists(), str(kept))
@@ -2293,7 +2309,7 @@ class TestLegacyFullSteps(unittest.TestCase):
         with patch("vacuum.engine.work.run_process", return_value=reported) as ask:
             freed, reason, status = self.engine()._xcode_derived_data()
         self.assertEqual((freed, status), (0, StepStatus.SKIPPED), reason)
-        self.assertIn("left 1 idle of 2 DerivedData project folders in the folder Xcode's setting names", reason)
+        self.assertIn("left 1 idle of 2 child folders in the folder Xcode's setting names", reason)
         self.assertIn("kept 1 in use or changed recently", reason)
         self.assertTrue(idle.exists(), "this step clears nothing in the folder Xcode's setting names")
         self.assertTrue(live.exists())
@@ -2317,7 +2333,7 @@ class TestLegacyFullSteps(unittest.TestCase):
         with patch("vacuum.engine.work.run_process", return_value=reported):
             freed, reason, status = self.engine()._xcode_derived_data()
         self.assertEqual((freed, status), (0, StepStatus.SKIPPED), reason)
-        self.assertIn("left 2 idle of 3 DerivedData project folders", reason)
+        self.assertIn("left 2 idle of 3 child folders", reason)
         self.assertIn("this step clears none there", reason)
         for kept in (idle, parked, marked, outside / "sub" / "x.bin", custom / "loose-file"):
             self.assertTrue(kept.exists(), str(kept))
@@ -2329,6 +2345,7 @@ class TestLegacyFullSteps(unittest.TestCase):
             subprocess.CompletedProcess([], 1, stdout="", stderr=""),  # no setting
             subprocess.CompletedProcess([], 0, stdout=str(self.home) + "\n", stderr=""),  # not a DerivedData folder
             subprocess.CompletedProcess([], 0, stdout="relative/DerivedData\n", stderr=""),  # not absolute
+            subprocess.CompletedProcess([], 0, stdout=str(self.dd) + "\n", stderr=""),  # the setting names the default itself
         ):
             idle = self.folder(self.dd, "Idle-def", 3 * 3600)
             with patch("vacuum.engine.work.run_process", return_value=reported):

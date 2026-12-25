@@ -54,7 +54,7 @@ The step that runs this rule, `hoghunter_reclaim`, belongs to the `full` cadence
 
 ## The Step Reports The Setting's Folder (2026-12-24)
 
-Jet read the first full run on the new code (Dec 17) and asked why the older step could still clear a child the `xcode-artifacts` rule refuses.  It could.  From #485 `_xcode_derived_data_path` took the setting's folder, and the step's only gates are age, the keep marker, the link check and the build check; the order #486 gave the run puts reclaim first, but it makes the second step ask nothing of the first.  So the step reports that folder and clears none of it (`_report_idle_children`): its reason counts the project folders idle 90 minutes and names the Hog Hunter disk reclaim step, and the setting's folder is the `xcode-artifacts` rule's alone.  The same answer is given when that folder's path is typed in Settings > Maintenance (`_same_folder`), because typing it is how the deleting would have come back.  The default folder keeps the step's older behavior.
+Jet read the first full run on the new code (Dec 17) and asked why the older step could still clear a child the `xcode-artifacts` rule refuses.  It could.  From #485 `_xcode_derived_data_path` took the setting's folder, and the step's only gates are age, the keep marker, the link check and the build check; the order #486 gave the run puts reclaim first, but it makes the second step ask nothing of the first.  So the step reports that folder and clears none of it (`_report_idle_children`): its reason counts the child folders idle 90 minutes and names the Hog Hunter disk reclaim step, and the setting's folder is the `xcode-artifacts` rule's alone.  The same answer is given when that folder's path is typed in Settings > Maintenance (`_same_folder`), because typing it is how the deleting would have come back.  The default folder keeps the step's older behavior.
 
 Jet's review of the first head found the hole that left: a typed path fell back to the older behavior whenever the look at Xcode's setting failed or timed out, named no folder the step may compare with, or the two folders could not be compared, so one failed `defaults read` put the deleting back within reach of that folder.  The step now needs a known answer before it clears a typed folder: the setting names another folder, or names none.  Anything else reports for that run and says why, before and after a reclaim that refused the same child.
 
@@ -88,6 +88,11 @@ After the Xcode change, in the same lane:
 - `python3 scripts/test-vacuum-lanes.py`: 235 passed.  `test_xcodes_setting_is_not_hidden_by_an_empty_default_folder` fails on the engine as it was: it cleared a folder in the default one and left Xcode's.
 - `python3 scripts/test-robotic-vacuum.py`: 643 passed (2 skipped).
 - `python3 scripts/check-agents-size.py`: 39,244 raw bytes, about 9,798 bytes of headroom.
+
+After the HH-285 follow-up, in the same lane:
+
+- `python3 scripts/test-vacuum-lanes.py`: 252 passed.  `test_xcodes_setting_is_not_hidden_by_an_empty_default_folder` now expects the setting's folder to be reported and nothing in it cleared, with the default folder left alone for the reclaim step; the five new report-behavior tests are in that count.
+- `python3 scripts/test-robotic-vacuum.py`: 666 passed (2 skipped).
 
 By hand on the Mac at 8:48 PM Central: a scratch copy of the new engine, run in its read-only mode (`--scan --band full --categories xcode-artifacts --json`), listed the ten folders in Xcode's setting folder, 24.5 GiB, refused none and deleted nothing, in 10 s.
 
