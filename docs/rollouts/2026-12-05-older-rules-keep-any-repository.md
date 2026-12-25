@@ -2,6 +2,8 @@
 
 Owner decision, Sat, Dec 5, 2026, in the Claude session: "Address all still open issues fully and do as you advise".  The advice it approved is HH-261's: the older cleaner rules stop accepting a "clean SwiftPM clone" inside a tree they delete, and any git repository or SwiftPM mirror inside the tree keeps it, decided without running git.  It is the rule PR 441 (HH-258) gave the nested caches in `/private/tmp`.
 
+**Changed since (HH-302, 2026-12-25).**  xcode-artifacts' per-checkout delete now takes a checkout's test builds after a week unused, SwiftPM's untouched clones included: `2026-12-25-spent-test-builds.md`.  Every other rule here stands.
+
 ## What Changed
 
 - `scripts/hoghunter-clean` has one rule for a repository inside a tree it might delete: `repository_finding`, and `repository_refusal` for a caller that needs only the reason.  It is HH-258's walk (`_nested_repository_refusal` before), with the same answers: a `.git` anywhere inside, a git directory anywhere inside (a `HEAD` of any type with `objects`, `refs` or a `commondir` file beside it), or anything in a SwiftPM `repositories/` store, at the top or under any `SourcePackages`, keeps the tree.  Names match in any case, and anything `find` matches as `.git` under its own case folding counts as one, whatever Python's lowercasing makes of the name.  No git command runs.  A walk that does not finish, or a folder in it that cannot be read, keeps the tree too.  `repository_hits` gives every hit the walk finds, in the same order, with where each one is; `repository_finding` is its first.

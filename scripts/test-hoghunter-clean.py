@@ -5307,8 +5307,8 @@ def test_test_cache_keeps_unproven_history_and_cleans_only_intermediates(hh):
         assert above_floor["applied_count"] == 0 and output.is_dir(), above_floor
         report = clean_main(hh, args, 30.0)
         assert report["applied_count"] == 1, report
-        assert any(c["op"] == "report" and "holds a git repository at SourcePackages/checkouts/dependency/.git" in c["reason"]
-                   for c in report["candidates"]), report
+        assert any(c["op"] == "report" and c["path"] == str(base) and "holds a git repository at " in c["reason"]
+                   and "SourcePackages/checkouts/dependency/.git" in c["reason"] for c in report["candidates"]), report
         assert not output.exists()
         assert all(p.exists() for p in (
             clone / ".git", clone / "main.swift", artifact, tree / "Build" / "Products",
@@ -5324,7 +5324,9 @@ def test_xcode_artifacts_rechecks_for_a_repository_before_removing_a_checkout(hh
         settle(tree, 30)
         hh.apply_candidate(candidate)
         held = f"holds a git repository at {tree.name}/SourcePackages/checkouts/dependency/.git"
-        assert not candidate.applied and candidate.refused == held, candidate
+        # It has no upstream, so its commit is its own (HH-302).
+        kept = f"{held}, kept: a package clone holds work of its own, or could not be checked"
+        assert not candidate.applied and candidate.refused == kept, candidate
         assert clone.is_dir()
 
 
@@ -5516,7 +5518,8 @@ def test_hh261_direct_child_xcode_scratch_keeps_a_swiftpm_mirror(hh):
 
 def _hh261_test_cache(hh, kind):
     """The app's test cache is read by two rules: xcode-artifacts per checkout
-    and xcode-scratch's test-cache sweep.  Neither takes the base now.  The
+    and xcode-scratch's test-cache sweep.  Neither takes a base used in the
+    last week (HH-302 lets xcode-artifacts take it after that).  The
     root's intermediates still go, because the rules before HH-261 took them
     with the whole root here, and the git-free gate finds no repository in
     them."""
@@ -5525,7 +5528,7 @@ def _hh261_test_cache(hh, kind):
         output = tree / "Build" / "Intermediates.noindex"
         blob(output / "XCBuildData" / "build.db")
         kept, rel = _hh261_put(home, tree / "SourcePackages", kind)
-        settle(base, 30)
+        settle(base, 3)
         assert not any(c.op == "delete" and c.path in (str(base), str(tree))
                        for c in hh.rule_xcode_artifacts()), kind
         found = hh.rule_xcode_scratch()
@@ -5536,6 +5539,219 @@ def _hh261_test_cache(hh, kind):
         report = clean_main(hh, ["--clean", "--json", "--categories=xcode-artifacts,xcode-scratch"], 30.0)
         assert report["applied_count"] == 1 and not output.exists(), (kind, report)
         assert kept.is_dir() and (tree / "Build" / "Products").is_dir() and base.is_dir(), kind
+
+
+# HH-302: a checkout's test builds go after a week unused, package clones and
+# all, when nothing in them is ours.
+
+def _spent_build(home, days=8):
+    """A built checkout's cache as a real one looks: SwiftPM's clone checked
+    out at a commit, its mirror, an unpacked artifact and a result bundle."""
+    _, base, tree = _test_cache_fixture(home)
+    packages = tree / "SourcePackages"
+    clone = upstream_clone(home, packages / "checkouts" / "dep")
+    run_git(clone, "checkout", "-q", "--detach", "HEAD")
+    swiftpm_mirror(home, packages / "repositories")
+    (packages / "workspace-state.json").write_text("{}", encoding="utf-8")
+    blob(packages / "artifacts" / "dep" / "Dep.xcframework" / "binary", size=10)
+    blob(tree / "Logs" / "Test" / "Test-HogHunter.xcresult" / "Data" / "d", size=10)
+    settle(base, days)
+    return base, tree, clone
+
+
+def _clean_test_builds(hh, free=300.0):
+    return clean_main(hh, ["--clean", "--json", "--categories=xcode-artifacts"], free)
+
+
+def test_hh302_a_test_build_unused_for_a_week_goes_with_its_package_clones(hh):
+    """At any free space, because nothing needs it."""
+    with fake_home(hh) as home, gates_open(hh):
+        base, _, _ = _spent_build(home)
+        report = _clean_test_builds(hh)
+        assert report["applied_count"] == 1 and not base.exists(), report
+        assert base.parent.is_dir() and (home / "upstream" / "dep" / "main.swift").is_file()
+
+
+def test_hh302_a_test_build_used_this_week_stays(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        base, tree, _ = _spent_build(home, 6)
+        assert "used in the last 7 days" in hh._hoghunter_lane_refusal(str(base))[0]
+        settle(base, 8)
+        assert hh._hoghunter_lane_refusal(str(base)) == (None, False), "the control"
+        age(tree / "Logs" / "Build", 6)  # a folder's own time counts too
+        assert "used in the last 7 days" in hh._hoghunter_lane_refusal(str(base))[0]
+        assert _clean_test_builds(hh)["applied_count"] == 0 and base.is_dir()
+
+
+def _own_commit(clone):
+    (clone / "own.swift").write_text("let own = 1\n", encoding="utf-8")
+    run_git(clone, "add", "own.swift")
+    run_git(clone, "commit", "-q", "-m", "own")
+
+
+def _plumbing_commit(clone):
+    """A commit HEAD never pointed at, so no log mentions it."""
+    def git(*args):
+        return subprocess.run(["/usr/bin/git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.com",
+                               *args], check=True, capture_output=True, text=True).stdout.strip()
+    return git("commit-tree", "-m", "own", git("rev-parse", "HEAD^{tree}"))
+
+
+def _tag_a_plumbing_commit(clone):
+    run_git(clone, "tag", "mine", _plumbing_commit(clone))
+
+
+def _spent_build_changes(base, tree, clone):
+    """What a person or an agent may have left, each with the reason it is kept."""
+    start = subprocess.run(["/usr/bin/git", "-C", str(clone), "rev-parse", "HEAD"], check=True,
+                           capture_output=True, text=True).stdout.strip()
+
+    def edit():
+        (clone / "main.swift").write_text("print(2)\n", encoding="utf-8")
+
+    def hidden_edit():
+        run_git(clone, "update-index", "--skip-worktree", "main.swift")
+        edit()
+
+    def stash():
+        edit()
+        run_git(clone, "stash")
+
+    def commit_left_behind():
+        _own_commit(clone)
+        run_git(clone, "checkout", "-q", start)
+
+    def commit_tagged_and_left_behind():
+        _own_commit(clone)
+        run_git(clone, "tag", "mine")
+        run_git(clone, "checkout", "-q", start)
+
+    def commit_pushed_to_its_origin():
+        """SwiftPM's origin is the mirror in the same cache, so a branch there
+        is no copy anywhere else."""
+        _own_commit(clone)
+        run_git(clone, "push", "-q", "origin", "HEAD:refs/heads/mine")
+
+    def branch_without_a_log_line():
+        """Plumbing writes no HEAD log, so only the refs tell."""
+        run_git(clone, "update-ref", "refs/heads/mine", _plumbing_commit(clone))
+
+    def put(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+
+    edited, own = "a package clone was edited", "a package clone holds work of its own"
+    return {
+        "an edit": (edit, edited),
+        "a hidden edit": (hidden_edit, edited),
+        "an untracked file": (lambda: put(clone / "fix.patch"), edited),
+        "a stash": (stash, own),
+        "a commit": (lambda: _own_commit(clone), own),
+        "a commit only the log reaches": (commit_left_behind, own),
+        "a commit only a tag reaches": (commit_tagged_and_left_behind, own),
+        "a commit pushed to its origin": (commit_pushed_to_its_origin, own),
+        "a branch with no log line": (branch_without_a_log_line, own),
+        "a linked worktree": (lambda: (clone / ".git" / "worktrees").mkdir(), own),
+        "a submodule store": (lambda: (clone / ".git" / "modules").mkdir(), own),
+        "no log": (lambda: (clone / ".git" / "logs" / "HEAD").unlink(), own),
+        "a repository in the products": (lambda: git_repo(tree / "Build" / "Products" / "work"), "the repository at Build/Products/work/.git is not one of SwiftPM's own"),
+        "a note": (lambda: put(tree / "Logs" / "findings.md"), "holds a note"),
+        "a key": (lambda: put(tree / "Build" / "Products" / "AuthKey.p8"), "AuthKey.p8"),
+        "a database": (lambda: put(tree / "Build" / "Products" / "app.sqlite3"), "app.sqlite3"),
+        "saved test results": (lambda: put(tree / "TestResults" / "qa.xcresult" / "d"), "saved test results"),
+        "a file beside the build": (lambda: put(base / "fl-91.patch"), "not one Xcode build"),
+        "a keep marker": (lambda: put(tree / "Logs" / ".janitor-keep"), "keep marker"),
+    }
+
+
+def test_hh302_anything_of_ours_keeps_a_spent_test_build(hh):
+    """Each change alone, aged with the rest so only what it is can keep the
+    builds, and beside a control that goes."""
+    with fake_home(hh) as home, gates_open(hh):
+        names = list(_spent_build_changes(*_spent_build(home)))
+    for name in names:
+        with fake_home(hh) as home, gates_open(hh):
+            base, tree, clone = _spent_build(home)
+            assert hh._hoghunter_lane_refusal(str(base)) == (None, False), ("the control", name)
+            change, reason = _spent_build_changes(base, tree, clone)[name]
+            change()
+            settle(base, 8)
+            why, listed = hh._hoghunter_lane_refusal(str(base))
+            assert why is not None and reason in why, (name, why)
+            report = _clean_test_builds(hh)
+            assert report["applied_count"] == 0 and clone.is_dir(), (name, report)
+            rows = [c["reason"] for c in report["candidates"] if c["path"] == str(base)]
+            # A keep marker is someone's own choice, so it is not listed.
+            assert listed == (name != "a keep marker") and len(rows) == int(listed), (name, rows)
+            assert all("report only" in row and reason in row for row in rows), (name, rows)
+
+
+def test_hh302_a_spent_test_build_in_use_stays(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        base, _, _ = _spent_build(home)
+        for probe, reason in (("repo_has_process_cwd", "a process runs from it"),
+                              ("process_names_path", "a running process names it"), ("tree_in_use", "held open")):
+            with mock.patch.object(hh, probe, return_value=True):
+                assert reason in hh._hoghunter_lane_refusal(str(base))[0], probe
+        with mock.patch.object(hh, "_git", return_value=None):
+            assert "could not be checked" in hh._hoghunter_lane_refusal(str(base))[0]
+        with mock.patch.object(hh, "changed_age_min", return_value=60.0):
+            assert "used in the last 7 days" in hh._hoghunter_lane_refusal(str(base))[0], "moved into place"
+        assert hh._hoghunter_lane_refusal(str(base)) == (None, False), "the control"
+
+
+def test_hh302_the_low_space_rule_and_this_one_agree_on_a_spent_test_build(hh):
+    """At 30 GB free xcode-scratch offers the same build's intermediates.  The
+    whole build goes first, and what is then missing is no failure."""
+    with fake_home(hh) as home, gates_open(hh):
+        base, tree, _ = _spent_build(home)
+        blob(tree / "Build" / "Intermediates.noindex" / "XCBuildData" / "build.db", 8)
+        settle(base, 8)
+        report = clean_main(hh, ["--clean", "--json", "--categories=xcode-artifacts,xcode-scratch"], 30.0)
+        assert not base.exists() and report["failed_count"] == 0, report
+
+
+def test_hh302_a_change_after_the_scan_keeps_a_spent_test_build(hh):
+    with fake_home(hh) as home, gates_open(hh):
+        base, _, clone = _spent_build(home)
+        candidate, = (c for c in hh.rule_xcode_artifacts() if c.path == str(base))
+        _own_commit(clone)
+        age_all(base, 8)  # not the base itself: its mtime is part of the identity the recheck holds it to
+        hh.apply_candidate(candidate)
+        assert not candidate.applied and "work of its own" in candidate.refused, candidate
+        assert (clone / "own.swift").is_file()
+
+
+def test_hh302_a_commit_no_log_and_no_branch_tells_of_is_the_known_limit(hh):
+    """A commit made without moving HEAD and reached only by a hand-made tag
+    looks like upstream's.  Written down in the rollout, not wished away."""
+    with fake_home(hh) as home, gates_open(hh):
+        base, _, clone = _spent_build(home)
+        _tag_a_plumbing_commit(clone)
+        settle(base, 8)
+        assert hh._hoghunter_lane_refusal(str(base)) == (None, False)
+
+
+def test_hh302_a_package_moved_to_another_version_still_goes(hh):
+    """What SwiftPM does when a package is updated: fetch, then check out."""
+    with fake_home(hh) as home, gates_open(hh):
+        base, _, clone = _spent_build(home)
+        up = home / "upstream" / "dep"
+        _own_commit(up)
+        run_git(up, "tag", "v2")
+        run_git(clone, "fetch", "-q", "--tags", "origin")
+        run_git(clone, "checkout", "-q", "-f", "v2")
+        settle(base, 8)
+        assert hh._hoghunter_lane_refusal(str(base)) == (None, False)
+
+
+def test_hh302_reading_a_test_result_does_not_keep_the_build_for_good(hh):
+    """xcresulttool writes database.sqlite3 into a bundle it reads."""
+    with fake_home(hh) as home, gates_open(hh):
+        base, tree, _ = _spent_build(home)
+        (tree / "Logs" / "Test" / "Test-HogHunter.xcresult" / "database.sqlite3").write_text("x", encoding="utf-8")
+        settle(base, 8)
+        assert hh._hoghunter_lane_refusal(str(base)) == (None, False)
 
 
 def test_hh261_test_cache_keeps_a_clean_swiftpm_clone_and_takes_only_intermediates(hh):
@@ -5863,9 +6079,9 @@ def test_hh261_xcode_artifacts_reports_a_checkout_whose_walk_ends_unread_after_a
         _, base, tree = _test_cache_fixture(home)
         upstream_clone(home, tree / "SourcePackages" / "checkouts" / "dep")
         mirror = swiftpm_mirror(home, tree / "SourcePackages" / "repositories")
-        settle(base, 30)
+        settle(base, 3)
         refusal, incomplete = hh._hoghunter_lane_refusal(str(base))
-        assert incomplete is False and refusal.endswith("SourcePackages/checkouts/dep/.git"), refusal
+        assert incomplete is False and "SourcePackages/checkouts/dep/.git, kept: used in" in refusal, refusal
         assert not any(c.path == str(base) for c in hh.rule_xcode_artifacts()), "the control: kept, no row"
         real_listdir = os.listdir
 
