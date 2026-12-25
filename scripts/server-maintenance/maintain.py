@@ -117,6 +117,8 @@ REFLOG_TIME = re.compile(rb"> (\d{9,11}) [+-]\d{4}(?:\t|$)")
 # No tree is started with less than this left of the work budget:  a tree cut
 # short has fresh timestamps and would wait out the age floor again.
 LANE_DEPS_TREE_RESERVE = 20
+# Holds an inode by name without reading it or following a link.
+PIN_FLAGS = getattr(os, "O_PATH", os.O_RDONLY | os.O_NONBLOCK) | os.O_NOFOLLOW
 LANE_SELECTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 LANE_DEPS_SKIP_OUTER_DIRS = frozenset(("test", "tests", "__tests__", "docs", ".build", "Fixtures"))
 SCRATCH_PRESERVE_DIRS = frozenset((".git", "node_modules", "bin", "bin-shim", "node26bin"))
@@ -977,6 +979,11 @@ class Maintenance:
         # A new assignment each cycle avoids permanently colliding large lanes.
         return hashlib.sha256(os.fsencode(f"{cycle}/{selector}")).digest()[0] % LANE_DEPS_SHARDS
 
+    def process_in_lane(self, lane_path):
+        """True when the last process inventory saw a working directory in this lane."""
+        lane_real = str(self.resolved(lane_path))
+        return any(cwd == lane_real or cwd.startswith(lane_real + "/") for cwd in self.process_cwds)
+
     def lane_is_idle(self, lane_path, age=LANE_DEPS_AGE):
         """True only when nothing shows work in this lane for LANE_IDLE_AGE:  no
         process sits inside it, its HEAD has not moved and no uncommitted file
@@ -987,8 +994,7 @@ class Maintenance:
         file in every lane at once.  A fact that cannot be read means the lane
         is in use."""
         fresh = lambda s: self.clock() - max(s.st_mtime, s.st_ctime) < LANE_IDLE_AGE
-        lane_real = str(self.resolved(lane_path))
-        if any(cwd == lane_real or cwd.startswith(lane_real + "/") for cwd in self.process_cwds):
+        if self.process_in_lane(lane_path):
             return False
         try:
             identity = self.lane_git_identity()
@@ -1256,14 +1262,23 @@ class Maintenance:
                 continue
             if self.protected(tree.parent):
                 raise ValueError("directory became protected")
+            # The walk can take many seconds, long enough for a seat to come back.
+            # Every gate is read again before the first unlink, the processes last.
             lane_root = self.lane_root_for(tree)
-            if lane_root is None or self.lane_tree_blocked_by_git(lane_root, tree):
+            if (lane_root is None or not self.lane_is_idle(lane_root, age)
+                    or self.lane_tree_blocked_by_git(lane_root, tree)):
+                continue
+            active = self.active_files()
+            if (self.process_in_lane(lane_root) or (before.st_dev, before.st_ino) in active
+                    or any((s.st_dev, s.st_ino) in active for _path, s, _is_dir, _is_link in entries)):
                 continue
             entries_removed = 0
             # Unlinking one name of a hard-linked file moves the ctime every other
             # name reports.  esbuild links its binary twice inside node_modules, and
             # reading that as a change left the second name and its folders behind.
-            unlinked = set()
+            # The exact ctime our own unlink left is read through a descriptor held
+            # across it, so any later change to the file still keeps the other names.
+            own_ctime = {}
             for path, s, _is_dir, is_link in sorted((e for e in entries if not e[2]), key=lambda e: e[0], reverse=True):
                 self.check()
                 parent = Path(path).parent
@@ -1271,12 +1286,12 @@ class Maintenance:
                     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 except OSError:
                     continue
+                pinned = None
                 try:
                     now = os.stat(Path(path).name, dir_fd=fd, follow_symlinks=False)
-                    if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) != (
-                            s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns):
-                        continue
-                    if now.st_ctime_ns != s.st_ctime_ns and (now.st_dev, now.st_ino) not in unlinked:
+                    inode = (now.st_dev, now.st_ino)
+                    if (*inode, now.st_size, now.st_mtime_ns, now.st_ctime_ns) != (
+                            s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, own_ctime.get(inode, s.st_ctime_ns)):
                         continue
                     if (now.st_dev, now.st_ino) in active:
                         continue
@@ -1284,13 +1299,27 @@ class Maintenance:
                         continue
                     if is_link and not stat.S_ISLNK(now.st_mode):
                         continue
+                    if now.st_nlink > 1:
+                        try:
+                            pinned = os.open(Path(path).name, PIN_FLAGS, dir_fd=fd)
+                        except OSError:
+                            continue
+                        held = os.fstat(pinned)
+                        if (held.st_dev, held.st_ino, held.st_ctime_ns) != (*inode, now.st_ctime_ns):
+                            continue
                     os.unlink(Path(path).name, dir_fd=fd)
-                    unlinked.add((now.st_dev, now.st_ino))
+                    if pinned is not None:
+                        left = os.fstat(pinned)
+                        if (left.st_size, left.st_mtime_ns, left.st_nlink) == (
+                                now.st_size, now.st_mtime_ns, now.st_nlink - 1):
+                            own_ctime[inode] = left.st_ctime_ns
                     entries_removed += 1
                     self.lane_deps_touched = True
                     if not is_link and now.st_nlink == 1:
                         self.credit_removed_bytes(now.st_dev, now.st_size)
                 finally:
+                    if pinned is not None:
+                        os.close(pinned)
                     os.close(fd)
             for path, _s, _is_dir, _is_link in sorted((e for e in entries if e[2]), key=lambda e: e[0], reverse=True):
                 self.check()

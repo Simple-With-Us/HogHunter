@@ -1121,6 +1121,39 @@ class MaintenanceTests(unittest.TestCase):
         self.assertFalse((lane / "node_modules").exists())
         self.assertEqual(result["removed_file_bytes"], 5)
 
+    def test_hard_linked_file_rewritten_after_our_first_unlink_survives(self):
+        # Same size and restored mtime:  only the ctime our own unlink left tells
+        # the rewrite apart from the unlink itself.
+        lane = self.linked_lane("App", "rewritten")
+        names = [lane / "node_modules" / d / "tool" for d in ("a", "b", "c")]
+        self.make_file("mnt/fleet-extra/apps/lanes/App/rewritten/node_modules/a/tool", b"12345")
+        for name in names[1:]:
+            name.parent.mkdir()
+            os.link(names[0], name)
+        real_open, real_unlink, seen = os.open, os.unlink, []
+
+        def unlink(*args, **kwargs):
+            real_unlink(*args, **kwargs)
+            seen.append("unlink")
+
+        def rewrite_before_the_next_name(path, *args, **kwargs):
+            if seen == ["unlink"]:
+                seen.append("rewrite")
+                old = names[0].stat()
+                names[0].write_bytes(b"54321")
+                os.utime(names[0], ns=(old.st_atime_ns, old.st_mtime_ns))
+                while names[0].stat().st_ctime_ns == old.st_ctime_ns:
+                    os.utime(names[0], ns=(old.st_atime_ns, old.st_mtime_ns))
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(m.os, "unlink", side_effect=unlink), \
+                patch.object(m.os, "open", side_effect=rewrite_before_the_next_name):
+            result = self.tool.execute("run", ["fleet-lane-deps"], True)
+        self.assertEqual(result["strategies"][0]["status"], "partial")
+        self.assertEqual([n.read_bytes() for n in names[:2]], [b"54321", b"54321"])
+        self.assertFalse(names[2].exists())
+        self.assertEqual(result["removed_file_bytes"], 0)
+
     def test_file_changed_after_the_recheck_still_survives(self):
         kept = self.lane_with_deps("changed", files=2)
         real_open = os.open
@@ -1217,6 +1250,41 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(self.tool.remove_lane_deps(candidates, progress=seat_returns), 1)
         self.assertFalse(any(f.exists() for f in first))
         self.assertTrue(second[0].exists())
+
+    def test_lane_taken_up_during_the_walk_of_its_own_tree_loses_nothing(self):
+        real_scandir = os.scandir
+        for how in ("cwd", "open file", "edit"):
+            with self.subTest(how):
+                slug = how.replace(" ", "-")
+                files = self.lane_with_deps(slug, files=3)
+                lane = self.tool.path(f"/mnt/fleet-extra/apps/lanes/App/{slug}")
+                cwds, held, status = set(), set(), []
+
+                def inventory():
+                    self.tool.process_cwds = set(cwds)
+                    return set(held)
+
+                def seat_returns(path, *args):
+                    if str(path) == str(lane / "node_modules"):
+                        if how == "cwd":
+                            cwds.add(str(lane / "src"))
+                        elif how == "open file":
+                            held.add((files[0].stat().st_dev, files[0].stat().st_ino))
+                        else:
+                            (lane / "new.ts").write_bytes(b"1")
+                            os.utime(lane / "new.ts", (self.now, self.now))
+                            status.append("?? new.ts\0")
+                    return real_scandir(path, *args)
+
+                self.tool.active_files = inventory
+                self.tool.runner = lambda argv, **_: (0, "".join(status) if "status" in argv else "")
+                candidates = self.tool.lane_deps_candidates(lane_scope=f"App/{slug}")
+                self.assertEqual(len(candidates), 1)
+                cwds.clear(), held.clear(), status.clear()
+                with patch.object(m.os, "scandir", side_effect=seat_returns):
+                    self.assertEqual(self.tool.remove_lane_deps(candidates), 0)
+                self.assertTrue(cwds or held or status, "the seat came back during the walk")
+                self.assertTrue(all(f.exists() for f in files))
 
     def test_process_inventory_records_working_directories(self):
         lane = self.linked_lane("App", "live")

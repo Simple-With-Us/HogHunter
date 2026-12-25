@@ -18,6 +18,7 @@ On December 25, 2026, between 1:25 AM and 7:35 AM, the fleet volume went from 86
 - With the fleet volume under pressure a scheduled run covers every lane, and the starting group moves on each four-hour slot.
 - At 85% used the age floor is 24 hours instead of 3 days (HH-249 decisions 2 and 5, the floor the Mac engine already uses).  Lanes with uncommitted edits keep 3 days.
 - New at every floor:  a lane is left alone if a process sits anywhere inside it, or if it was committed to or edited in the last 24 hours.
+- Every idle check is read again after a folder has been walked, just before its first file goes.
 - Largest folder first, and no folder is started without time to finish it.
 
 Which folder names count as regenerable has not changed, and neither have the Git ignore and tracked-file checks.  No lane, branch or commit is ever removed by this step.
