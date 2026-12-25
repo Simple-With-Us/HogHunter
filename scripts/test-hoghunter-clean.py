@@ -5697,7 +5697,36 @@ def test_hh302_a_spent_test_build_in_use_stays(hh):
             assert "could not be checked" in hh._hoghunter_lane_refusal(str(base))[0]
         with mock.patch.object(hh, "changed_age_min", return_value=60.0):
             assert "used in the last 7 days" in hh._hoghunter_lane_refusal(str(base))[0], "moved into place"
+        with mock.patch.object(hh, "process_names_path", side_effect=lambda p: p == base.name):
+            assert "a running process names it" in hh._hoghunter_lane_refusal(str(base))[0], \
+                "a process naming only the base's short name keeps it too"
         assert hh._hoghunter_lane_refusal(str(base)) == (None, False), "the control"
+
+
+def test_hh302_an_unfinished_age_walk_is_listed_not_called_recent_use(hh):
+    # A deep walk that cannot finish is a failed check, not a fresh build:
+    # it is listed with its own reason, so the strict check shows itself.
+    with fake_home(hh) as home, gates_open(hh):
+        base, _, _ = _spent_build(home)
+        with mock.patch.object(hh, "_deep_newest_age_min_if_known", return_value=None):
+            why, listed = hh._hoghunter_lane_refusal(str(base))
+        assert listed and "could not finish" in why and "used in the last 7 days" not in why, (why, listed)
+        assert hh._hoghunter_lane_refusal(str(base)) == (None, False), "the control"
+
+
+def test_tree_content_refusal_does_not_spend_its_budget_inside_git(hh):
+    # A clone's .git objects are never judged by tree_content_refusal, so
+    # they must not eat the walk cap and starve the rest of the tree.
+    with fake_home(hh) as home:
+        tree = home / "tree"
+        gitdir = tree / ".git" / "objects"
+        gitdir.mkdir(parents=True)
+        for i in range(30):
+            (gitdir / f"obj{i}").write_text("x", encoding="utf-8")
+        (tree / "keep.txt").write_text("x", encoding="utf-8")
+        with mock.patch.object(hh, "_MAX_WALK_ENTRIES", 10):
+            assert hh.tree_content_refusal(tree, lambda *a: None) is None, \
+                "30 unjudged .git entries must not exhaust a cap of 10"
 
 
 def test_hh302_the_low_space_rule_and_this_one_agree_on_a_spent_test_build(hh):

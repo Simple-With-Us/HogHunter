@@ -2420,7 +2420,7 @@ def _spent_test_build_refusal(base: Path, hits: Sequence[RepositoryFinding]) -> 
         return "a package clone holds work of its own, or could not be checked"
     if repo_has_process_cwd(s):
         return "a process runs from it"
-    if process_names_path(s):
+    if process_names_path(s) or process_names_path(base.name):
         return "a running process names it"
     return None
 
@@ -2451,7 +2451,12 @@ def _hoghunter_lane_refusal(s: str) -> tuple[str | None, bool]:
         return unread.reason, True
     if hits:
         # The ctime shows a base moved into place, which keeps its old mtimes.
-        if changed_age_min(s) < IDLE_MIN_SPENT_TEST_BUILD or _deep_newest_age_min(d) < IDLE_MIN_SPENT_TEST_BUILD:
+        if changed_age_min(s) < IDLE_MIN_SPENT_TEST_BUILD:
+            return f"{hits[0].reason}, kept: used in the last 7 days", False
+        deep_age = _deep_newest_age_min_if_known(d)
+        if deep_age is None:
+            return f"{hits[0].reason}, kept: the walk to tell when it was last used could not finish", True
+        if deep_age < IDLE_MIN_SPENT_TEST_BUILD:
             return f"{hits[0].reason}, kept: used in the last 7 days", False
         kept = _spent_test_build_refusal(d, hits)
         if kept is not None:
@@ -4120,7 +4125,12 @@ def tree_content_refusal(tree: Path, entry_refusal: Callable[[str, str, str, boo
                     reason = entry_refusal(entry.path, rel, entry.name, is_dir)
                     if reason:
                         return reason
-            if is_dir:
+            if is_dir and not (owned_on_device is None and entry.name == ".git"):
+                # A .git subtree is never judged here (child_judge is False for
+                # it and repository_refusal rules on the repository itself), so
+                # walking every object in it only spends the entry budget.
+                # The owned_on_device mode still walks it: that mode's own
+                # per-entry ownership and link checks are the point there.
                 stack.append((entry.path, rel, child_judge))
     return None
 
@@ -4932,16 +4942,15 @@ def _shallow_newest_age_min(tree: Path, levels: int = 2) -> float:
     return (time.time() - newest) / 60.0
 
 
-def _deep_newest_age_min(tree: Path) -> float:
-    """Minutes since the newest entry anywhere in the tree changed.
-
-    Every entry is seen, with no sampling cap.  A folder that cannot be read,
-    more than _MAX_WALK_ENTRIES entries or no time left reads as just now, so a
-    walk that cannot finish never makes a root look idle (review of PR 274).
-    """
+def _deep_newest_age_min_if_known(tree: Path) -> float | None:
+    """Minutes since the newest entry anywhere in the tree changed, or None
+    when the walk could not finish: a folder that cannot be read, more than
+    _MAX_WALK_ENTRIES entries, or no time left.  Callers that must say WHY a
+    tree is kept (HH-302's lane refusal) ask this, so an unfinished walk is
+    never reported as recent use."""
     limit = probe_timeout(60.0)
     if limit <= 0:
-        return 0.0
+        return None
     deadline = time.monotonic() + limit
     count = 0
     stack = [str(tree)]
@@ -4952,15 +4961,26 @@ def _deep_newest_age_min(tree: Path) -> float:
                 listing = list(entries)
             count += len(listing)
             if count > _MAX_WALK_ENTRIES or time.monotonic() > deadline:
-                return 0.0
+                return None
             for entry in listing:
                 st = entry.stat(follow_symlinks=False)
                 newest = max(newest, st.st_mtime)
                 if stat.S_ISDIR(st.st_mode):
                     stack.append(entry.path)
     except OSError:
-        return 0.0
+        return None
     return (time.time() - newest) / 60.0
+
+
+def _deep_newest_age_min(tree: Path) -> float:
+    """Minutes since the newest entry anywhere in the tree changed.
+
+    Every entry is seen, with no sampling cap.  A folder that cannot be read,
+    more than _MAX_WALK_ENTRIES entries or no time left reads as just now, so a
+    walk that cannot finish never makes a root look idle (review of PR 274).
+    """
+    age = _deep_newest_age_min_if_known(tree)
+    return 0.0 if age is None else age
 
 
 def _derived_data_output_entry_refusal(path: str, rel: str, name: str, is_dir: bool) -> str | None:
