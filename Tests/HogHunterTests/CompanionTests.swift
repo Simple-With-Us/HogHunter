@@ -590,10 +590,14 @@ final class CompanionStorageTelemetryTests: XCTestCase {
 final class CompanionAppStorageTests: XCTestCase {
 
     override func setUp() {
-        // Each test starts with a clean cache; the scanner is real, so leaving
-        // a populated cache from a previous test would make assertions order-
-        // dependent.
-        CompanionSnapshotBuilder.invalidateTopAppsCache()
+        // Each test starts with no list, no reader and nothing in flight, and
+        // the real walker, so a walk another test started cannot make
+        // assertions order-dependent.
+        CompanionSnapshotBuilder.resetTopAppsForTesting()
+    }
+
+    override func tearDown() {
+        CompanionSnapshotBuilder.resetTopAppsForTesting()
     }
 
     func testAppStorageRowRoundTripsThroughJSON() throws {
@@ -675,5 +679,79 @@ final class CompanionAppStorageTests: XCTestCase {
     func testCachedTopAppsStartsEmptyAfterInvalidate() {
         CompanionSnapshotBuilder.invalidateTopAppsCache()
         XCTAssertTrue(CompanionSnapshotBuilder.cachedTopApps().isEmpty)
+    }
+
+    // MARK: - The walk runs only while a phone is reading (HH-305)
+
+    private static func usage(_ bundleId: String, hiddenBytes: UInt64) -> StorageUsage {
+        StorageUsage(
+            bundleId: bundleId, name: bundleId, path: nil, isRunning: false,
+            bundleBytes: 0, hiddenBytes: hiddenBytes, slices: [], anyApproximate: false
+        )
+    }
+
+    func testAWalkNeedsAStaleListAndAPhoneThatFetches() {
+        typealias Decision = CompanionSnapshotBuilder.TopAppsDecision
+        let decide = CompanionSnapshotBuilder.topAppsDecision
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        // No list and no fetch: nothing starts.
+        XCTAssertEqual(decide(t0, false, nil, t0), .noReader)
+        // A fetch with no list starts the first walk.
+        XCTAssertEqual(decide(nil, false, t0.addingTimeInterval(30), t0.addingTimeInterval(30)), .walk)
+        // A list younger than ten minutes is kept, even for a phone that is reading.
+        XCTAssertEqual(decide(t0, false, t0.addingTimeInterval(30), t0.addingTimeInterval(9 * 60)), .fresh)
+        XCTAssertEqual(decide(t0, true, nil, t0.addingTimeInterval(30 * 60)), .inFlight)
+        // A stale list is walked again for a phone that fetched within two minutes...
+        XCTAssertEqual(decide(t0, false, t0.addingTimeInterval(630), t0.addingTimeInterval(660)), .walk)
+        // ...and not for one whose last fetch is older: that phone went to the background.
+        XCTAssertEqual(decide(t0, false, t0.addingTimeInterval(600), t0.addingTimeInterval(720)), .noReader)
+    }
+
+    func testNothingWalksUntilAPhoneFetchesTheSnapshot() async throws {
+        let walks = CompanionLocked(0)
+        CompanionSnapshotBuilder.topAppsWalker = { _ in
+            walks.withLock { $0 += 1 }
+            return [Self.usage("com.example.big", hiddenBytes: 900), Self.usage("com.example.small", hiddenBytes: 100)]
+        }
+        let refresh = { CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: { [] }, now: $0) }
+        let served = { CompanionSnapshotBuilder.noteSnapshotServed(now: $0) }
+        let t0 = Date()
+
+        // The old launch walk and the old timer: sharing alone used to walk here.
+        refresh(t0)
+        refresh(t0.addingTimeInterval(5 * 60))
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(walks.value, 0)
+        XCTAssertTrue(CompanionSnapshotBuilder.cachedTopApps().isEmpty)
+
+        // A phone fetches: one walk starts and its rows land, largest first.
+        served(t0.addingTimeInterval(6 * 60))
+        refresh(t0.addingTimeInterval(6 * 60))
+        for _ in 0..<100 where CompanionSnapshotBuilder.cachedTopApps().isEmpty {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(walks.value, 1)
+        XCTAssertEqual(CompanionSnapshotBuilder.cachedTopApps().map(\.bundleId), ["com.example.big", "com.example.small"])
+
+        // Fetch after fetch, and the timer nine minutes on: still the one walk.
+        served(t0.addingTimeInterval(8 * 60))
+        refresh(t0.addingTimeInterval(8 * 60))
+        refresh(t0.addingTimeInterval(15 * 60))
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(walks.value, 1, "a list younger than ten minutes is kept")
+
+        // Ten minutes after that walk started, a phone still fetching gets a new one...
+        let again = t0.addingTimeInterval(16 * 60 + 5)
+        served(again)
+        refresh(again)
+        for _ in 0..<100 where walks.value < 2 {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(walks.value, 2)
+
+        // ...and the timer alone, half an hour after the phone's last fetch, gets none.
+        refresh(again.addingTimeInterval(30 * 60))
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(walks.value, 2)
     }
 }

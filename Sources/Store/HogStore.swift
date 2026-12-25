@@ -2007,9 +2007,13 @@ final class HogStore: ObservableObject {
             }
         }
         companionServer.onSnapshotServed = { [weak self] in
+            // Each of these is refresh-on-demand: a fetch is the sign that a
+            // phone is reading, and nothing here runs while none is.
+            CompanionSnapshotBuilder.noteSnapshotServed()
             self?.refreshCompanionNetworkIfStale()
             self?.refreshCompanionMaintainIfStale()
             self?.refreshCompanionDrivesIfStale()
+            self?.refreshCompanionTopAppsIfStale()
         }
         companionServer.onRemoteMaintainRun = { [weak self] kind in
             guard let self else {
@@ -2885,18 +2889,17 @@ final class HogStore: ObservableObject {
         }
         refreshHistory()
         publishCompanion()
-        // First scan: capture the running bundle ids on main (the snapshot
-        // builder's scanner runs them off-thread, so we have to grab the
-        // value before handing a closure to the cache refresher).
-        let initialRunning = self.runningBundleIdsSnapshot()
-        CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: { initialRunning })
+        // The phone's app-storage list is not walked here.  The first snapshot
+        // a phone fetches starts that (HH-305), so sharing with no phone
+        // reading costs nothing.
         startCompanionTopAppsTimer()
     }
 
-    /// Re-scans the Mac's installed apps on the same 5-minute cadence the
-    /// `StorageStore` uses, so the phone's "Mac Storage by App" section
-    /// stays current while sharing is on.  The cache itself is the gate;
-    /// this just calls the public refresher.
+    /// Keeps the phone's "Mac Storage by App" section current while a phone is
+    /// reading: every five minutes it asks the builder for a refresh, and the
+    /// builder walks only when its list is stale and a phone fetched a
+    /// snapshot in the last two minutes.  With Share With iPhone on and no
+    /// phone reading, this starts nothing (HH-305).
     private func startCompanionTopAppsTimer() {
         companionTopAppsRefreshTask?.cancel()
         companionTopAppsRefreshTask = Task { @MainActor [weak self] in
@@ -3064,6 +3067,18 @@ final class HogStore: ObservableObject {
         CompanionNetworkCache.shared.refreshIfStale(completion: { [weak self] in
             Task { @MainActor [weak self] in self?.publishCompanion() }
         })
+    }
+
+    /// Asks for a fresh app-storage list for the phone's "Mac Storage by App"
+    /// section.  Called on the server queue each time a phone fetches a
+    /// snapshot.  The builder walks only when its list is stale and a phone
+    /// is reading (HH-305); the running bundle ids are read on the main actor,
+    /// so this hops there and returns at once.
+    nonisolated private func refreshCompanionTopAppsIfStale() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: { self.runningBundleIdsSnapshot() })
+        }
     }
 
     private func publishMaintainSettingsChange() {
