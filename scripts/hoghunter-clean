@@ -2366,16 +2366,25 @@ def _package_clone_is_as_downloaded(clone: Path) -> bool:
     return own is not None and own.returncode == 0 and not own.stdout.strip()
 
 
-def _test_build_entry_refusal(path: str, rel: str, name: str, is_dir: bool) -> str | None:
+def _test_build_entry_refusal(logs: str, path: str, rel: str, name: str, is_dir: bool) -> str | None:
     """A key, an archive, a project or a note anywhere in the builds, or a
-    result bundle outside Logs, where only a person or -resultBundlePath puts
-    one.  Reading a bundle makes xcresulttool write its database at the
-    bundle's top (all 5 of the 55 on the owner's Mac that have one, Dec 25),
-    which is not something a person put there."""
-    in_logs = "Logs" in rel.split("/")[:2]
-    if name.lower().endswith(".xcresult") and not in_logs:
-        return f"holds a test result saved outside Logs, {rel}"
-    if in_logs and os.path.dirname(rel).endswith(".xcresult") and name.startswith("database.sqlite3"):
+    result bundle outside `logs`, the build's own Logs folder: only a person or
+    -resultBundlePath puts one elsewhere, a Logs folder beside the build
+    included.  Xcode gives a saved bundle whatever name it is told, so one is
+    also known by its shape: a Data folder beside an Info.plist, or beside the
+    Staging folder of one that never finished.  Reading a bundle makes
+    xcresulttool write its database at the bundle's top (all 5 of the 55 on the
+    owner's Mac that have one, Dec 25), which is not something a person put
+    there."""
+    in_logs = rel == logs or rel.startswith(logs + "/")
+    if not in_logs:
+        if name.lower().endswith(".xcresult"):
+            return f"holds a test result saved outside Logs, {rel}"
+        beside = os.path.dirname(path)
+        if name == "Data" and is_dir and (os.path.lexists(os.path.join(beside, "Info.plist"))
+                                          or os.path.lexists(os.path.join(beside, "Staging"))):
+            return f"holds what looks like a test result saved outside Logs, {os.path.dirname(rel) or '.'}"
+    elif os.path.dirname(rel).endswith(".xcresult") and name.startswith("database.sqlite3"):
         return None
     return _derived_data_output_entry_refusal(path, rel, name, is_dir)
 
@@ -2411,7 +2420,8 @@ def _spent_test_build_refusal(base: Path, hits: Sequence[RepositoryFinding]) -> 
     # Only -resultBundlePath or a person makes this folder (HH-300).
     if os.path.lexists(root / "TestResults") or os.path.lexists(base / "TestResults"):
         return "it holds saved test results"
-    refusal = _derived_data_outputs_refusal(root) or tree_content_refusal(base, _test_build_entry_refusal)
+    entry_refusal = functools.partial(_test_build_entry_refusal, os.path.relpath(root / "Logs", base))
+    refusal = _derived_data_outputs_refusal(root) or tree_content_refusal(base, entry_refusal)
     if refusal:
         return refusal
     for hit in hits:

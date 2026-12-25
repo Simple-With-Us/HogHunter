@@ -5837,6 +5837,38 @@ def test_hh302_reading_a_test_result_does_not_keep_the_build_for_good(hh):
         assert hh._hoghunter_lane_refusal(str(base)) == (None, False)
 
 
+def test_hh302_a_result_saved_beside_the_build_or_under_another_name_keeps_it(hh):
+    """-resultBundlePath takes any folder and any name.  Only the build's own
+    Logs folder is Xcode's to fill, and Xcode ends every bundle there in
+    .xcresult."""
+    saved = {
+        "in a Logs folder beside the build": ("base", "Logs/Test/qa.xcresult", ("Info.plist", "Data/d")),
+        "with no ending": ("tree", "Build/Products/qa-run", ("Info.plist", "Data/d")),
+        "with another ending, beside the build": ("base", "SDKStatCaches.noindex/qa.results", ("Info.plist", "Data/d")),
+        "that never finished": ("tree", "Build/Products/qa-run", ("Staging/s", "Data/d")),
+    }
+    for why, (where, place, files) in saved.items():
+        with fake_home(hh) as home, gates_open(hh):
+            base, tree, _ = _spent_build(home)
+            settle(base, 8)
+            assert hh._hoghunter_lane_refusal(str(base)) == (None, False), "the control"
+            for rel in files:
+                f = {"base": base, "tree": tree}[where] / place / rel
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text("x", encoding="utf-8")
+            settle(base, 8)
+            reason = hh._hoghunter_lane_refusal(str(base))[0]
+            assert reason and "saved outside Logs" in reason, (why, reason)
+    with fake_home(hh) as home, gates_open(hh):
+        base, tree, _ = _spent_build(home)
+        app = tree / "Build" / "Products" / "Debug" / "HogHunter.app" / "Contents"
+        (app / "Resources" / "Data").mkdir(parents=True)
+        for f in (app / "Info.plist", app / "Resources" / "Data" / "d"):
+            f.write_text("x", encoding="utf-8")
+        settle(base, 8)
+        assert hh._hoghunter_lane_refusal(str(base)) == (None, False), "an app's own Info.plist and data are output"
+
+
 def test_hh261_test_cache_keeps_a_clean_swiftpm_clone_and_takes_only_intermediates(hh):
     _hh261_test_cache(hh, "clone")
 

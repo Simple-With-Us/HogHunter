@@ -12,7 +12,7 @@ Owner decision, Fri, Dec 25, 2026, in the Claude session.  Asked "May Hog Hunte
 
 - Nothing in it changed for 7 days, by a walk of every entry, and the folder itself was not moved into place in that time.
 - It is one Xcode build and nothing else: the identity `xcode-scratch` uses, with only Xcode's own caches beside it.
-- Nothing in it is a key, an archive, a project or a note, and there is no `TestResults` folder and no result bundle outside `Logs`, which only `-resultBundlePath` or a person makes.
+- Nothing in it is a key, an archive, a project or a note, and there is no `TestResults` folder and no result bundle outside the build's own `Logs`, which only `-resultBundlePath` or a person makes.  Xcode saves one under any name it is given (checked on the Mac), so a `Data` folder beside an `Info.plist` or a `Staging` folder counts as one too.
 - Every repository in it sits in the build's own `SourcePackages/checkouts` or `SourcePackages/repositories`.
 - Every clone is as SwiftPM downloaded it (`_package_clone_is_as_downloaded`, below).
 - No build runs, and no process holds it open, runs from it or names it.  No keep marker is in it.
