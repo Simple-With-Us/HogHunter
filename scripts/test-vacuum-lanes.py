@@ -1801,6 +1801,13 @@ class TestDerivedDataContents(unittest.TestCase):
         self.assertEqual(lanes.derived_data_blocker(str(root / "App-abc")), "", "only a folder of that name is judged")
         self.assertEqual(lanes.derived_data_blocker(str(self.sb.home / "gone" / "DerivedData")), "")
 
+    def test_what_sits_inside_xcodes_own_folders_is_not_protected(self) -> None:
+        """The known limit of the check, written down so nobody relies on more.  HH-301 is to change it."""
+        for name in ("App-abc/Logs/Test/T.xcresult/Data/d", "App-abc/Build/qa.xcresult/Data/d", "Build/fix.patch"):
+            root = self.sb.home / name.replace("/", "-") / "DerivedData"
+            self.put(root, name)
+            self.assertEqual(lanes.derived_data_blocker(str(root)), "", name)
+
     @unittest.skipIf(os.geteuid() == 0, "root reads everything")
     def test_an_unreadable_folder_is_kept(self) -> None:
         root = self.sb.home / "DerivedData"

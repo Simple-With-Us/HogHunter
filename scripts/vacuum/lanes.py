@@ -1002,7 +1002,10 @@ def derived_data_blocker(folder: str) -> str:
 
     Agents pass `-derivedDataPath DerivedData/<task>` and keep screenshots, patches and logs beside the build, all
     of it ignored by git.  On December 25, 2026 the pressure step deleted such a folder whole (HH-300).  So every
-    entry must be one Xcode writes, either here or one project folder down.  Anything else keeps the folder."""
+    entry must be one Xcode writes, either here or one project folder down.  Anything else keeps the folder.
+
+    It does not look inside the folders Xcode owns.  A result bundle in Logs/Test, or a file saved by hand under
+    Build, still goes with the rest, so proof has to be kept outside DerivedData (HH-301)."""
     if os.path.basename(folder) != "DerivedData" or os.path.islink(folder):
         return ""
     try:
