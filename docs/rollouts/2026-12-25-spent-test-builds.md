@@ -8,14 +8,16 @@ Owner decision, Fri, Dec 25, 2026, in the Claude session.  Asked "May Hog Hunte
 
 ## What Changed
 
-`_hoghunter_lane_refusal` in `scripts/hoghunter-clean` lets a checkout's folder go with its repositories when all of this holds, at the scan and again right before the delete:
+`_hoghunter_lane_refusal` in `scripts/hoghunter-clean` lets a checkout's folder go, its repositories included, when all of this holds, at the scan and again right before the delete:
 
 - Nothing in it changed for 7 days, by a walk of every entry, and the folder itself was not moved into place in that time.
 - It is one Xcode build and nothing else: the identity `xcode-scratch` uses, with only Xcode's own caches beside it.
-- Nothing in it is a key, an archive, a project or a note, and there is no `TestResults` folder, which only `-resultBundlePath` or a person makes.
+- Nothing in it is a key, an archive, a project or a note, and there is no `TestResults` folder and no result bundle outside `Logs`, which only `-resultBundlePath` or a person makes.
 - Every repository in it sits in the build's own `SourcePackages/checkouts` or `SourcePackages/repositories`.
 - Every clone is as SwiftPM downloaded it (`_package_clone_is_as_downloaded`, below).
 - No build runs, and no process holds it open, runs from it or names it.  No keep marker is in it.
+
+A folder without repositories, from a build that never resolved its packages, is held to the same terms.  Before this change it went after 90 minutes with none of these checks (review of PR 502).
 
 A folder used within the week is kept as before.  There is no free-space line: nothing needs these files, and a rebuild makes them again.  A folder past its week that one of these checks keeps is a report row with the reason, so a check that is too strict shows itself.
 
@@ -33,6 +35,6 @@ The check ran on the owner's Mac against all 64 SwiftPM checkouts found in 17 bu
 
 ## Tests
 
-`test_hh302_*` in `scripts/test-hoghunter-clean.py`: a spent build goes at 300 GB free, one used 6 days ago stays, and 19 things a person or an agent may have left each keep it alone, aged with the rest and beside a control that goes.  Each check was taken out in turn, and a test failed each time.  The new tests fail on the engine before this change.  Three HH-261 tests now age their fixture 3 days instead of 30, where the older rule still decides.
+`test_hh302_*` in `scripts/test-hoghunter-clean.py`: a spent build goes at 300 GB free, one used 6 days ago stays, and 21 things a person or an agent may have left each keep it alone, aged with the rest and beside a control that goes.  Each check was taken out in turn, and a test failed each time.  The new tests fail on the engine before this change.  Three HH-261 tests now age their fixture 3 days instead of 30, where the older rule still decides.
 
 No scheduled delete has been seen yet.  On the day this was written no checkout on the Mac had a build folder there, so the first one can go a week after the next build.

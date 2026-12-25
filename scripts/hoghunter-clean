@@ -2367,24 +2367,29 @@ def _package_clone_is_as_downloaded(clone: Path) -> bool:
 
 
 def _test_build_entry_refusal(path: str, rel: str, name: str, is_dir: bool) -> str | None:
-    """A key, an archive, a project or a note anywhere in the builds.  Reading
-    a result bundle makes xcresulttool write its database into it, which is not
-    something a person put there."""
-    if os.path.dirname(rel).endswith(".xcresult") and name.startswith("database.sqlite3"):
+    """A key, an archive, a project or a note anywhere in the builds, or a
+    result bundle outside Logs, where only a person or -resultBundlePath puts
+    one.  Reading a bundle makes xcresulttool write its database at the
+    bundle's top (all 5 of the 55 on the owner's Mac that have one, Dec 25),
+    which is not something a person put there."""
+    in_logs = "Logs" in rel.split("/")[:2]
+    if name.lower().endswith(".xcresult") and not in_logs:
+        return f"holds a test result saved outside Logs, {rel}"
+    if in_logs and os.path.dirname(rel).endswith(".xcresult") and name.startswith("database.sqlite3"):
         return None
     return _derived_data_output_entry_refusal(path, rel, name, is_dir)
 
 
 def _spent_test_build_refusal(base: Path, hits: Sequence[RepositoryFinding]) -> str | None:
-    """Why a checkout's Debug builds that hold SwiftPM's repositories must
-    stay although unused for a week, or None (HH-302, owner decision of Dec
-    25, 2026: "Yes" to deleting Hog Hunter's own test builds by itself once
-    unused for a week).
+    """Why a checkout's Debug builds must stay although unused for a week, or
+    None (HH-302, owner decision of Dec 25, 2026: "Yes" to deleting Hog
+    Hunter's own test builds by itself once unused for a week).
 
-    `hits` is every repository a finished walk of the base found.  The whole
-    base must be Xcode's own layout, with nothing in it a rebuild does not
-    bring back; every repository must sit in the build's own SwiftPM stores;
-    and every package clone must be as SwiftPM downloaded it.
+    `hits` is every repository a finished walk of the base found, none for a
+    build that never resolved its packages.  The whole base must be Xcode's
+    own layout, with nothing in it a rebuild does not bring back; every
+    repository must sit in the build's own SwiftPM stores; and every package
+    clone must be as SwiftPM downloaded it.
 
     A person's own files under Build or Logs are not told apart from output,
     as in every DerivedData delete, and a commit pushed into SwiftPM's mirror
@@ -2406,7 +2411,7 @@ def _spent_test_build_refusal(base: Path, hits: Sequence[RepositoryFinding]) -> 
     # Only -resultBundlePath or a person makes this folder (HH-300).
     if os.path.lexists(root / "TestResults") or os.path.lexists(base / "TestResults"):
         return "it holds saved test results"
-    refusal = tree_content_refusal(base, _test_build_entry_refusal)
+    refusal = _derived_data_outputs_refusal(root) or tree_content_refusal(base, _test_build_entry_refusal)
     if refusal:
         return refusal
     for hit in hits:
@@ -2442,25 +2447,26 @@ def _hoghunter_lane_refusal(s: str) -> tuple[str | None, bool]:
     verdict = holds_keep_sentinel(s, probe_timeout(60.0))
     if verdict.found or not verdict.known:
         return "holds a keep marker, or the look failed", False
-    # A repository inside keeps the checkout's builds, as it keeps the same
-    # base in xcode-scratch's test-cache sweep (HH-261), until they have gone
-    # unused for a week and hold only SwiftPM's untouched downloads (HH-302).
+    # Every checkout's builds stay a week, and then go only when nothing in
+    # them is ours, SwiftPM's untouched downloads aside (HH-302).  A base with
+    # no repository inside is asked the same: it used to go after 90 minutes
+    # with none of these checks (review of PR 502).
     hits = list(repository_hits(d))
     unread = next((hit for hit in hits if hit.incomplete_walk), None)
     if unread is not None:
         return unread.reason, True
-    if hits:
-        # The ctime shows a base moved into place, which keeps its old mtimes.
-        if changed_age_min(s) < IDLE_MIN_SPENT_TEST_BUILD:
-            return f"{hits[0].reason}, kept: used in the last 7 days", False
-        deep_age = _deep_newest_age_min_if_known(d)
-        if deep_age is None:
-            return f"{hits[0].reason}, kept: the walk to tell when it was last used could not finish", True
-        if deep_age < IDLE_MIN_SPENT_TEST_BUILD:
-            return f"{hits[0].reason}, kept: used in the last 7 days", False
-        kept = _spent_test_build_refusal(d, hits)
-        if kept is not None:
-            return f"{hits[0].reason}, kept: {kept}", True
+    found = f"{hits[0].reason}, " if hits else ""
+    # The ctime shows a base moved into place, which keeps its old mtimes.
+    if changed_age_min(s) < IDLE_MIN_SPENT_TEST_BUILD:
+        return f"{found}kept: used in the last 7 days", False
+    deep_age = _deep_newest_age_min_if_known(d)
+    if deep_age is None:
+        return f"{found}kept: the walk to tell when it was last used could not finish", True
+    if deep_age < IDLE_MIN_SPENT_TEST_BUILD:
+        return f"{found}kept: used in the last 7 days", False
+    kept = _spent_test_build_refusal(d, hits)
+    if kept is not None:
+        return f"{found}kept: {kept}", True
     if tree_in_use(s):
         return "held open", False
     return None, False
@@ -4998,6 +5004,15 @@ def _derived_data_output_entry_refusal(path: str, rel: str, name: str, is_dir: b
 _DERIVED_DATA_OUTPUTS = (("Build", "Products"), ("SourcePackages", "artifacts"))
 
 
+def _derived_data_outputs_refusal(tree: Path) -> str | None:
+    """Why an output folder of this root is not a folder, or None."""
+    for parts in _DERIVED_DATA_OUTPUTS:
+        sub = tree.joinpath(*parts)
+        if os.path.lexists(sub) and not stat.S_ISDIR(os.lstat(sub).st_mode):
+            return f"{'/'.join(parts)} is not a directory"
+    return None
+
+
 def _derived_data_precious_refusal(tree: Path) -> str | None:
     """Why something precious anywhere in this root keeps it, or None.
 
@@ -5005,11 +5020,7 @@ def _derived_data_precious_refusal(tree: Path) -> str | None:
     only the build output: a key dropped in Logs would otherwise be deleted
     with the root (review of PR 274).  A walk that cannot finish keeps it.
     """
-    for parts in _DERIVED_DATA_OUTPUTS:
-        sub = tree.joinpath(*parts)
-        if os.path.lexists(sub) and not stat.S_ISDIR(os.lstat(sub).st_mode):
-            return f"{'/'.join(parts)} is not a directory"
-    return tree_content_refusal(tree, _derived_data_output_entry_refusal)
+    return _derived_data_outputs_refusal(tree) or tree_content_refusal(tree, _derived_data_output_entry_refusal)
 
 
 def _xcode_scratch_content_refusal(tree: Path) -> str | None:

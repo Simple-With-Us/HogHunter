@@ -2034,12 +2034,23 @@ def test_app_caches_finds_an_idle_app_cache(hh):
         shutil.rmtree(home, ignore_errors=True)
 
 
-def _hoghunter_debug_builds(home):
+def _hoghunter_debug_builds(home, lanes=("lane-one-aaaa", "lane-two-bbbb")):
+    """Each checkout's builds as Xcode leaves them, idle for a month, so that
+    the one gate a test closes is the only thing that can keep them."""
     root = home / "Library" / "Caches" / "HogHunterDerivedData"
-    for lane in ("lane-one-aaaa", "lane-two-bbbb"):
-        (root / lane).mkdir(parents=True)
-        (root / lane / "blob.bin").write_bytes(b"x" * 1024)
+    for lane in lanes:
+        _test_cache_fixture(home, lane)
     return root
+
+
+@contextlib.contextmanager
+def _month_idle(hh, home):
+    """ctime cannot be faked, and no process here uses the builds."""
+    with mock.patch.object(hh, "HOME", home), \
+         mock.patch.object(hh, "changed_age_min", return_value=10.0 ** 9), \
+         mock.patch.object(hh, "process_names_path", return_value=False), \
+         mock.patch.object(hh, "repo_has_process_cwd", return_value=False):
+        yield
 
 
 def test_xcode_artifacts_sweeps_each_idle_hoghunter_checkout(hh):
@@ -2048,7 +2059,7 @@ def test_xcode_artifacts_sweeps_each_idle_hoghunter_checkout(hh):
     home = Path(tempfile.mkdtemp(prefix="hhclean-home-"))
     try:
         root = _hoghunter_debug_builds(home)
-        with mock.patch.object(hh, "HOME", home), \
+        with _month_idle(hh, home), \
              mock.patch.object(hh, "proc_count", return_value=0), \
              mock.patch.object(hh, "proc_count_exact", return_value=0), \
              mock.patch.object(hh, "tree_in_use", return_value=False), \
@@ -2068,7 +2079,7 @@ def test_xcode_artifacts_keeps_hoghunter_checkouts_during_a_build(hh):
     try:
         _hoghunter_debug_builds(home)
         for busy in ("xcodebuild", "clang", "swift-frontend"):
-            with mock.patch.object(hh, "HOME", home), \
+            with _month_idle(hh, home), \
                  mock.patch.object(hh, "proc_count", side_effect=lambda name: int(name == busy)), \
                  mock.patch.object(hh, "proc_count_exact", side_effect=lambda name: int(name == busy)), \
                  mock.patch.object(hh, "tree_in_use", return_value=False), \
@@ -2082,7 +2093,7 @@ def test_xcode_artifacts_reads_a_failed_build_probe_as_busy(hh):
     home = Path(tempfile.mkdtemp(prefix="hhclean-home-"))
     try:
         _hoghunter_debug_builds(home)
-        with mock.patch.object(hh, "HOME", home), \
+        with _month_idle(hh, home), \
              mock.patch.object(hh, "proc_count", return_value=hh.PROBE_FAILED), \
              mock.patch.object(hh, "proc_count_exact", return_value=hh.PROBE_FAILED), \
              mock.patch.object(hh, "tree_in_use", return_value=False), \
@@ -2544,7 +2555,7 @@ def test_xcode_policy_row_says_where_the_setting_folder_is_read(hh):
 
 
 def _lanes_found_with_open_gates(hh, home, **patches):
-    with mock.patch.object(hh, "HOME", home), \
+    with _month_idle(hh, home), \
          mock.patch.object(hh, "proc_count", return_value=0), \
          mock.patch.object(hh, "proc_count_exact", return_value=0), \
          mock.patch.object(hh, "tree_in_use", return_value=False), \
@@ -2607,12 +2618,10 @@ def test_a_keep_marker_above_the_lanes_keeps_them_all(hh):
 def test_one_busy_hoghunter_checkout_does_not_keep_the_others(hh):
     home = Path(tempfile.mkdtemp(prefix="hhclean-home-"))
     try:
-        root = _hoghunter_debug_builds(home)
+        root = _hoghunter_debug_builds(home, ("lane-one-aaaa", "lane-two-bbbb", "lane-three-cccc"))
         busy, held = str(root / "lane-one-aaaa"), str(root / "lane-two-bbbb")
         idle = root / "lane-three-cccc"
-        idle.mkdir()
-        (idle / "blob.bin").write_bytes(b"x")
-        with mock.patch.object(hh, "HOME", home), \
+        with _month_idle(hh, home), \
              mock.patch.object(hh, "proc_count", return_value=0), \
              mock.patch.object(hh, "proc_count_exact", return_value=0), \
              mock.patch.object(hh, "tree_in_use", side_effect=lambda p: p == held), \
@@ -2628,10 +2637,10 @@ def test_a_keep_marker_protects_a_hoghunter_checkout(hh):
     home = Path(tempfile.mkdtemp(prefix="hhclean-home-"))
     try:
         root = _hoghunter_debug_builds(home)
-        (root / "lane-one-aaaa" / "Build").mkdir()
-        (root / "lane-one-aaaa" / "Build" / hh.KEEP_SENTINEL).write_text("")
+        built, = (root / "lane-one-aaaa").glob("HogHunter-*/Build")
+        (built / hh.KEEP_SENTINEL).write_text("")
         (root / "lane-two-bbbb" / hh.KEEP_SENTINEL).write_text("")
-        with mock.patch.object(hh, "HOME", home), \
+        with _month_idle(hh, home), \
              mock.patch.object(hh, "proc_count", return_value=0), \
              mock.patch.object(hh, "proc_count_exact", return_value=0), \
              mock.patch.object(hh, "tree_in_use", return_value=False), \
@@ -2648,7 +2657,7 @@ def test_a_failed_lsof_listing_keeps_a_hoghunter_checkout(hh):
     home = Path(tempfile.mkdtemp(prefix="hhclean-home-"))
     try:
         _hoghunter_debug_builds(home)
-        with mock.patch.object(hh, "HOME", home), \
+        with _month_idle(hh, home), \
              mock.patch.object(hh, "proc_count", return_value=0), \
              mock.patch.object(hh, "proc_count_exact", return_value=0), \
              mock.patch.object(hh, "_load_open_snapshot", return_value=None), \
@@ -2659,13 +2668,10 @@ def test_a_failed_lsof_listing_keeps_a_hoghunter_checkout(hh):
         shutil.rmtree(home, ignore_errors=True)
 
 
-def _hoghunter_lane_candidate(hh, home, subfolder=None):
+def _hoghunter_lane_candidate(hh, home):
     """One lane the scan accepted, and the root it lives in."""
-    root = _hoghunter_debug_builds(home)
-    shutil.rmtree(root / "lane-two-bbbb")
-    if subfolder:
-        (root / "lane-one-aaaa" / subfolder).mkdir()
-    with mock.patch.object(hh, "HOME", home), \
+    root = _hoghunter_debug_builds(home, ("lane-one-aaaa",))
+    with _month_idle(hh, home), \
          mock.patch.object(hh, "proc_count", return_value=0), \
          mock.patch.object(hh, "proc_count_exact", return_value=0), \
          mock.patch.object(hh, "tree_in_use", return_value=False), \
@@ -2679,7 +2685,9 @@ def _hoghunter_lane_candidate(hh, home, subfolder=None):
 def _apply_with_open_gates(hh, candidate, **overrides):
     gates = {"proc_count": 0, "proc_count_exact": 0, "tree_in_use": False, "touched_since": False}
     gates.update(overrides)
-    with mock.patch.object(hh, "proc_count", return_value=gates["proc_count"]), \
+    home = Path(candidate.path).parents[3]
+    with _month_idle(hh, home), \
+         mock.patch.object(hh, "proc_count", return_value=gates["proc_count"]), \
          mock.patch.object(hh, "proc_count_exact", return_value=gates["proc_count_exact"]), \
          mock.patch.object(hh, "tree_in_use", return_value=gates["tree_in_use"]), \
          mock.patch.object(hh, "touched_since", return_value=gates["touched_since"]):
@@ -2729,14 +2737,15 @@ def test_a_hoghunter_checkout_used_after_the_scan_is_kept(hh):
 def test_a_keep_marker_added_after_the_scan_keeps_a_hoghunter_checkout(hh):
     home = Path(tempfile.mkdtemp(prefix="hhclean-home-"))
     try:
-        # The subfolder exists before the scan, so the marker leaves the lane
-        # folder's own mtime alone and only the recheck's walk can find it.
-        candidate, lane = _hoghunter_lane_candidate(hh, home, subfolder="Build")
-        (lane / "Build" / hh.KEEP_SENTINEL).write_text("")
+        # The marker lands two folders down, so the lane folder's own mtime
+        # stays old and only the recheck's walk can find it.
+        candidate, lane = _hoghunter_lane_candidate(hh, home)
+        built, = lane.glob("HogHunter-*/Build")
+        (built / hh.KEEP_SENTINEL).write_text("")
         _apply_with_open_gates(hh, candidate)
         assert candidate.refused == "holds a keep marker, or the look failed", candidate
         assert not candidate.applied
-        assert (lane / "Build" / hh.KEEP_SENTINEL).exists()
+        assert (built / hh.KEEP_SENTINEL).exists()
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
@@ -2750,7 +2759,7 @@ def test_a_marker_walk_that_fails_at_the_recheck_keeps_a_hoghunter_checkout(hh):
             _apply_with_open_gates(hh, candidate)
         assert candidate.refused == "holds a keep marker, or the look failed", candidate
         assert not candidate.applied
-        assert (lane / "blob.bin").exists()
+        assert list(lane.glob("HogHunter-*/Build/Products"))
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
@@ -2759,7 +2768,7 @@ def test_a_marker_walk_that_fails_at_the_scan_keeps_a_hoghunter_checkout(hh):
     home = Path(tempfile.mkdtemp(prefix="hhclean-home-"))
     try:
         _hoghunter_debug_builds(home)
-        with mock.patch.object(hh, "HOME", home), \
+        with _month_idle(hh, home), \
              mock.patch.object(hh, "proc_count", return_value=0), \
              mock.patch.object(hh, "proc_count_exact", return_value=0), \
              mock.patch.object(hh, "tree_in_use", return_value=False), \
@@ -2777,7 +2786,7 @@ def test_the_hoghunter_checkout_loop_stops_at_the_scan_deadline(hh):
     try:
         _hoghunter_debug_builds(home)
         walk = mock.Mock(return_value=hh.MarkerVerdict(False, True))
-        with mock.patch.object(hh, "HOME", home), \
+        with _month_idle(hh, home), \
              mock.patch.object(hh, "proc_count", return_value=0), \
              mock.patch.object(hh, "proc_count_exact", return_value=0), \
              mock.patch.object(hh, "tree_in_use", return_value=False), \
@@ -5660,6 +5669,10 @@ def _spent_build_changes(base, tree, clone):
         "a database": (lambda: put(tree / "Build" / "Products" / "app.sqlite3"), "app.sqlite3"),
         "saved test results": (lambda: put(tree / "TestResults" / "qa.xcresult" / "d"), "saved test results"),
         "a file beside the build": (lambda: put(base / "fl-91.patch"), "not one Xcode build"),
+        "a result saved in the products": (lambda: put(tree / "Build" / "Products" / "qa.xcresult" / "Info.plist"),
+                                           "a test result saved outside Logs"),
+        "a products file": (lambda: (shutil.rmtree(tree / "Build" / "Products"), put(tree / "Build" / "Products")),
+                            "Build/Products is not a directory"),
         "a keep marker": (lambda: put(tree / "Logs" / ".janitor-keep"), "keep marker"),
     }
 
@@ -5684,6 +5697,27 @@ def test_hh302_anything_of_ours_keeps_a_spent_test_build(hh):
             # A keep marker is someone's own choice, so it is not listed.
             assert listed == (name != "a keep marker") and len(rows) == int(listed), (name, rows)
             assert all("report only" in row and reason in row for row in rows), (name, rows)
+
+
+def test_hh302_a_build_without_packages_is_held_to_the_same_terms(hh):
+    """A build that never resolved its packages holds no repository.  It used
+    to go after 90 minutes with nothing asked about what it held."""
+    with fake_home(hh) as home, gates_open(hh):
+        _, base, tree = _test_cache_fixture(home)
+        settle(base, 6)
+        assert hh._hoghunter_lane_refusal(str(base)) == ("kept: used in the last 7 days", False)
+        for rel, reason in (("TestResults/qa.xcresult/d", "saved test results"), ("Logs/findings.md", "holds a note")):
+            mine = tree / rel
+            mine.parent.mkdir(parents=True, exist_ok=True)
+            mine.write_text("x", encoding="utf-8")
+            settle(base, 8)
+            why, listed = hh._hoghunter_lane_refusal(str(base))
+            assert reason in why and listed, (rel, why)
+            assert _clean_test_builds(hh)["applied_count"] == 0 and mine.is_file(), rel
+            shutil.rmtree(tree / "TestResults", ignore_errors=True)
+            mine.unlink(missing_ok=True)
+        settle(base, 8)
+        assert _clean_test_builds(hh)["applied_count"] == 1 and not base.exists()
 
 
 def test_hh302_a_spent_test_build_in_use_stays(hh):
