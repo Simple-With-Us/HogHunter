@@ -92,6 +92,7 @@ from vacuum.config import default_keep_worktree_regex, load_config, step_enabled
 from vacuum.engine import VacuumEngine  # noqa: E402
 from vacuum.janitor import apply_retire_worktrees, plan_retire_worktrees, retire_worktrees  # noqa: E402
 from vacuum.models import RunRecord, StepResult, StepStatus, TriggerKind  # noqa: E402
+from vacuum.store import VacuumStore  # noqa: E402
 from vacuum import budget as _vacuum_budget  # noqa: E402
 
 # The lane check asks ps once per process whether the host already has stuck lsof
@@ -2603,6 +2604,23 @@ class TestEngineRun(unittest.TestCase):
         self.assertFalse(self.lane.exists())
         self.assertGreater(step.bytes_freed, 0)
         self.assertIn("worktree remove", step.reason)
+
+    def test_a_real_run_leaves_a_closed_lane_alone_and_its_history_names_it(self) -> None:
+        head = self.sb.head(self.lane)
+        for number, name in ((7, "PR #7"), (None, "the PR")):
+            with self.subTest(pr_number=number):
+                self.doctor = doctor_returning(self.sb.report([self.sb.row(self.lane, pr_state="CLOSED", pr_number=number)]))
+                runner = Runner()
+                _engine, record = self.run_engine(runner=runner)
+                store = VacuumStore(self.cfg, home=self.sb.home)
+                store.append_run(record)
+                saved = next(s for s in store.load_history()[-1]["steps"] if s["step_id"] == "janitor_worktree_retire")
+                self.assertIn(f"{self.lane}: {name} was closed without merging; held for the owner to decide", saved["reason"])
+                self.assertNotIn("None", saved["reason"])
+                self.assertEqual(saved["bytes_freed"], 0)
+                self.assertEqual(runner.removals(), [])
+                self.assertEqual(self.sb.head(self.lane), head)
+                self.assertEqual(self.sb.git(self.lane, "status", "--porcelain"), "")
 
     def test_unusable_doctor_skips_the_step_with_the_reason(self) -> None:
         self.doctor = doctor_returning({}, rc=2)
