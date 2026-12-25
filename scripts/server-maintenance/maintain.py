@@ -97,8 +97,26 @@ LANE_DEPS_AGE = 3 * 86400
 LANE_DEPS_NAMES = frozenset(("node_modules", ".next", ".turbo", "dist", "build",
                              ".gradle", "DerivedData", "Pods", "__pycache__",
                              ".venv", ".pytest_cache"))
-LANE_DEPS_WALK_LIMIT = 300000
+# Entries one lane may cost (HH-295).  Each lane has its own allowance, so a
+# large lane defers itself and never discards the lanes already checked.  The
+# largest measured on 2026-12-25 held 297,285.
+LANE_DEPS_WALK_LIMIT = 1000000
 LANE_DEPS_SHARDS = 7
+# With fleet-extra itself under pressure a scheduled run covers every lane and
+# only the starting group rotates, once per slot of the four-hour cron, so a
+# run that ends early is continued by the next one.
+LANE_DEPS_SLOT = 4 * 3600
+# HH-249 decisions 2 and 5:  a pressure pass at 85% used, and dependency
+# folders may leave a lane idle for 24 hours, the floor and the gates the Mac
+# engine already uses (DEPS_MIN_HOURS in scripts/vacuum/lanes.py).  Below 85%,
+# and for a lane with uncommitted edits, the floor stays at LANE_DEPS_AGE.
+LANE_DEPS_PRESSURE_PERCENT = 85.0
+LANE_DEPS_PRESSURE_AGE = 86400
+LANE_IDLE_AGE = 86400
+REFLOG_TIME = re.compile(rb"> (\d{9,11}) [+-]\d{4}(?:\t|$)")
+# No tree is started with less than this left of the work budget:  a tree cut
+# short has fresh timestamps and would wait out the age floor again.
+LANE_DEPS_TREE_RESERVE = 20
 LANE_SELECTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 LANE_DEPS_SKIP_OUTER_DIRS = frozenset(("test", "tests", "__tests__", "docs", ".build", "Fixtures"))
 SCRATCH_PRESERVE_DIRS = frozenset((".git", "node_modules", "bin", "bin-shim", "node26bin"))
@@ -176,6 +194,7 @@ class Maintenance:
         self.clock, self.monotonic = clock, monotonic
         self.deadline = monotonic() + budget
         self.active_files = active_files or self.open_files
+        self.process_cwds = set()
         self.audit = audit or self.append_audit
         self.cancelled = False
         self.uncertain_child = False
@@ -359,7 +378,7 @@ class Maintenance:
 
     def open_files(self):
         """Unknown/incomplete /proc inventory refuses local file deletion."""
-        found, count = set(), 0
+        found, cwds, count = set(), set(), 0
         with os.scandir(self.path("/proc")) as processes:
             for i, process in enumerate(processes):
                 self.check()
@@ -378,6 +397,9 @@ class Maintenance:
                     try:
                         s = os.stat(Path(process.path) / "cwd")
                         found.add((s.st_dev, s.st_ino))
+                        # The path as well:  a process anywhere inside a lane
+                        # holds the whole lane, not only its own directory.
+                        cwds.add(os.readlink(Path(process.path) / "cwd"))
                     except FileNotFoundError:
                         pass
                     with os.scandir(Path(process.path) / "fd") as descriptors:
@@ -393,6 +415,7 @@ class Maintenance:
                                 pass
                 except FileNotFoundError:
                     pass
+        self.process_cwds = cwds
         return found
 
     def dir_trees(self, strategy):
@@ -814,8 +837,8 @@ class Maintenance:
         Symlinks inside node_modules (e.g. .bin) are allowed as leaf unlinks
         provided they are not followed and their own timestamps are >= age;
         nested .git, cross-device mounts, open files, or non-regular entries
-        reject the tree.  When an aggregate visit budget is passed, hitting
-        LANE_DEPS_WALK_LIMIT marks budget["truncated"] = True cleanly."""
+        reject the tree.  When the lane's budget is passed, reaching
+        LANE_DEPS_WALK_LIMIT or its time marks budget["truncated"] = True."""
         total = 0
         visited = 0
         stack = [directory]
@@ -832,7 +855,7 @@ class Maintenance:
                 visited += 1
                 if budget is not None:
                     budget["visited"] += 1
-                    if budget["visited"] > LANE_DEPS_WALK_LIMIT:
+                    if budget["visited"] > LANE_DEPS_WALK_LIMIT or self.monotonic() >= budget["until"]:
                         budget["truncated"] = True
                         return None
                 if visited > LANE_DEPS_WALK_LIMIT:
@@ -954,19 +977,163 @@ class Maintenance:
         # A new assignment each cycle avoids permanently colliding large lanes.
         return hashlib.sha256(os.fsencode(f"{cycle}/{selector}")).digest()[0] % LANE_DEPS_SHARDS
 
-    def lane_deps_candidates(self, lane_scope=None, partition=None):
-        """Find idle regenerable dependency/build dirs inside linked worktrees
-        under a single aggregate visit budget (LANE_DEPS_WALK_LIMIT)."""
+    def lane_is_idle(self, lane_path, age=LANE_DEPS_AGE):
+        """True only when nothing shows work in this lane for LANE_IDLE_AGE:  no
+        process sits inside it, its HEAD has not moved and no uncommitted file
+        changed.  Under the shorter pressure floor a lane with uncommitted edits
+        to tracked files also counts as in use.  The index is not
+        read, because any seat's `git status` rewrites it (HH-249).  The reflog
+        is read by its last entry, not its mtime:  Git's own expiry rewrites the
+        file in every lane at once.  A fact that cannot be read means the lane
+        is in use."""
+        fresh = lambda s: self.clock() - max(s.st_mtime, s.st_ctime) < LANE_IDLE_AGE
+        lane_real = str(self.resolved(lane_path))
+        if any(cwd == lane_real or cwd.startswith(lane_real + "/") for cwd in self.process_cwds):
+            return False
+        try:
+            identity = self.lane_git_identity()
+            if not self.lane_git_binding(lane_path, identity[0]):
+                return False
+            worktree = Path(os.fsdecode(self.lane_git_marker(lane_path / ".git", identity[0])[len(b"gitdir: "):-1]))
+            try:
+                if fresh((worktree / "HEAD").lstat()):
+                    return False
+            except FileNotFoundError:
+                pass
+            try:
+                with os.fdopen(os.open(worktree / "logs/HEAD", os.O_RDONLY | os.O_NOFOLLOW), "rb") as log:
+                    log.seek(max(0, os.fstat(log.fileno()).st_size - 8192))
+                    entries = log.read().splitlines()
+            except FileNotFoundError:
+                entries = []
+            if entries:
+                moved = REFLOG_TIME.search(entries[-1])
+                if moved is None or self.clock() - int(moved.group(1)) < LANE_IDLE_AGE:
+                    return False
+            code, out = self.runner(["/usr/bin/git", "-c", "core.fsmonitor=false", "-C", str(lane_path),
+                                     "status", "--porcelain", "--no-renames", "-z", "--untracked-files=all"],
+                                    identity=identity)
+            if code != 0:
+                return False
+            for record in filter(None, out.split("\0")):
+                if age < LANE_DEPS_AGE and not record.startswith("??"):
+                    return False
+                try:
+                    if fresh((lane_path / record[3:]).lstat()):
+                        return False
+                except FileNotFoundError:
+                    continue
+        except StopWork as exc:
+            if str(exc) in ("subprocess output limit", "subprocess timeout"):
+                return False
+            raise
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def lane_deps_lanes(self, root, intended, active, lane_scope=None, partition=None, rotation=None):
+        """Selectors and paths of the linked worktrees this scope covers, in visiting order."""
+        lanes = []
+        try:
+            repos = sorted(os.scandir(root), key=lambda e: e.name)
+        except OSError:
+            return lanes
+        for repo_entry in repos:
+            self.check()
+            if repo_entry.name.startswith((".", "_")) or repo_entry.is_symlink() or not repo_entry.is_dir(follow_symlinks=False):
+                continue
+            if lane_scope is not None and repo_entry.name != lane_scope.split("/", 1)[0]:
+                continue
+            try:
+                entries = sorted(os.scandir(repo_entry.path), key=lambda e: e.name)
+            except OSError:
+                continue
+            for lane_entry in entries:
+                self.check()
+                if lane_entry.is_symlink() or not lane_entry.is_dir(follow_symlinks=False):
+                    continue
+                selector = f"{repo_entry.name}/{lane_entry.name}"
+                if lane_scope is not None and selector != lane_scope:
+                    continue
+                if partition is not None and self.lane_dep_shard(selector, partition[0]) != partition[1]:
+                    continue
+                lane_path = Path(lane_entry.path)
+                try:
+                    # Only linked worktrees (regular .git file), never primary clones.
+                    if not stat.S_ISREG((lane_path / ".git").lstat().st_mode):
+                        continue
+                    ls = lane_entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if ls.st_dev != intended:
+                    self.record_mismatch("fleet-lane-deps", "/" + str(lane_path.relative_to(self.root)),
+                                         intended, ls.st_dev, lane_path)
+                    continue
+                if self.protected(lane_path) or (ls.st_dev, ls.st_ino) in active:
+                    continue
+                lanes.append((selector, lane_path))
+        if rotation is not None:
+            cycle, first = rotation
+            lanes.sort(key=lambda lane: ((self.lane_dep_shard(lane[0], cycle) - first) % LANE_DEPS_SHARDS, lane[0]))
+        return lanes
+
+    def lane_deps_in_lane(self, lane_path, active, intended, age, budget):
+        """This lane's idle regenerable trees as (path, stat, bytes), or None when
+        its walk was cut short:  half a lane is not evidence about that lane."""
+        found = []
+        stack = [(lane_path, 0)]
+        while stack:
+            self.check()
+            cur, depth = stack.pop()
+            try:
+                entries = sorted(os.scandir(cur), key=lambda e: e.name)
+            except OSError:
+                continue
+            for entry in entries:
+                self.check()
+                if entry.name == ".git" or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                budget["visited"] += 1
+                if budget["visited"] > LANE_DEPS_WALK_LIMIT or self.monotonic() >= budget["until"]:
+                    budget["truncated"] = True
+                    return None
+                is_cargo = (entry.name == "target" and (cur / "Cargo.toml").is_file() and not (cur / "Cargo.toml").is_symlink())
+                if entry.name in LANE_DEPS_NAMES or is_cargo:
+                    try:
+                        ds = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if ds.st_dev != intended:
+                        self.record_mismatch("fleet-lane-deps", "/" + str(Path(entry.path).relative_to(self.root)),
+                                             intended, ds.st_dev, Path(entry.path))
+                        continue
+                    if self.protected(Path(entry.path).parent) or (ds.st_dev, ds.st_ino) in active:
+                        continue
+                    if self.clock() - max(ds.st_mtime, ds.st_ctime) < age:
+                        continue
+                    if self.lane_tree_blocked_by_git(lane_path, entry.path):
+                        continue
+                    size = self.lane_dep_tree_idle_bytes(entry.path, age, active, intended, budget=budget)
+                    if budget["truncated"]:
+                        return None
+                    if size is not None:
+                        found.append((entry.path, ds, size))
+                elif depth < 2 and entry.name not in LANE_DEPS_SKIP_OUTER_DIRS:
+                    stack.append((Path(entry.path), depth + 1))
+        return found if not found or self.lane_is_idle(lane_path, age) else []
+
+    def lane_deps_candidates(self, lane_scope=None, partition=None, rotation=None, age=LANE_DEPS_AGE, share=1.0):
+        """Find idle regenerable dependency/build dirs inside linked worktrees.
+        Every lane is judged alone, under its own LANE_DEPS_WALK_LIMIT, so a
+        lane that is too large or not reached in time is counted as deferred
+        and the lanes already checked keep their result (HH-295).  `share` is
+        the part of the remaining work budget the inventory may use."""
         self.lane_dep_tree_sizes = {}
         self.lane_deps_truncated = False
-        budget = {"visited": 0, "truncated": False}
+        self.lane_deps_checked = self.lane_deps_deferred = 0
         root = self.path(LANE_DEPS_ROOT)
-        scoped_repo = None
-        if lane_scope is not None:
-            scoped_repo, _ = lane_scope.split("/", 1)
-            path = root / lane_scope
-            if not self.lane_git_binding(path, self.lane_git_identity()[0]):
-                raise ValueError("selected lane is not an owner-bound linked worktree")
+        if lane_scope is not None and not self.lane_git_binding(root / lane_scope, self.lane_git_identity()[0]):
+            raise ValueError("selected lane is not an owner-bound linked worktree")
         if not root.exists() or root.is_symlink() or self.protected(root):
             return []
         intended = self.intended_device(LANE_DEPS_ROOT)
@@ -978,95 +1145,24 @@ class Maintenance:
             self.record_mismatch("fleet-lane-deps", LANE_DEPS_ROOT, intended, real, root)
             intended = real
         active = self.active_files()
+        now = self.monotonic()
+        stop = now + max(0.0, self.deadline - now - LANE_DEPS_TREE_RESERVE) * share
         candidates = []
-        try:
-            repos = sorted(os.scandir(root), key=lambda e: e.name)
-        except OSError:
-            return []
-        for repo_entry in repos:
+        for _selector, lane_path in self.lane_deps_lanes(root, intended, active, lane_scope, partition, rotation):
             self.check()
-            if budget["truncated"]:
-                break
-            if repo_entry.name.startswith((".", "_")) or repo_entry.is_symlink() or not repo_entry.is_dir(follow_symlinks=False):
+            found = None
+            if self.monotonic() < stop:
+                found = self.lane_deps_in_lane(lane_path, active, intended, age,
+                                               {"visited": 0, "truncated": False, "until": stop})
+            if found is None:
+                self.lane_deps_deferred += 1
                 continue
-            if scoped_repo is not None and repo_entry.name != scoped_repo:
-                continue
-            try:
-                lanes = sorted(os.scandir(repo_entry.path), key=lambda e: e.name)
-            except OSError:
-                continue
-            for lane_entry in lanes:
-                self.check()
-                if budget["truncated"]:
-                    break
-                if lane_entry.is_symlink() or not lane_entry.is_dir(follow_symlinks=False):
-                    continue
-                selector = f"{repo_entry.name}/{lane_entry.name}"
-                if lane_scope is not None and selector != lane_scope:
-                    continue
-                if partition is not None:
-                    cycle, shard = partition
-                    if self.lane_dep_shard(selector, cycle) != shard:
-                        continue
-                lane_path = Path(lane_entry.path)
-                git_marker = lane_path / ".git"
-                try:
-                    gs = git_marker.lstat()
-                except OSError:
-                    continue
-                # Only linked worktrees (regular .git file), never primary clones.
-                if not stat.S_ISREG(gs.st_mode):
-                    continue
-                ls = lane_entry.stat(follow_symlinks=False)
-                if ls.st_dev != intended:
-                    self.record_mismatch("fleet-lane-deps", "/" + str(lane_path.relative_to(self.root)),
-                                         intended, ls.st_dev, lane_path)
-                    continue
-                if self.protected(lane_path) or (ls.st_dev, ls.st_ino) in active:
-                    continue
-                stack = [(lane_path, 0)]
-                while stack and not budget["truncated"]:
-                    self.check()
-                    cur, depth = stack.pop()
-                    try:
-                        entries = sorted(os.scandir(cur), key=lambda e: e.name)
-                    except OSError:
-                        continue
-                    for entry in entries:
-                        self.check()
-                        if entry.name == ".git" or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                            continue
-                        budget["visited"] += 1
-                        if budget["visited"] > LANE_DEPS_WALK_LIMIT:
-                            budget["truncated"] = True
-                            break
-                        is_cargo = (entry.name == "target" and (cur / "Cargo.toml").is_file() and not (cur / "Cargo.toml").is_symlink())
-                        if entry.name in LANE_DEPS_NAMES or is_cargo:
-                            try:
-                                ds = entry.stat(follow_symlinks=False)
-                            except OSError:
-                                continue
-                            if ds.st_dev != intended:
-                                self.record_mismatch("fleet-lane-deps", "/" + str(Path(entry.path).relative_to(self.root)),
-                                                     intended, ds.st_dev, Path(entry.path))
-                                continue
-                            if self.protected(Path(entry.path).parent) or (ds.st_dev, ds.st_ino) in active:
-                                continue
-                            if self.clock() - max(ds.st_mtime, ds.st_ctime) < LANE_DEPS_AGE:
-                                continue
-                            if self.lane_tree_blocked_by_git(lane_path, entry.path):
-                                continue
-                            size = self.lane_dep_tree_idle_bytes(
-                                entry.path, LANE_DEPS_AGE, active, intended, budget=budget)
-                            if size is None:
-                                if budget["truncated"]:
-                                    break
-                                continue
-                            candidates.append((entry.path, ds))
-                            self.lane_dep_tree_sizes[entry.path] = size
-                        elif depth < 2 and entry.name not in LANE_DEPS_SKIP_OUTER_DIRS:
-                            stack.append((Path(entry.path), depth + 1))
-        self.lane_deps_truncated = budget["truncated"]
+            self.lane_deps_checked += 1
+            for path, info, size in found:
+                candidates.append((path, info))
+                self.lane_dep_tree_sizes[path] = size
+        # Nothing at all was completed, so there is no inventory to report.
+        self.lane_deps_truncated = self.lane_deps_deferred > 0 and self.lane_deps_checked == 0
         candidates.sort(key=lambda item: item[0])
         return candidates
 
@@ -1082,21 +1178,27 @@ class Maintenance:
                 continue
         return None
 
-    def remove_lane_deps(self, candidates, progress=None):
-        """Remove verified idle lane dependency/build trees bottom-up via O_NOFOLLOW fds."""
-        active = self.active_files()
+    def remove_lane_deps(self, candidates, progress=None, age=LANE_DEPS_AGE):
+        """Remove verified idle lane dependency/build trees bottom-up via O_NOFOLLOW
+        fds, largest first.  Trees there is no time left to finish are counted in
+        lane_deps_unstarted and wait, untouched, for the next run."""
         removed = 0
-        total_visited = 0
-        budget_exceeded = False
-        for full_path, before in candidates:
+        self.lane_deps_unstarted = 0
+        sizes = getattr(self, "lane_dep_tree_sizes", {})
+        for full_path, before in sorted(candidates, key=lambda item: (-sizes.get(item[0], 0), item[0])):
             self.check()
-            if budget_exceeded:
-                break
+            if self.deadline - self.monotonic() < LANE_DEPS_TREE_RESERVE:
+                self.lane_deps_unstarted += 1
+                continue
+            # Read again for every tree:  a large one takes long enough for a
+            # seat to come back to the next lane.
+            active = self.active_files()
             tree = Path(full_path)
             if self.protected(tree.parent):
                 raise ValueError("directory became protected")
             lane_root = self.lane_root_for(tree)
-            if lane_root is None or self.lane_tree_blocked_by_git(lane_root, tree):
+            if (lane_root is None or not self.lane_is_idle(lane_root, age)
+                    or self.lane_tree_blocked_by_git(lane_root, tree)):
                 continue
             try:
                 after = tree.lstat()
@@ -1109,6 +1211,7 @@ class Maintenance:
                 continue
             entries = []
             failed = False
+            visited = 0
             stack = [str(tree)]
             while stack and not failed:
                 self.check()
@@ -1121,10 +1224,8 @@ class Maintenance:
                     break
                 for entry in found:
                     self.check()
-                    total_visited += 1
-                    if total_visited > LANE_DEPS_WALK_LIMIT:
-                        budget_exceeded = True
-                        self.lane_deps_truncated = True
+                    visited += 1
+                    if visited > LANE_DEPS_WALK_LIMIT:
                         failed = True
                         break
                     if entry.name == ".git" or entry.name.casefold() == ".janitor-keep":
@@ -1138,7 +1239,7 @@ class Maintenance:
                     if s.st_dev != before.st_dev or (s.st_dev, s.st_ino) in active:
                         failed = True
                         break
-                    if self.clock() - max(s.st_mtime, s.st_ctime) < LANE_DEPS_AGE:
+                    if self.clock() - max(s.st_mtime, s.st_ctime) < age:
                         failed = True
                         break
                     if stat.S_ISLNK(s.st_mode):
@@ -1159,6 +1260,10 @@ class Maintenance:
             if lane_root is None or self.lane_tree_blocked_by_git(lane_root, tree):
                 continue
             entries_removed = 0
+            # Unlinking one name of a hard-linked file moves the ctime every other
+            # name reports.  esbuild links its binary twice inside node_modules, and
+            # reading that as a change left the second name and its folders behind.
+            unlinked = set()
             for path, s, _is_dir, is_link in sorted((e for e in entries if not e[2]), key=lambda e: e[0], reverse=True):
                 self.check()
                 parent = Path(path).parent
@@ -1168,8 +1273,10 @@ class Maintenance:
                     continue
                 try:
                     now = os.stat(Path(path).name, dir_fd=fd, follow_symlinks=False)
-                    if (now.st_dev, now.st_ino, now.st_mtime_ns, now.st_ctime_ns) != (
-                            s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns):
+                    if (now.st_dev, now.st_ino, now.st_size, now.st_mtime_ns) != (
+                            s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns):
+                        continue
+                    if now.st_ctime_ns != s.st_ctime_ns and (now.st_dev, now.st_ino) not in unlinked:
                         continue
                     if (now.st_dev, now.st_ino) in active:
                         continue
@@ -1178,6 +1285,7 @@ class Maintenance:
                     if is_link and not stat.S_ISLNK(now.st_mode):
                         continue
                     os.unlink(Path(path).name, dir_fd=fd)
+                    unlinked.add((now.st_dev, now.st_ino))
                     entries_removed += 1
                     self.lane_deps_touched = True
                     if not is_link and now.st_nlink == 1:
@@ -1866,8 +1974,8 @@ class Maintenance:
             if lane_scope is not None and (not isinstance(lane_scope, str) or not LANE_SELECTOR.fullmatch(lane_scope)
                                            or not manual or requested_strategies != ("fleet-lane-deps",)):
                 raise ValueError("a lane selector requires manual fleet-lane-deps")
-            lane_partition = (divmod(int(self.clock() // 86400), LANE_DEPS_SHARDS)
-                              if mode == "scheduled" else None)
+            lane_partition = lane_rotation = None
+            lane_age = LANE_DEPS_AGE
             self.removed_file_bytes = 0
             self.removed_file_bytes_by_filesystem = {}
             self.lane_deps_touched = False
@@ -1888,6 +1996,12 @@ class Maintenance:
                 result["fleet_extra"] = extra
                 result["fleet_extra_pressure"] = extra_pressure
                 pressure = pressure or extra_pressure
+                if extra["used_percent"] >= LANE_DEPS_PRESSURE_PERCENT:
+                    lane_age = LANE_DEPS_PRESSURE_AGE
+                if mode == "scheduled" and extra_pressure:
+                    lane_rotation = divmod(int(self.clock() // LANE_DEPS_SLOT), LANE_DEPS_SHARDS)
+            if mode == "scheduled" and lane_rotation is None:
+                lane_partition = divmod(int(self.clock() // 86400), LANE_DEPS_SHARDS)
             result["pressure"] = pressure
             if not pressure and not manual:
                 healthy_skip = True
@@ -1927,13 +2041,20 @@ class Maintenance:
                     elif strategy == "fleet-lane-deps":
                         if lane_scope is not None:
                             item["scope"] = {"kind": "lane", "lane": lane_scope}
+                        elif lane_rotation is not None:
+                            cycle, shard = lane_rotation
+                            item["scope"] = {"kind": "fleet-rotation", "cycle": cycle,
+                                             "index": shard, "count": LANE_DEPS_SHARDS}
                         elif lane_partition is not None:
                             cycle, shard = lane_partition
                             item["scope"] = {"kind": "utc-day-shard", "cycle": cycle,
                                              "index": shard, "count": LANE_DEPS_SHARDS}
                         else:
                             item["scope"] = {"kind": "fleet"}
-                        candidates = self.lane_deps_candidates(lane_scope, lane_partition)
+                        item["age_floor_hours"] = lane_age // 3600
+                        candidates = self.lane_deps_candidates(
+                            lane_scope, lane_partition, lane_rotation, lane_age, 0.5 if mutating else 1.0)
+                        item["lanes"] = {"checked": self.lane_deps_checked, "deferred": self.lane_deps_deferred}
                     else:
                         candidates = self.docker_candidates(strategy)
                     truncated = (strategy == "fleet-lane-deps" and getattr(self, "lane_deps_truncated", False))
@@ -1976,12 +2097,21 @@ class Maintenance:
                     sizes = self.candidate_bytes(strategy, candidates)
                     if sizes is not None:
                         item["reclaimable_bytes"] = sizes
+                    # A lane left for the next run is said out loud:  "nothing eligible"
+                    # must never stand in for "not looked at" (HH-295).
+                    waiting = self.lane_deps_deferred if strategy == "fleet-lane-deps" else 0
+                    waiting_reason = f"{waiting} lanes were not fully checked and wait for the next run"
                     if not candidates:
-                        if mismatches:
+                        if waiting:
+                            item.update(status="partial", reason=waiting_reason)
+                        elif mismatches:
                             item["reason"] = "real filesystem differs from the intended filesystem; no action taken"
                         continue
                     if not mutating:
-                        item.update(status="planned", reason="age-qualified candidates; no changes")
+                        if waiting:
+                            item.update(status="partial", reason=waiting_reason)
+                        else:
+                            item.update(status="planned", reason="age-qualified candidates; no changes")
                         continue
                     if strategy in DIR_SPECS and AGENT_TMP_DIRS_REPORT_ONLY:
                         # The directory naming is not agreed yet (HH-260):
@@ -2002,18 +2132,14 @@ class Maintenance:
                     elif strategy == "fleet-lane-deps":
                         self.lane_deps_partial = False
                         item["removed_count"] = self.remove_lane_deps(candidates,
-                            progress=lambda count: item.update(removed_count=count))
+                            progress=lambda count: item.update(removed_count=count), age=lane_age)
                         if self.lane_deps_partial:
                             item.update(status="partial", reason="files removed but a dependency directory remains")
-                        if getattr(self, "lane_deps_truncated", False):
-                            if item["removed_count"] == 0:
-                                result["candidate_count"] -= len(candidates)
-                                item.update(status="partial", inventory_complete=False,
-                                            candidate_count=0, removed_count=0, attempted_count=0,
-                                            reason="walk inventory limit reached before completing lane cleanup")
-                            else:
-                                item.update(status="partial",
-                                            reason="walk inventory limit reached before removing all eligible lane folders")
+                        elif self.lane_deps_unstarted:
+                            item.update(status="partial",
+                                        reason=f"{self.lane_deps_unstarted} eligible folders wait for the next run")
+                        elif waiting:
+                            item.update(status="partial", reason=waiting_reason)
                     else:
                         for identity in candidates:
                             self.check()
@@ -2119,7 +2245,9 @@ class Maintenance:
             known = [item.get("reclaimable_bytes") for item in result["strategies"]]
             if result["strategies"]:
                 result["reclaimable_bytes"] = sum(k for k in known if k is not None)
-                result["reclaimable_complete"] = all(k is not None for k in known)
+                result["reclaimable_complete"] = (all(k is not None for k in known)
+                                                  and not any((item.get("lanes") or {}).get("deferred")
+                                                              for item in result["strategies"]))
                 per_filesystem = {}
                 for item in result["strategies"]:
                     for dev, size in (item.get("reclaimable_bytes_by_filesystem") or {}).items():
