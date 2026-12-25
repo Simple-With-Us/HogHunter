@@ -130,6 +130,15 @@ REPO_SLUG = "Simple-With-Us/HogHunter"
 # The floor AFC's lane doctor applies when it is not told one (scripts/fleet_lanes/doctor.py FRESH_DAYS).
 # The engine never relies on it, so only tests name it, to play a doctor whose default is not Hog Hunter's.
 DOCTOR_FRESH_DAYS = 7
+# What `defaults read` answers when Xcode has no DerivedData setting of its own.  A test of the default folder
+# stubs the setting with it, so the host's own setting cannot turn the test's step into a report (Kody, #495).
+ABSENT_XCODE_SETTING = subprocess.CompletedProcess(
+    [],
+    1,
+    stdout="",
+    stderr="defaults[1:2] The domain/default pair of (com.apple.dt.Xcode, "
+    "IDECustomDerivedDataLocation) does not exist",
+)
 
 
 # --------------------------------------------------------------------------- fixtures
@@ -2098,7 +2107,8 @@ class TestLegacyFullSteps(unittest.TestCase):
     def test_derived_data_keeps_a_project_written_recently_and_clears_an_idle_one(self) -> None:
         live = self.folder(self.dd, "Live-abc", 0)
         idle = self.folder(self.dd, "Idle-def", 3 * 3600)
-        freed, reason, status = self.engine()._xcode_derived_data()
+        with patch("vacuum.engine.work.run_process", return_value=ABSENT_XCODE_SETTING):
+            freed, reason, status = self.engine()._xcode_derived_data()
         self.assertEqual(status, StepStatus.RAN, reason)
         self.assertTrue(live.exists())
         self.assertFalse(idle.exists())
@@ -2113,7 +2123,8 @@ class TestLegacyFullSteps(unittest.TestCase):
             (OnlyMatching("swift-frontend"), "swift-frontend is running"),
             (Runner(pgrep_rc=2), "treated as busy"),
         ):
-            freed, reason, status = self.engine(runner)._xcode_derived_data()
+            with patch("vacuum.engine.work.run_process", return_value=ABSENT_XCODE_SETTING):
+                freed, reason, status = self.engine(runner)._xcode_derived_data()
             self.assertEqual((freed, status), (0, StepStatus.SKIPPED), needle)
             self.assertIn(needle, reason)
             self.assertTrue(idle.exists(), needle)
@@ -2136,12 +2147,14 @@ class TestLegacyFullSteps(unittest.TestCase):
         self.assertIn("treated as busy", failed_check._build_running())
 
     def test_derived_data_keeps_marked_and_linked_folders(self) -> None:
+        """The default folder is cleared with the host's own Xcode setting kept out of it, like its sibling tests."""
         kept = self.folder(self.dd, "Kept", 0)
         (kept / ".janitor-keep").write_text("", encoding="utf-8")
         backdate(kept, 3 * 3600)
         outside = self.folder(self.home, "outside", 3 * 3600)
         (self.dd / "Link").symlink_to(outside)
-        self.engine()._xcode_derived_data()
+        with patch("vacuum.engine.work.run_process", return_value=ABSENT_XCODE_SETTING):
+            self.engine()._xcode_derived_data()
         self.assertTrue(kept.exists())
         self.assertTrue((outside / "sub" / "x.bin").exists())
         self.assertTrue((self.dd / "Link").is_symlink())
@@ -2164,14 +2177,164 @@ class TestLegacyFullSteps(unittest.TestCase):
         self.assertTrue(idle_doc.exists())
 
     def test_configured_derived_data_folder_is_cleaned(self) -> None:
+        """A path typed in Settings > Maintenance is the owner's own choice of another folder, made for this step,
+        and it keeps the step's behavior from before HH-285 while Xcode's setting is known to name another folder,
+        or known to name none.  The folder Xcode's setting names is reported."""
         custom = self.home / "Volumes" / "Fast" / "DerivedData"
-        idle = self.folder(custom, "Idle-ghi", 3 * 3600)
         default_idle = self.folder(self.dd, "Idle-def", 3 * 3600)
+        xcodes = self.home / "Volumes" / "External" / "Excluded" / "Xcode" / "DerivedData"
+        xcodes.mkdir(parents=True)
         self.cfg["xcode_derived_data_path"] = str(custom)
-        _freed, reason, status = self.engine()._xcode_derived_data()
-        self.assertEqual(status, StepStatus.RAN, reason)
-        self.assertFalse(idle.exists())
+        for reported in (
+            subprocess.CompletedProcess([], 0, stdout=str(xcodes) + "\n", stderr=""),
+            subprocess.CompletedProcess(
+                [],
+                1,
+                stdout="",
+                stderr="defaults[1:2] The domain/default pair of (com.apple.dt.Xcode, "
+                "IDECustomDerivedDataLocation) does not exist",
+            ),
+            subprocess.CompletedProcess([], 0, stdout="\n", stderr=""),
+        ):
+            idle = self.folder(custom, "Idle-ghi", 3 * 3600)
+            with patch("vacuum.engine.work.run_process", return_value=reported):
+                _freed, reason, status = self.engine()._xcode_derived_data()
+            self.assertEqual(status, StepStatus.RAN, reason)
+            self.assertFalse(idle.exists(), reported)
         self.assertTrue(default_idle.exists())
+        self.assertTrue(xcodes.exists())
+
+    def test_the_setting_folder_is_reported_even_when_it_is_typed_in_settings(self) -> None:
+        """The path of the folder Xcode's setting names is the first thing a person would type in Settings >
+        Maintenance, and typing it must not switch this step's deleting back on in that folder.  The two are one
+        folder on the disk, whatever the spelling (HH-285)."""
+        custom = self.home / "Volumes" / "External" / "Excluded" / "Xcode" / "DerivedData"
+        idle = self.folder(custom, "App-abc", 3 * 3600)
+        parked = self.folder(custom, "Someone-parked-this-here", 3 * 3600)
+        self.cfg["xcode_derived_data_path"] = str(custom) + "/../DerivedData"
+        reported = subprocess.CompletedProcess([], 0, stdout=str(custom) + "\n", stderr="")
+        with patch("vacuum.engine.work.run_process", return_value=reported) as ask:
+            freed, reason, status = self.engine()._xcode_derived_data()
+        self.assertEqual((freed, status), (0, StepStatus.SKIPPED), reason)
+        self.assertIn("left 2 idle of 2 child folders in the folder Xcode's setting names", reason)
+        self.assertEqual(ask.call_count, 1)
+        for kept in (idle, parked):
+            self.assertTrue(kept.exists(), str(kept))
+
+    @staticmethod
+    def _look(answer):
+        """A patch of the engine's process runner that answers one look at Xcode's setting."""
+        if isinstance(answer, subprocess.CompletedProcess):
+            return patch("vacuum.engine.work.run_process", return_value=answer)
+        return patch("vacuum.engine.work.run_process", side_effect=answer)
+
+    def test_a_typed_folder_is_cleared_only_while_xcodes_setting_is_known(self) -> None:
+        """A typed path is cleared by age alone, so it may be cleared only once the step knows it is not the folder
+        Xcode's setting names.  A look at the setting that fails or times out, a failure that is not the setting's
+        absence, and a setting that is no folder this step may compare with are all unknown, and unknown reports.
+        This used to clear, which put the deleting back within reach of that folder for one failed `defaults read`
+        (HH-285; Jet's review of the follow-up)."""
+        custom = self.home / "Volumes" / "Fast" / "DerivedData"
+        custom.mkdir(parents=True)
+        alias = self.home / "Volumes" / "Alias"
+        alias.symlink_to(custom, target_is_directory=True)
+        other_name = self.home / "BuildCache"
+        other_name.mkdir()
+        self.cfg["xcode_derived_data_path"] = str(custom)
+        idle = self.folder(custom, "Idle-abc", 3 * 3600)
+        for answer in (
+            OSError("defaults is missing"),
+            subprocess.TimeoutExpired(["defaults"], 5),
+            subprocess.CompletedProcess([], 1, stdout="", stderr=""),
+            subprocess.CompletedProcess([], 1, stdout="", stderr="defaults[1:2] some other failure"),
+            subprocess.CompletedProcess([], 124, stdout="", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout=str(self.home) + "\n", stderr=""),  # the home folder
+            subprocess.CompletedProcess([], 0, stdout=str(alias) + "\n", stderr=""),  # this folder, through a link
+            subprocess.CompletedProcess([], 0, stdout="relative/DerivedData\n", stderr=""),  # not absolute
+            subprocess.CompletedProcess([], 0, stdout=str(other_name) + "\n", stderr=""),  # not named DerivedData
+        ):
+            with self._look(answer):
+                freed, reason, status = self.engine()._xcode_derived_data()
+            self.assertEqual((freed, status), (0, StepStatus.SKIPPED), f"{answer!r}: {reason}")
+            self.assertIn("Xcode's setting for DerivedData could not be read", reason)
+            self.assertTrue(idle.exists(), repr(answer))
+        self.assertEqual([child.name for child in custom.iterdir()], ["Idle-abc"])
+
+    def test_a_typed_default_folder_is_cleared_whatever_xcodes_setting_names(self) -> None:
+        """The default folder keeps the step's older behavior when its own path is typed in Settings > Maintenance:
+        Xcode's setting naming that same folder does not switch the clearing off, and naming another folder leaves
+        the default folder the target and that other folder alone.  A look at the setting that fails still reports
+        (HH-285; Kody's review of the follow-up)."""
+        other = self.home / "Volumes" / "External" / "Excluded" / "Xcode" / "DerivedData"
+        parked = self.folder(other, "Someone-parked-this-here", 3 * 3600)
+        self.cfg["xcode_derived_data_path"] = str(self.dd)
+        for reported in (
+            subprocess.CompletedProcess([], 0, stdout=str(self.dd) + "\n", stderr=""),  # the setting names the default
+            subprocess.CompletedProcess([], 0, stdout=str(other) + "\n", stderr=""),  # the setting names another folder
+        ):
+            idle = self.folder(self.dd, "Idle-abc", 3 * 3600)
+            with patch("vacuum.engine.work.run_process", return_value=reported):
+                _freed, reason, status = self.engine()._xcode_derived_data()
+            self.assertEqual((status, idle.exists()), (StepStatus.RAN, False), reason)
+            self.assertTrue(parked.exists(), reported.stdout)
+        with self._look(OSError("defaults is missing")):
+            idle = self.folder(self.dd, "Idle-abc", 3 * 3600)
+            freed, reason, status = self.engine()._xcode_derived_data()
+        self.assertEqual((freed, status), (0, StepStatus.SKIPPED), reason)
+        self.assertIn("Xcode's setting for DerivedData could not be read", reason)
+        self.assertTrue(idle.exists())
+        self.assertTrue(parked.exists())
+
+    def test_the_setting_folder_stays_reported_when_a_later_look_at_the_setting_fails(self) -> None:
+        """The first look says the typed folder is the one Xcode's setting names, so a child someone parked there
+        stays.  The next run's look fails, or the two folders cannot be compared: the child has to stay then too,
+        because nothing says the folder changed (HH-285; Jet's review of the follow-up)."""
+        custom = self.home / "Volumes" / "External" / "Excluded" / "Xcode" / "DerivedData"
+        parked = self.folder(custom, "Someone-parked-this-here", 3 * 3600)
+        idle = self.folder(custom, "App-abc", 3 * 3600)
+        self.cfg["xcode_derived_data_path"] = str(custom)
+        known = subprocess.CompletedProcess([], 0, stdout=str(custom) + "\n", stderr="")
+        looks = [known, OSError("defaults is missing"), subprocess.TimeoutExpired(["defaults"], 5), known]
+        with patch("vacuum.engine.work.run_process", side_effect=looks) as ask:
+            for run, answer in enumerate(looks):
+                freed, reason, status = self.engine()._xcode_derived_data()
+                self.assertEqual((freed, status), (0, StepStatus.SKIPPED), f"run {run}: {reason}")
+                self.assertIn("this step clears none there", reason)
+                self.assertTrue(parked.exists(), f"run {run}, {answer!r}")
+                self.assertTrue(idle.exists(), f"run {run}, {answer!r}")
+        self.assertEqual(ask.call_count, len(looks))
+        with self._look(known), patch.object(Path, "samefile", side_effect=OSError("cannot tell")):
+            freed, reason, status = self.engine()._xcode_derived_data()
+        self.assertEqual((freed, status), (0, StepStatus.SKIPPED), reason)
+        self.assertIn("could not be compared with the folder Xcode's setting names", reason)
+        self.assertTrue(parked.exists())
+        self.assertTrue(idle.exists())
+
+    def test_in_a_full_run_the_step_after_a_refusing_reclaim_keeps_what_it_refused(self) -> None:
+        """A full run clears through the reclaim step first and this step second.  When the `xcode-artifacts` rule
+        refuses a child and this step's look at Xcode's setting then fails, the child is still there at the end:
+        the order sequences the two steps and must not hand the second one what the first refused (HH-285; Jet's
+        review of the follow-up)."""
+        custom = self.home / "Volumes" / "External" / "Excluded" / "Xcode" / "DerivedData"
+        parked = self.folder(custom, "Someone-parked-this-here", 3 * 3600)
+        idle = self.folder(custom, "App-abc", 3 * 3600)
+        self.cfg["xcode_derived_data_path"] = str(custom)
+        order = [s for s in steps_for_trigger(self.cfg, "full") if s in ("hoghunter_reclaim", "xcode_derived_data")]
+        self.assertEqual(order, ["hoghunter_reclaim", "xcode_derived_data"])
+        engine = self.engine()
+        refusal = (0, "band=cheap: removed 0 of 1 items, 1 refused by a safety check", StepStatus.RAN)
+        results = {}
+        with patch.object(engine, "_hoghunter_reclaim", return_value=refusal) as reclaim, self._look(
+            OSError("defaults is missing")
+        ), patch("vacuum.engine.sys.platform", "darwin"):
+            for step_id in order:
+                results[step_id] = engine._run_step(step_id, False, "cheap", {}, "normal", False)
+        reclaim.assert_called_once()
+        self.assertEqual(results["hoghunter_reclaim"].reason, refusal[1])
+        self.assertEqual(results["xcode_derived_data"].status, StepStatus.SKIPPED)
+        self.assertIn("could not be read", results["xcode_derived_data"].reason)
+        self.assertTrue(parked.exists())
+        self.assertTrue(idle.exists())
 
     def test_xcode_reported_location_must_be_a_derived_data_folder(self) -> None:
         idle_in_home = self.folder(self.home, "Projects-idle", 3 * 3600)
@@ -2185,7 +2348,8 @@ class TestLegacyFullSteps(unittest.TestCase):
     def test_xcodes_setting_is_not_hidden_by_an_empty_default_folder(self) -> None:
         """Xcode leaves the default folder in place, empty, when its setting names another one, so a default that
         exists must not win.  On the owner's Mac the step answered "cleared 0, kept 0" on every full run while
-        24.6 GB sat in the folder Xcode's setting names (HH-285)."""
+        24.6 GB sat in the folder Xcode's setting names (HH-285).  The step reports that folder now; it is the
+        Hog Hunter disk reclaim step's to clear."""
         self.dd.mkdir(parents=True)
         stale_default = self.folder(self.dd, "Idle-old", 3 * 3600)
         custom = self.home / "Volumes" / "External" / "Excluded" / "Xcode" / "DerivedData"
@@ -2193,13 +2357,37 @@ class TestLegacyFullSteps(unittest.TestCase):
         live = self.folder(custom, "Live-def", 0)
         reported = subprocess.CompletedProcess([], 0, stdout=str(custom) + "\n", stderr="")
         with patch("vacuum.engine.work.run_process", return_value=reported) as ask:
-            _freed, reason, status = self.engine()._xcode_derived_data()
-        self.assertEqual(status, StepStatus.RAN, reason)
-        self.assertIn("cleared 1 DerivedData project folder, kept 1", reason)
-        self.assertFalse(idle.exists())
+            freed, reason, status = self.engine()._xcode_derived_data()
+        self.assertEqual((freed, status), (0, StepStatus.SKIPPED), reason)
+        self.assertIn("left 1 idle of 2 child folders in the folder Xcode's setting names", reason)
+        self.assertIn("kept 1 in use or changed recently", reason)
+        self.assertTrue(idle.exists(), "this step clears nothing in the folder Xcode's setting names")
         self.assertTrue(live.exists())
         self.assertTrue(stale_default.exists(), "only the folder Xcode uses is this step's; the reclaim step reads the default")
         self.assertEqual(ask.call_count, 1)
+
+    def test_the_folder_xcodes_setting_names_is_reported_and_never_cleared_here(self) -> None:
+        """This step clears a folder by age alone.  The folder Xcode's setting names is wherever the setting says,
+        on the disk that carries the fleet's working copies, so it is left to the `xcode-artifacts` rule, which
+        identifies each candidate, checks for an open handle and asks again at the delete.  A child that rule
+        refuses must not go from here (HH-285; Jet's read of the Dec 17, 2026 full run)."""
+        custom = self.home / "Volumes" / "External" / "Excluded" / "Xcode" / "DerivedData"
+        idle = self.folder(custom, "App-abc", 3 * 3600)
+        parked = self.folder(custom, "Someone-parked-this-here", 3 * 3600)
+        marked = self.folder(custom, "Marked", 3 * 3600)
+        (marked / ".janitor-keep").write_text("", encoding="utf-8")
+        outside = self.folder(self.home, "outside", 3 * 3600)
+        (custom / "Link").symlink_to(outside)
+        (custom / "loose-file").write_bytes(b"1")
+        reported = subprocess.CompletedProcess([], 0, stdout=str(custom) + "\n", stderr="")
+        with patch("vacuum.engine.work.run_process", return_value=reported):
+            freed, reason, status = self.engine()._xcode_derived_data()
+        self.assertEqual((freed, status), (0, StepStatus.SKIPPED), reason)
+        self.assertIn("left 2 idle of 3 child folders", reason)
+        self.assertIn("this step clears none there", reason)
+        for kept in (idle, parked, marked, outside / "sub" / "x.bin", custom / "loose-file"):
+            self.assertTrue(kept.exists(), str(kept))
+        self.assertTrue((custom / "Link").is_symlink())
 
     def test_the_default_folder_is_used_when_xcode_names_no_usable_other_folder(self) -> None:
         self.dd.mkdir(parents=True)
@@ -2207,6 +2395,7 @@ class TestLegacyFullSteps(unittest.TestCase):
             subprocess.CompletedProcess([], 1, stdout="", stderr=""),  # no setting
             subprocess.CompletedProcess([], 0, stdout=str(self.home) + "\n", stderr=""),  # not a DerivedData folder
             subprocess.CompletedProcess([], 0, stdout="relative/DerivedData\n", stderr=""),  # not absolute
+            subprocess.CompletedProcess([], 0, stdout=str(self.dd) + "\n", stderr=""),  # the setting names the default itself
         ):
             idle = self.folder(self.dd, "Idle-def", 3 * 3600)
             with patch("vacuum.engine.work.run_process", return_value=reported):

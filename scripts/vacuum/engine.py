@@ -11,7 +11,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 from . import budget as work
 from . import lanes
@@ -161,6 +161,20 @@ def _plural(count: int, noun: str, plural: Optional[str] = None) -> str:
 _BUILD_PROCESSES = ("xcodebuild", "swift-frontend", "clang")
 _DERIVED_DATA_IDLE_SECONDS = 90 * 60.0
 _DEVICE_SUPPORT_IDLE_SECONDS = 7 * 86400.0
+
+# What the Xcode DerivedData step found and what it may do there (HH-285).  mode is "clear" or "report".  With no
+# path, refused says why.  With a report, place and why complete its reason.
+class _DerivedDataTarget(NamedTuple):
+    path: Optional[Path]
+    mode: str
+    refused: str = ""
+    place: str = ""
+    why: str = ""
+
+
+_XCODES_PLACE = "in the folder Xcode's setting names, left to the Hog Hunter disk reclaim step"
+_XCODES_WHY = "because that rule identifies each folder first"
+_TYPED_PLACE = "in the folder set in Settings > Maintenance"
 
 # hoghunter-clean gets a time budget it keeps itself (--budget-sec), and a hard stop a little later.  The old
 # single 900 s kill reported a failure and no bytes even when the cleaner had done most of its work.  The budget
@@ -868,6 +882,37 @@ class VacuumEngine:
             reason += f", {failed} could not be removed"
         return freed, reason, StepStatus.RAN if cleared else StepStatus.SKIPPED
 
+    def _report_idle_children(
+        self, directory: Path, idle_seconds: float, place: str, why: str
+    ) -> tuple[int, str, StepStatus]:
+        """Count the child folders of directory that nothing wrote to within idle_seconds, and delete none.
+
+        For a folder this step may only report, this run.  Elsewhere the step clears by age alone, which is enough
+        where Xcode keeps DerivedData by convention and nowhere else; here a candidate the `xcode-artifacts` rule
+        refuses, for what it holds or for an open handle, must not go from this step (HH-285).  The reason says
+        where the folders are and why nothing went."""
+        if directory.is_symlink() or not directory.is_dir():
+            return 0, "path missing", StepStatus.SKIPPED
+        try:
+            children = sorted(directory.iterdir())
+        except OSError as exc:
+            return 0, f"cannot list {directory.name} ({type(exc).__name__})", StepStatus.SKIPPED
+        idle = kept = 0
+        for child in children:
+            if child.is_symlink() or not child.is_dir():
+                continue
+            if os.path.lexists(child / lanes.KEEP_SENTINEL) or lanes.tree_changed_within(
+                str(child), idle_seconds, self._clock, cap=lanes.NESTED_WALK_CAP
+            ):
+                kept += 1
+            else:
+                idle += 1
+        reason = (
+            f"left {idle} idle of {_plural(idle + kept, 'child folder')} {place}, "
+            f"kept {kept} in use or changed recently; this step clears none there, {why}"
+        )
+        return 0, reason, StepStatus.SKIPPED
+
     def _xcode_device_support(self) -> tuple[int, str, StepStatus]:
         """Off by default (Mode 3 in docs/DEV-CLEANUP-PLAYBOOK.md).  When on: per OS version, untouched 7 days."""
         return self._clear_idle_children(
@@ -875,9 +920,9 @@ class VacuumEngine:
         )
 
     def _derived_data_dir_problem(self, path: Path) -> str:
-        """Why path cannot be the DerivedData folder, or "" when it can.  The step deletes every idle child of
-        the folder it is given, so a path typed in Settings > Maintenance (or reported by Xcode) has to be an
-        absolute, real folder named DerivedData, and never the home folder or one of its parents."""
+        """Why path cannot be the DerivedData folder, or "" when it can.  The step deletes every idle child of a
+        folder typed in Settings > Maintenance, and reports the folder Xcode's setting names, so either has to be
+        an absolute, real folder named DerivedData, and never the home folder or one of its parents."""
         if not path.is_absolute():
             return "not an absolute path"
         if path.is_symlink():
@@ -895,23 +940,13 @@ class VacuumEngine:
             return "the home folder or one of its parents"
         return ""
 
-    def _xcode_derived_data_path(self) -> tuple[Optional[Path], str]:
-        """Finds Xcode DerivedData: the path set in Settings > Maintenance first, then the folder Xcode's own
-        setting names (IDECustomDerivedDataLocation) when that is a DerivedData folder, then the default under
-        home.  A configured path that fails _derived_data_dir_problem is a skip with the reason (None, why),
-        never a silent fall back to another folder; an Xcode-reported one that fails it is ignored.
+    def _xcodes_derived_data_setting(self) -> tuple[str, Optional[Path]]:
+        """What Xcode's own setting says about where it keeps DerivedData, as far as this step may rely on it.
 
-        Xcode writes only where its setting points and leaves the default folder in place, empty, so the default
-        must not hide the setting.  It used to win whenever it existed: on the owner's Mac this step answered
-        "cleared 0, kept 0" on every full run while 24.6 GB sat in the folder Xcode's setting names (HH-285)."""
-        cfg_path = str(self.cfg.get("xcode_derived_data_path") or "").strip()
-        if cfg_path:
-            p = expand_path(cfg_path, self.home)
-            problem = self._derived_data_dir_problem(p)
-            if problem:
-                return None, f"configured DerivedData path refused: {problem} ({p})"
-            return p, ""
-        default_home = self.home / "Library/Developer/Xcode/DerivedData"
+        "folder" with the folder the setting names, when that is a folder this step may look at; "absent" when
+        Xcode's preferences say the setting is not there or names nothing; "unknown" for everything else, which is
+        a read that failed or timed out, and a value that is not such a folder.  Only the first two are an answer
+        about the folder, and a caller that deletes has to have one (Jet's review of the HH-285 follow-up)."""
         try:
             res = work.run_process(
                 ["defaults", "read", "com.apple.dt.Xcode", "IDECustomDerivedDataLocation"],
@@ -919,22 +954,111 @@ class VacuumEngine:
                 text=True,
                 timeout=5,
             )
-            if res.returncode == 0 and res.stdout.strip():
-                custom = Path(res.stdout.strip()).expanduser()
-                if not self._derived_data_dir_problem(custom):
-                    return custom, ""
         except Exception:
-            pass
-        return default_home, ""
+            return "unknown", None
+        value = res.stdout.strip()
+        if res.returncode != 0:
+            # `defaults` exits 1 with this one wording when the key is not in the domain.  Anything else is a
+            # failure, not an answer.
+            missing = "does not exist" in (res.stderr or "")
+            return ("absent" if missing else "unknown"), None
+        if not value:
+            return "absent", None
+        custom = Path(value).expanduser()
+        return ("unknown", None) if self._derived_data_dir_problem(custom) else ("folder", custom)
+
+    def _default_derived_data(self) -> Path:
+        return self.home / "Library/Developer/Xcode/DerivedData"
+
+    def _is_default_derived_data(self, path: Path) -> bool:
+        """Whether path is the default DerivedData folder, however it is spelled.
+
+        A path that cannot be resolved answers False, which leaves the folder to the setting's own answer:
+        only a True here sends the step to the clearing path."""
+        default = self._default_derived_data()
+        if path == default:
+            return True
+        try:
+            return path.resolve() == default.resolve()
+        except OSError:
+            return False
+
+    def _xcode_derived_data_path(self) -> _DerivedDataTarget:
+        """Finds Xcode DerivedData and what this step may do there.
+
+        The path set in Settings > Maintenance comes first, then the folder Xcode's own setting names
+        (IDECustomDerivedDataLocation) when that is a DerivedData folder, then the default under home.  A
+        configured path that fails _derived_data_dir_problem is a skip with the reason and no path, never a
+        silent fall back to another folder; an Xcode-reported one that fails it is ignored.
+
+        The folder Xcode's setting names is reported and never cleared, however the step was pointed at it: its
+        path is the first thing a person would type in Settings > Maintenance, and typing it must not switch the
+        deleting back on.  The default folder is the one exception: it keeps the step's older clearing behavior
+        even when the setting names it, as the playbook and the rollout record state (_is_default_derived_data).
+        For a typed path that takes an answer about the setting, so a look that failed, or a setting that is no
+        folder this step may compare with, reports too.  Unknown is never "another folder".
+
+        Xcode writes only where its setting points and leaves the default folder in place, empty, so the default
+        must not hide the setting.  It used to win whenever it existed: on the owner's Mac this step answered
+        "cleared 0, kept 0" on every full run while 24.6 GB sat in the folder Xcode's setting names (HH-285)."""
+        kind, setting = self._xcodes_derived_data_setting()
+        cfg_path = str(self.cfg.get("xcode_derived_data_path") or "").strip()
+        if cfg_path:
+            p = expand_path(cfg_path, self.home)
+            problem = self._derived_data_dir_problem(p)
+            if problem:
+                return _DerivedDataTarget(None, "clear", refused=f"configured DerivedData path refused: {problem} ({p})")
+            if kind == "unknown":
+                return _DerivedDataTarget(
+                    p, "report", place=_TYPED_PLACE, why="because Xcode's setting for DerivedData could not be read, and the folder may be the one it names"
+                )
+            if self._is_default_derived_data(p):
+                return _DerivedDataTarget(p, "clear")
+            if kind == "folder":
+                same = self._same_folder(p, setting)
+                if same is None:
+                    return _DerivedDataTarget(
+                        p, "report", place=_TYPED_PLACE, why="because it could not be compared with the folder Xcode's setting names, which it may be"
+                    )
+                if same:
+                    return _DerivedDataTarget(p, "report", place=_XCODES_PLACE, why=_XCODES_WHY)
+            return _DerivedDataTarget(p, "clear")
+        if kind == "folder":
+            if self._is_default_derived_data(setting):
+                return _DerivedDataTarget(self._default_derived_data(), "clear")
+            return _DerivedDataTarget(setting, "report", place=_XCODES_PLACE, why=_XCODES_WHY)
+        return _DerivedDataTarget(self._default_derived_data(), "clear")
+
+    @staticmethod
+    def _same_folder(one: Path, other: Path) -> Optional[bool]:
+        """Whether two paths name one folder on the disk, however each is spelled, or None when that cannot be
+        told because either cannot be read now."""
+        try:
+            return one.samefile(other)
+        except OSError:
+            return None
 
     def _xcode_derived_data(self) -> tuple[int, str, StepStatus]:
-        """Per project folder, untouched 90 minutes, and never while a build runs."""
-        path, refused = self._xcode_derived_data_path()
-        if path is None:
-            return 0, refused, StepStatus.SKIPPED
-        if not path.is_dir():
-            return 0, f"DerivedData path missing ({path})", StepStatus.SKIPPED
-        return self._clear_idle_children(path, _DERIVED_DATA_IDLE_SECONDS, "DerivedData project")
+        """Per project folder, untouched 90 minutes, and never while a build runs, in the default folder and in a
+        path typed in Settings > Maintenance.
+
+        The folder Xcode's own setting names is reported and left to the Hog Hunter disk reclaim step, whether
+        the setting or a typed path brought the step there.  The default folder is the exception: it is cleared
+        by age as before, also when the setting names it.  Every other folder the setting names is wherever the
+        setting says, on the disk that carries the fleet's working copies, and this step clears by age alone;
+        the `xcode-artifacts` rule identifies each candidate, checks for an open handle and asks everything again
+        at the delete.  Until HH-285's follow-up this step cleared that folder too, so a child the rule refused
+        could still go from here (Jet's read of the Dec 17, 2026 full run)."""
+        target = self._xcode_derived_data_path()
+        if target.path is None:
+            return 0, target.refused, StepStatus.SKIPPED
+        if not target.path.is_dir():
+            return 0, f"DerivedData path missing ({target.path})", StepStatus.SKIPPED
+        if target.mode == "report":
+            return self._report_idle_children(
+                target.path, _DERIVED_DATA_IDLE_SECONDS, target.place, target.why
+            )
+        return self._clear_idle_children(target.path, _DERIVED_DATA_IDLE_SECONDS, "DerivedData project")
 
     def _core_simulator_caches(self) -> tuple[int, str, StepStatus]:
         return self._clear_glob_children(self.home / "Library/Developer/CoreSimulator/Caches")
