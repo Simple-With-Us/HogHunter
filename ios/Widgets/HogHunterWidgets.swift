@@ -3,6 +3,14 @@ import WidgetKit
 import SwiftUI
 
 @main
+struct HogHunterWidgetBundle: WidgetBundle {
+    var body: some Widget {
+        HogHunterWidgets()
+        CloudSingleWidget()
+        CloudGroupWidget()
+    }
+}
+
 struct HogHunterWidgets: Widget {
     let kind: String = "HogHunterWidgets"
 

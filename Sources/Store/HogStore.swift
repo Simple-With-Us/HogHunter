@@ -53,6 +53,7 @@ final class HogStore: ObservableObject {
     }
 
     private var visiblePanelTokens = Set<UUID>()
+    private let cloudWidgetConsumer = UUID()
 
     /// Set by the panel.  History also refreshes while iPhone sharing is on.
     @Published var panelVisible = false {
@@ -582,6 +583,7 @@ final class HogStore: ObservableObject {
     func start() {
         guard !started, ApplicationRunMode.current.allowsLiveProbes else { return }
         started = true
+        CloudResourceStore.shared.start(cloudWidgetConsumer)
         directoryUsage.setMeasurementEnabled(true)
         directoryIdleTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -619,6 +621,7 @@ final class HogStore: ObservableObject {
     }
 
     func stop() {
+        if started { CloudResourceStore.shared.stop(cloudWidgetConsumer) }
         directoryIdleTask?.cancel()
         directoryIdleTask = nil
         directoryUsage.setMeasurementEnabled(false)
@@ -759,6 +762,7 @@ final class HogStore: ObservableObject {
             resolver.prune(live: Set(samples.keys))
         }
         if window != .now { refreshHistory() }
+        publishHostWidgets()
         publishCompanion()
         refreshMenuBar()
     }
@@ -3071,7 +3075,37 @@ final class HogStore: ObservableObject {
     }
 
     private func publishServerChange() {
+        publishHostWidgets()
         if allowRemoteServerStatus { publishCompanion() }
+    }
+
+    /// Reuse the existing in-memory sampler and VPS status. No extra Linux
+    /// login, network probe, process list, or hostname enters widget storage.
+    private func publishHostWidgets(now: Date = Date()) {
+        guard started, ApplicationRunMode.current.allowsLiveProbes else { return }
+        let localDate = pulse.sampledAt == .distantPast ? nil : pulse.sampledAt
+        var hosts = [CloudWidgetHost(
+            id: CloudWidgetHost.macRole, name: "This Mac", sampledAt: localDate,
+            cpu: hasBaseline ? CloudWidgetHost.percentage(pulse.cpuPercent) : nil,
+            memory: localDate == nil ? nil : CloudWidgetHost.percentage(pulse.memoryPercent),
+            disk: CloudWidgetHost.percentage(diskSpace.map { $0.usedFraction * 100 }),
+            state: localDate == nil ? .waiting : .current)]
+        let vps = maintain.vpsStore
+        if !vps.configuredHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let reading = vps.snapshot
+            let sample = reading?.generatedAtDate
+            let state: CloudWidgetHost.State
+            if vps.lastReadError != nil { state = .offline }
+            else if reading == nil { state = .waiting }
+            else if CompanionServerStatus.readingState(generatedAt: sample, now: now) == .ok { state = .current }
+            else { state = .stale }
+            let memory = reading?.memory.flatMap { $0.totalBytes > 0 ? $0.usedPercentage : nil }
+            hosts.append(CloudWidgetHost(id: CloudWidgetHost.serverRole, name: "Server", sampledAt: sample,
+                cpu: CloudWidgetHost.percentage(reading?.cpu?.pct), memory: CloudWidgetHost.percentage(memory),
+                disk: CloudWidgetHost.percentage(reading?.rootDevice?.usedFraction.map { $0 * 100 }),
+                state: state, validUntil: sample?.addingTimeInterval(CompanionServerStatus.staleAfter)))
+        }
+        CloudResourceStore.shared.setBuiltInHosts(hosts)
     }
 
     private func publishCompanion() {

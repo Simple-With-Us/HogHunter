@@ -16,9 +16,10 @@ enum PanelTab: String, CaseIterable, Identifiable {
     case maintenance = "Maintenance"
     case network = "Network"
     case windowsResources = "Windows Resources"
+    case cloudResources = "Cloud Resources"
 
     var id: String { rawValue }
-    static var hostSections: [Self] { allCases.filter { $0 != .overview && $0 != .windowsResources } }
+    static var hostSections: [Self] { allCases.filter { $0 != .overview && $0 != .windowsResources && $0 != .cloudResources } }
 }
 
 struct HogHunterPanel: View {
@@ -96,7 +97,7 @@ struct HogHunterPanel: View {
     /// The remaining pages each own a distinct part of the snapshot.
     static func serverSection(for tab: PanelTab) -> VPSResourceSection? {
         switch tab {
-        case .overview, .windowsResources: return nil
+        case .overview, .windowsResources, .cloudResources: return nil
         case .activity: return .activity
         case .storage: return .storage
         case .maintenance: return .maintenance
@@ -138,6 +139,8 @@ struct HogHunterPanel: View {
                     } else if selectedTab == .overview {
                         overview
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else if selectedTab == .cloudResources {
+                        CloudResourceList(store: .shared)
                     } else if selectedTab == .windowsResources {
                         ScrollView { WindowsResourcesPage(store: .shared) }
                     } else if selectedTab == .maintenance && hostScope == .mac {
@@ -252,6 +255,7 @@ struct HogHunterPanel: View {
             }
             Divider().padding(.vertical, 4)
             sectionButton(.windowsResources)
+            sectionButton(.cloudResources)
             Spacer(minLength: 0)
             Button {
                 openSettingsWindow()
@@ -323,6 +327,7 @@ struct HogHunterPanel: View {
         case .maintenance: return "wrench.and.screwdriver"
         case .network: return "network"
         case .windowsResources: return "desktopcomputer"
+        case .cloudResources: return "server.rack"
         }
     }
 
@@ -335,7 +340,7 @@ struct HogHunterPanel: View {
             case .overview: overview
             case .activity: activityContent
             case .storage: EmptyView()
-            case .maintenance, .network, .windowsResources: EmptyView()
+            case .maintenance, .network, .windowsResources, .cloudResources: EmptyView()
             }
         }
     }
@@ -350,7 +355,7 @@ struct HogHunterPanel: View {
                 remoteMaintenanceCard
             case .storage:
                 Button("Open Server Disk Cleaner") { selectedTab = .maintenance }
-            case .overview, .activity, .windowsResources:
+            case .overview, .activity, .windowsResources, .cloudResources:
                 EmptyView()
             }
             // The card directly, the way the Activity branch draws it:
@@ -1332,6 +1337,7 @@ struct HogHunterPanel: View {
             case .storage: return "Hog Hunter — server storage"
             case .maintenance: return "Hog Hunter — server maintenance"
             case .windowsResources: return "Hog Hunter, Windows Resources"
+            case .cloudResources: return "Hog Hunter, Cloud Resources"
             }
         }
         switch selectedTab {
@@ -1341,6 +1347,7 @@ struct HogHunterPanel: View {
         case .maintenance: return "Hog Hunter — maintenance"
         case .network: return "Hog Hunter — network activity"
         case .windowsResources: return "Hog Hunter, Windows Resources"
+        case .cloudResources: return "Hog Hunter, Cloud Resources"
         }
     }
 

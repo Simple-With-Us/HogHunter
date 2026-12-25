@@ -216,6 +216,8 @@ struct StatusChip: View {
 
 struct CompanionRootView: View {
     @Bindable var model: CompanionModel
+    @State private var showingCloudResources = false
+    @State private var cloudConsumer = UUID()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -224,7 +226,20 @@ struct CompanionRootView: View {
             content
                 .navigationTitle("Hog Hunter")
                 .navigationBarTitleDisplayMode(.inline)
+                .navigationDestination(isPresented: $showingCloudResources) {
+                    CloudResourceList(store: .shared).navigationTitle("Cloud Resources")
+                }
+                .onOpenURL { url in
+                    if url == CloudWidgetCache.link { showingCloudResources = true }
+                }
                 .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button { showingCloudResources = true } label: {
+                            Label("Cloud Resources", systemImage: "server.rack")
+                                .labelStyle(.iconOnly)
+                        }
+                        .accessibilityLabel("Cloud Resources")
+                    }
                     ToolbarItem(placement: .topBarLeading) {
                         Menu {
                             Button("Connect Remotely", systemImage: "network", action: model.presentRemoteConnect)
@@ -241,8 +256,14 @@ struct CompanionRootView: View {
                     }
                 }
         }
-        .onAppear { model.start() }
+        .onAppear {
+            model.start()
+            updateCloudPolling(scenePhase)
+        }
+        .onDisappear { CloudResourceStore.shared.stop(cloudConsumer) }
+        .onChange(of: model.isDemoMode) { _, _ in updateCloudPolling(scenePhase) }
         .onChange(of: scenePhase) { _, phase in
+            updateCloudPolling(phase)
             // Returning to the foreground re-polls at once, so the age on
             // screen is not the age when the app was last left.
             if phase == .active, case .live = model.phase {
@@ -265,6 +286,11 @@ struct CompanionRootView: View {
         }
     }
 
+    private func updateCloudPolling(_ phase: ScenePhase) {
+        if phase == .active, !model.isDemoMode { CloudResourceStore.shared.start(cloudConsumer) }
+        else { CloudResourceStore.shared.stop(cloudConsumer) }
+    }
+
     private var remotePresented: Binding<Bool> {
         Binding(
             get: { model.isRemoteSheetPresented },
@@ -281,7 +307,22 @@ struct CompanionRootView: View {
 
     @ViewBuilder
     private var content: some View {
-        if ProcessInfo.processInfo.arguments.contains("-HogHunterWidgetPreview") {
+        if ProcessInfo.processInfo.arguments.contains("-HogHunterCloudWidgetPreview") {
+            ScrollView {
+                VStack(spacing: 16) {
+                    CloudResourceWidgetView(entry: .preview(.now, single: true), single: true, previewFamily: .systemSmall)
+                        .padding(12).frame(width: 160, height: 160)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    CloudResourceWidgetView(entry: .preview(.now, single: true), single: true, previewFamily: .systemMedium)
+                        .padding(12).frame(width: 330, height: 160)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                    CloudResourceWidgetView(entry: .preview(.now, single: false, overflow: true), single: false, previewFamily: .systemLarge)
+                        .padding(12).frame(width: 330, height: 330)
+                        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 18))
+                }
+                .padding()
+            }
+        } else if ProcessInfo.processInfo.arguments.contains("-HogHunterWidgetPreview") {
             WidgetScreenshotHost()
         } else {
             phaseContent
@@ -1221,6 +1262,16 @@ struct DashboardView: View {
                     selection: serverSectionSelection
                 )
                 .disabled(CompanionServerSection.screenshotSection != nil)
+            }
+
+            if !model.isDemoMode {
+                Section {
+                    NavigationLink {
+                        CloudResourceList(store: .shared).navigationTitle("Cloud Resources")
+                    } label: {
+                        Label("Cloud Resources", systemImage: "server.rack")
+                    }
+                }
             }
 
             ServerTabContent(snapshot: snapshot, model: model, section: selectedServerSection)

@@ -311,6 +311,7 @@ final class CompanionModel {
             return
         }
         saved = loadSaved()
+        if saved == nil { CloudResourceStore.shared.setBuiltInHosts([]) }
         // A pre-Keychain blob keeps its token copy until a save strips it.
         // Strip it now, so the secret lives in one place after one launch.
         if let current = saved,
@@ -1482,6 +1483,7 @@ final class CompanionModel {
     }
 
     private func clearWidgetData() {
+        CloudResourceStore.shared.setBuiltInHosts([], replacingConnection: true)
         guard let defaults = sharedWidgetDefaults(), removeWidgetData(from: defaults) else { return }
         WidgetCenter.shared.reloadTimelines(ofKind: "HogHunterWidgets")
     }
@@ -1494,7 +1496,12 @@ final class CompanionModel {
         // This copy outlives the screen in a shared container, so server
         // internals stay out of it.  The widget gets only the server's state,
         // reading times and CPU and memory percentages (`widgetCopy`).
-        let data = try? CompanionJSON.encode(fetched.widgetCopy())
+        let widgetSnapshot = fetched.widgetCopy()
+        if !isDemoMode {
+            CloudResourceStore.shared.setBuiltInHosts(CloudWidgetPairedAdapter.hosts(from: fetched),
+                                                      replacingConnection: replacingConnection)
+        }
+        let data = try? CompanionJSON.encode(widgetSnapshot)
         guard let defaults = sharedWidgetDefaults() else { return }
         let removedOldData = replacingConnection && removeWidgetData(from: defaults)
         guard let data else {

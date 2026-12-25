@@ -46,9 +46,11 @@ final class PanelServerStatusTests: XCTestCase {
 
     // MARK: - Navigation
 
-    func testDashboardHasWindowsResourcesWithOverviewFirst() {
+    func testDashboardHasSeparateWindowsAndCloudResourcesWithOverviewFirst() {
         XCTAssertEqual(PanelTab.allCases.map(\.rawValue),
-                       ["Overview", "Activity", "Storage", "Maintenance", "Network", "Windows Resources"])
+                       ["Overview", "Activity", "Storage", "Maintenance", "Network", "Windows Resources", "Cloud Resources"])
+        XCTAssertFalse(PanelTab.hostSections.contains(.windowsResources))
+        XCTAssertFalse(PanelTab.hostSections.contains(.cloudResources))
     }
 
     func testDashboardStartsWiderThanQuickView() {

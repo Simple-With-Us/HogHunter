@@ -75,6 +75,14 @@ on:
       # Shared Mac sources the iOS app and widget targets compile.  Exact files,
       # not Sources/Companion/**.
       - 'Sources/Companion/CompanionSnapshot.swift'
+      - 'Sources/Companion/CloudWidgetCache.swift'
+      - 'Sources/Companion/CloudWidgetPairedAdapter.swift'
+      - 'CloudWidgets/CloudResourceWidgets.swift'
+      - 'Sources/Network/WindowsResourceClient.swift'
+      - 'Sources/Network/WindowsResourceSnapshot.swift'
+      - 'Sources/Network/CloudResourceSource.swift'
+      - 'Sources/Store/CloudResourceStore.swift'
+      - 'Sources/UI/CloudResourceList.swift'
       - 'Sources/Companion/CompanionHTTP.swift'
       - 'Sources/Companion/CompanionPeer.swift'
       - 'Sources/UI/CpuSparklineView.swift'
@@ -193,6 +201,14 @@ jobs:
             --path-prefix 'ios/**' \
             --path-prefix 'project.yml' \
             --path-prefix 'Sources/Companion/CompanionSnapshot.swift' \
+            --path-prefix 'Sources/Companion/CloudWidgetCache.swift' \
+            --path-prefix 'Sources/Companion/CloudWidgetPairedAdapter.swift' \
+            --path-prefix 'CloudWidgets/CloudResourceWidgets.swift' \
+            --path-prefix 'Sources/Network/WindowsResourceClient.swift' \
+            --path-prefix 'Sources/Network/WindowsResourceSnapshot.swift' \
+            --path-prefix 'Sources/Network/CloudResourceSource.swift' \
+            --path-prefix 'Sources/Store/CloudResourceStore.swift' \
+            --path-prefix 'Sources/UI/CloudResourceList.swift' \
             --path-prefix 'Sources/Companion/CompanionHTTP.swift' \
             --path-prefix 'Sources/Companion/CompanionPeer.swift' \
             --path-prefix 'Sources/UI/CpuSparklineView.swift' \
@@ -315,6 +331,14 @@ jobs:
             --path-prefix 'ios/**' \
             --path-prefix 'project.yml' \
             --path-prefix 'Sources/Companion/CompanionSnapshot.swift' \
+            --path-prefix 'Sources/Companion/CloudWidgetCache.swift' \
+            --path-prefix 'Sources/Companion/CloudWidgetPairedAdapter.swift' \
+            --path-prefix 'CloudWidgets/CloudResourceWidgets.swift' \
+            --path-prefix 'Sources/Network/WindowsResourceClient.swift' \
+            --path-prefix 'Sources/Network/WindowsResourceSnapshot.swift' \
+            --path-prefix 'Sources/Network/CloudResourceSource.swift' \
+            --path-prefix 'Sources/Store/CloudResourceStore.swift' \
+            --path-prefix 'Sources/UI/CloudResourceList.swift' \
             --path-prefix 'Sources/Companion/CompanionHTTP.swift' \
             --path-prefix 'Sources/Companion/CompanionPeer.swift' \
             --path-prefix 'Sources/UI/CpuSparklineView.swift' \
