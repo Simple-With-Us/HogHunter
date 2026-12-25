@@ -1009,7 +1009,13 @@ def derived_data_blocker(folder: str) -> str:
     if os.path.basename(folder) != "DerivedData" or os.path.islink(folder):
         return ""
     try:
-        with os.scandir(folder) as projects:
+        projects = os.scandir(folder)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"cannot read everything under {folder} ({type(exc).__name__}), so what it holds is unknown"
+    try:
+        with projects:
             for project in projects:
                 if project.name in XCODE_ROOT_NAMES:
                     continue
@@ -1018,8 +1024,6 @@ def derived_data_blocker(folder: str) -> str:
                 for name in os.listdir(project.path):
                     if name not in XCODE_ROOT_NAMES:
                         return f"{folder} holds {project.name}/{name}, which is not Xcode's own output"
-    except FileNotFoundError:
-        return ""
     except OSError as exc:
         return f"cannot read everything under {folder} ({type(exc).__name__}), so what it holds is unknown"
     return ""
