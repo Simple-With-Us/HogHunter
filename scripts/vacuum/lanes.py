@@ -95,8 +95,10 @@ REGENERABLE_NAMES = frozenset(
         ".pytest_cache",
     }
 )
-# What `xcodebuild` writes at the top of a DerivedData root (hoghunter-clean _DERIVED_DATA_ENTRIES).  The name of
-# the folder proves nothing, so derived_data_blocker asks for these before a DerivedData folder may go (HH-300).
+# What `xcodebuild` writes by itself at the top of a DerivedData root.  The name of the folder proves nothing, so
+# derived_data_blocker asks for these before a DerivedData folder may go (HH-300).  Shorter than hoghunter-clean's
+# _DERIVED_DATA_ENTRIES: a TestResults folder, or a result bundle outside Logs, is there because somebody asked
+# for it with -resultBundlePath, so it is kept as evidence.
 XCODE_ROOT_NAMES = frozenset(
     {
         "Build",
@@ -107,7 +109,6 @@ XCODE_ROOT_NAMES = frozenset(
         "SDKExplicitPrecompiledModules",
         "SDKStatCaches.noindex",
         "SourcePackages",
-        "TestResults",
         "info.plist",
         ".DS_Store",
     }
@@ -1010,10 +1011,10 @@ def derived_data_blocker(folder: str) -> str:
                 if project.name in XCODE_ROOT_NAMES:
                     continue
                 if not project.is_dir(follow_symlinks=False):
-                    return f"{folder} holds {project.name}, which Xcode did not make"
+                    return f"{folder} holds {project.name}, which is not Xcode's own output"
                 for name in os.listdir(project.path):
                     if name not in XCODE_ROOT_NAMES:
-                        return f"{folder} holds {project.name}/{name}, which Xcode did not make"
+                        return f"{folder} holds {project.name}/{name}, which is not Xcode's own output"
     except FileNotFoundError:
         return ""
     except OSError as exc:
