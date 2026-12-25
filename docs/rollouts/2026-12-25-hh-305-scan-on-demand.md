@@ -18,6 +18,7 @@ Read on the Mac on Dec 25, 2026, with `top` and `sample`, changing nothing:
 - `refreshTopApps` starts a walk only when `topAppsDecision` answers `walk`: the list is older than ten minutes or was never made, no walk is running, and a phone fetched a snapshot within the last two minutes.
 - The ten minutes run from the start of a walk, so a slow Mac never gets a second walk on the heels of the first.  A phone that went to the background stops the refreshes two minutes after its last fetch.
 - The walk at launch is gone.  `topAppsWalker` is the seam the tests replace.
+- The last-fetch time sits behind `CompanionLocked`, because the server queue writes it and the main actor reads it.  The running-app table belongs to the main actor, so `refreshTopApps` takes it as an autoclosure and reads it on the caller's thread, only once a walk is about to start, and `topAppsWantsWalk` lets the fetch path skip even that.  The first review found both.
 
 ## Not Changed
 

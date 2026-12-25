@@ -340,8 +340,10 @@ enum CompanionSnapshotBuilder {
     }
 
     nonisolated(unsafe) private static var topAppsCache: TopAppsCacheEntry?
-    /// When a phone last fetched the snapshot.  Written on the server queue.
-    nonisolated(unsafe) private static var topAppsLastServedAt: Date?
+    /// When a phone last fetched the snapshot.  Written on the server queue and
+    /// read on the main actor, so it sits behind the lock the companion server
+    /// already uses for values two queues share.
+    private static let topAppsLastServed = CompanionLocked<Date?>(nil)
     /// The shortest time from the start of one walk to the start of the next.
     /// The old five-minute timer worked out to about this, once the walk's own
     /// duration was counted.
@@ -391,7 +393,18 @@ enum CompanionSnapshotBuilder {
     /// Called on the server queue.  Until this has been called within
     /// `topAppsReaderWindow`, `refreshTopApps` starts nothing.
     static func noteSnapshotServed(now: Date = Date()) {
-        topAppsLastServedAt = now
+        topAppsLastServed.value = now
+    }
+
+    /// Whether `refreshTopApps` would start a walk right now, so a caller can
+    /// skip the work of gathering what a walk needs.
+    static func topAppsWantsWalk(now: Date = Date()) -> Bool {
+        topAppsDecision(
+            cacheStartedAt: topAppsCache?.startedAt,
+            inFlight: topAppsScanInFlight,
+            lastServedAt: topAppsLastServed.value,
+            now: now
+        ) == .walk
     }
 
     /// Whether a walk should start: the list is older than `topAppsWalkInterval`
@@ -410,21 +423,24 @@ enum CompanionSnapshotBuilder {
 
     /// Starts one `StorageScanner` walk on a utility queue when
     /// `topAppsDecision` says `.walk`; any other answer returns at once and
-    /// leaves the cached rows alone.  Safe to call on the main actor, where
-    /// `runningBundleIds` is read; the heavy work happens off-thread.
-    static func refreshTopApps(runningBundleIds: @escaping () -> Set<String>, now: Date = Date()) {
+    /// leaves the cached rows alone.  `runningBundleIds` is evaluated only
+    /// when a walk starts, and on the caller's thread: the running-app table
+    /// belongs to the main actor, and the walk must not read it from its own
+    /// queue.  The heavy work happens off-thread.
+    static func refreshTopApps(runningBundleIds: @autoclosure @escaping () -> Set<String>, now: Date = Date()) {
         guard topAppsDecision(
             cacheStartedAt: topAppsCache?.startedAt,
             inFlight: topAppsScanInFlight,
-            lastServedAt: topAppsLastServedAt,
+            lastServedAt: topAppsLastServed.value,
             now: now
         ) == .walk else { return }
         topAppsScanInFlight = true
         let startedAt = now
+        let running = runningBundleIds()
         let limit = topAppsLimit
         let walker = topAppsWalker
         topAppsQueue.async {
-            let ordered = walker(runningBundleIds()).sorted { $0.totalBytes > $1.totalBytes }
+            let ordered = walker(running).sorted { $0.totalBytes > $1.totalBytes }
             let totals = categoryTotals(from: ordered)
             let top = ordered
                 .prefix(limit)
@@ -460,7 +476,7 @@ enum CompanionSnapshotBuilder {
     /// For tests: no list, no reader, nothing in flight, and the real walker.
     static func resetTopAppsForTesting() {
         invalidateTopAppsCache()
-        topAppsLastServedAt = nil
+        topAppsLastServed.value = nil
         topAppsScanInFlight = false
         topAppsWalker = Self.walkInstalledApps
     }

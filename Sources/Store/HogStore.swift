@@ -2907,8 +2907,9 @@ final class HogStore: ObservableObject {
                 try? await Task.sleep(nanoseconds: 5 * 60 * 1_000_000_000)
                 if Task.isCancelled { return }
                 guard let self, self.shareWithIPhone else { return }
-                let bundleIds = self.runningBundleIdsSnapshot()
-                CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: { bundleIds })
+                if CompanionSnapshotBuilder.topAppsWantsWalk() {
+                    CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: self.runningBundleIdsSnapshot())
+                }
             }
         }
     }
@@ -3072,12 +3073,13 @@ final class HogStore: ObservableObject {
     /// Asks for a fresh app-storage list for the phone's "Mac Storage by App"
     /// section.  Called on the server queue each time a phone fetches a
     /// snapshot.  The builder walks only when its list is stale and a phone
-    /// is reading (HH-305); the running bundle ids are read on the main actor,
-    /// so this hops there and returns at once.
+    /// is reading (HH-305), and the running bundle ids are read on the main
+    /// actor only when a walk will start, so this hops there, usually does
+    /// nothing, and returns at once.
     nonisolated private func refreshCompanionTopAppsIfStale() {
         Task { @MainActor [weak self] in
-            guard let self else { return }
-            CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: { self.runningBundleIdsSnapshot() })
+            guard let self, CompanionSnapshotBuilder.topAppsWantsWalk() else { return }
+            CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: self.runningBundleIdsSnapshot())
         }
     }
 
