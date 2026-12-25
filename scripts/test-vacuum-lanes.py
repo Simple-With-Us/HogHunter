@@ -1816,6 +1816,15 @@ class TestDerivedDataContents(unittest.TestCase):
         self.addCleanup((root / "App-abc").chmod, 0o755)
         self.assertIn("what it holds is unknown", lanes.derived_data_blocker(str(root)))
 
+    def test_a_project_folder_that_vanishes_mid_scan_keeps_the_rest(self) -> None:
+        """Only a missing DerivedData folder means there is nothing to lose.  One that changes while it is read was
+        never fully examined."""
+        root = self.sb.home / "DerivedData"
+        self.put(root, "App-abc/Build/a.o")
+        with patch.object(lanes.os, "listdir", side_effect=FileNotFoundError("gone")):
+            why = lanes.derived_data_blocker(str(root))
+        self.assertIn("what it holds is unknown", why)
+
     def test_the_pressure_step_clears_xcode_output_and_keeps_evidence(self) -> None:
         plain, mixed = self.sb.lane("claude-plain"), self.sb.lane("claude-mixed")
         self.put(plain, "DerivedData/App-abc/Build/a.o", "DerivedData/App-abc/info.plist")

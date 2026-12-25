@@ -901,11 +901,13 @@ class MaintenanceTests(unittest.TestCase):
         untracked_build = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/build/hand.txt", b"h")
         ignored_dist = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/dist/bundle.js", b"d")
         # Linux makes no DerivedData, so a folder of that name is somebody's copy (HH-300).
-        derived = self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/DerivedData/fix.patch", b"p")
+        # The walk does not enter it either, so a build or dist folder inside the copy stays too.
+        derived = [self.make_file("mnt/fleet-extra/apps/lanes/BotFleet/ag-lanes-rule/DerivedData/" + name, b"p")
+                   for name in ("fix.patch", "build/out.js", "dist/bundle.js")]
 
         def git_stub(argv, **_):
             if "check-ignore" in argv:
-                return (0, "") if argv[-1] in ("./dist", "./DerivedData") else (1, "")
+                return (0, "") if argv[-1].startswith(("./dist", "./DerivedData")) else (1, "")
             return (0, "")
 
         self.tool.runner = git_stub
@@ -913,7 +915,7 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(result["status"], "ran")
         self.assertEqual(result["strategies"][0]["removed_count"], 1)
         self.assertFalse(ignored_dist.exists())
-        self.assertTrue(derived.exists())
+        self.assertEqual([f.exists() for f in derived], [True, True, True])
         self.assertTrue(mypy_file.exists())
         self.assertTrue(ruff_file.exists())
         self.assertTrue(untracked_build.exists())
