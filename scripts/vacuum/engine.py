@@ -1565,7 +1565,7 @@ class VacuumEngine:
         lane doctor, so nested lanes are visible.  Fleet lanes only (never harness-managed worktrees).  A lane
         need not be merged, but it must be idle for 24 hours, have no process in it, no keep marker, and a clean
         tracked tree.  Only the folders in lanes.REGENERABLE_NAMES are ever deleted, and a folder holding a
-        nested git repository is kept."""
+        nested git repository, or a DerivedData folder holding anything Xcode did not make, is kept."""
         step = "pressure_apps_deps"
         keep_re = keep_regex(self.cfg)
         report = self._lane_report(write=not dry_run)

@@ -95,6 +95,24 @@ REGENERABLE_NAMES = frozenset(
         ".pytest_cache",
     }
 )
+# What `xcodebuild` writes by itself at the top of a DerivedData root.  The name of the folder proves nothing, so
+# derived_data_blocker asks for these before a DerivedData folder may go (HH-300).  Shorter than hoghunter-clean's
+# _DERIVED_DATA_ENTRIES: a TestResults folder, or a result bundle outside Logs, is there because somebody asked
+# for it with -resultBundlePath, so it is kept as evidence.
+XCODE_ROOT_NAMES = frozenset(
+    {
+        "Build",
+        "CompilationCache.noindex",
+        "Index.noindex",
+        "Logs",
+        "ModuleCache.noindex",
+        "SDKExplicitPrecompiledModules",
+        "SDKStatCaches.noindex",
+        "SourcePackages",
+        "info.plist",
+        ".DS_Store",
+    }
+)
 # Ignored entries the lane doctor also calls regenerable (doctor.py _REGENERABLE_NAMES and _REGENERABLE_GLOBS).
 # They do not block REMOVAL, because `git worktree remove` takes them with the lane, but the dependency step
 # never deletes them on its own.  Matched on the entry's own name only, never on a parent folder's name, so
@@ -979,6 +997,38 @@ def nested_repo_blocker(folder: str, cap: int = NESTED_WALK_CAP) -> str:
     return ""
 
 
+def derived_data_blocker(folder: str) -> str:
+    """Why a folder named DerivedData may not be deleted, or an empty string.  Other folders are not judged here.
+
+    Agents pass `-derivedDataPath DerivedData/<task>` and keep screenshots, patches and logs beside the build, all
+    of it ignored by git.  On December 25, 2026 the pressure step deleted such a folder whole (HH-300).  So every
+    entry must be one Xcode writes, either here or one project folder down.  Anything else keeps the folder.
+
+    It does not look inside the folders Xcode owns.  A result bundle in Logs/Test, or a file saved by hand under
+    Build, still goes with the rest, so proof has to be kept outside DerivedData (HH-301)."""
+    if os.path.basename(folder) != "DerivedData" or os.path.islink(folder):
+        return ""
+    try:
+        projects = os.scandir(folder)
+    except FileNotFoundError:
+        return ""
+    except OSError as exc:
+        return f"cannot read everything under {folder} ({type(exc).__name__}), so what it holds is unknown"
+    try:
+        with projects:
+            for project in projects:
+                if project.name in XCODE_ROOT_NAMES:
+                    continue
+                if not project.is_dir(follow_symlinks=False):
+                    return f"{folder} holds {project.name}, which is not Xcode's own output"
+                for name in os.listdir(project.path):
+                    if name not in XCODE_ROOT_NAMES:
+                        return f"{folder} holds {project.name}/{name}, which is not Xcode's own output"
+    except OSError as exc:
+        return f"cannot read everything under {folder} ({type(exc).__name__}), so what it holds is unknown"
+    return ""
+
+
 def tree_changed_within(
     path: str,
     within_seconds: float,
@@ -1289,13 +1339,14 @@ def _hidden_index_flags(path: str, ctx: LaneContext) -> str:
 def _ignored_contents(path: str, scan: StatusScan) -> str:
     """The ignored entries that removal would take must be what their names say.  A no-slash entry named like a
     regenerable folder must be a symlink (git removes the link, never its target), and every ignored folder
-    left in the lane must hold no nested git repository."""
+    left in the lane must hold no nested git repository.  A DerivedData folder must hold only Xcode's output."""
     verified = [rel for rel in scan.link_candidates if os.path.islink(os.path.join(path, rel))]
     blocker = scan.removal_blocker(verified)
     if blocker:
         return blocker
     for rel in scan.removal_walk_dirs():
-        why = nested_repo_blocker(os.path.join(path, rel))
+        folder = os.path.join(path, rel)
+        why = nested_repo_blocker(folder) or derived_data_blocker(folder)
         if why:
             return why
     return ""
@@ -1654,11 +1705,12 @@ def deletable_target(lane: str, rel: str) -> tuple:
     """(absolute folder, '') when a dependency target may be deleted right now, else ('', refusal).  Called
     immediately before the delete (and at the same point in a dry run), because the folder can change between
     planning and deleting: it must still be a plain folder inside the lane, and must hold no nested git
-    repository (a clone under .venv/src from pip install -e, or one under build/)."""
+    repository (a clone under .venv/src from pip install -e, or one under build/).  A DerivedData folder must
+    also hold only what Xcode writes there."""
     full = safe_target_path(lane, rel)
     if not full:
         return "", "not a plain folder inside the lane"
-    why = nested_repo_blocker(full)
+    why = nested_repo_blocker(full) or derived_data_blocker(full)
     if why:
         return "", why
     return full, ""

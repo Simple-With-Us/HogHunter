@@ -110,7 +110,10 @@ final class PanelServerStatusTests: XCTestCase {
         let maintain = store(withSnapshot: snapshot)
         maintain.vpsStore.setHost("fleet-hetzner-nbg1")
         maintain.vpsStore.fetch(force: true)
-        try await Task.sleep(nanoseconds: 100_000_000)
+        // The read runs on its own task, and a busy CI machine can need longer than any one fixed pause.
+        for _ in 0..<500 where maintain.vpsStore.isLoading {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
         XCTAssertNotNil(maintain.vpsStore.snapshot, "the stub fetcher must have answered")
 
         let size = CGSize(width: HogHunterPanel.panelWidth, height: HogHunterPanel.panelHeight)
