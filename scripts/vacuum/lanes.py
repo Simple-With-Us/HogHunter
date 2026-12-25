@@ -75,7 +75,8 @@ NEVER_TOUCH_UNDER_HOME = (
 # head equals HEAD, because GitHub holds the commits.  That says the work can be recovered, not that anyone is
 # done with it, so such a lane is held and reported, never retired (HH-249, decided Dec 2, 2026; HH-298).
 MERGED_EVIDENCE_STATES = frozenset({"MERGED"})
-# Ends the reason for a lane only the owner can decide about.  Every run names those lanes (janitor._held_note).
+# Ends the reason for a lane only the owner can decide about.  removable_lanes marks that refusal `held`, and
+# every run names the marked lanes (janitor._held_note).
 HELD_FOR_OWNER = "held for the owner to decide"
 # The only ignored folders the dependency step may delete, and ignored folders that never block removal.
 # A safety invariant, not a tunable: widening it is a code change, never a config value.
@@ -1537,7 +1538,8 @@ def removable_lanes(report: LaneReport, ctx: LaneContext) -> LaneScan:
             continue
         why = report_gate_retire(co, report, ctx)
         if why:
-            scan.refused.append({"path": item, "reason": why})
+            held = {"held": True} if why.endswith(HELD_FOR_OWNER) else {}
+            scan.refused.append({"path": item, "reason": why, **held})
             continue
         nested = _nested_checkout(item, report)
         if nested:

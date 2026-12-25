@@ -118,14 +118,14 @@ def plan_retire_worktrees(
     )
 
 
-def _clip(parts: list[str]) -> str:
+def _clip(parts: list[str], limit: int = DETAIL_LIMIT) -> str:
     """Join the per-lane notes for the step reason without cutting one in half.  The first note is always
     whole (it carries the exact command); later ones are dropped, with a count, once the limit is reached.
     The full list is in the action log."""
     out: list[str] = []
     used = 0
     for index, part in enumerate(parts):
-        if out and used + len(part) + 2 > DETAIL_LIMIT:
+        if out and used + len(part) + 2 > limit:
             out.append(f"... (+{len(parts) - index} more, see {lanes.ACTION_LOG_NAME})")
             break
         out.append(part)
@@ -135,12 +135,16 @@ def _clip(parts: list[str]) -> str:
 
 def _held_note(refused: list) -> str:
     """The lanes only the owner can decide about, for the step reason of every run.  The other refusals are
-    a count here and are itemized in a dry run."""
-    held = [f"{item['path']}: {item['reason']}" for item in refused if lanes.HELD_FOR_OWNER in item.get("reason", "")]
-    if not held:
-        return ""
-    more = f"; and {len(held) - HELD_SHOWN} more" if len(held) > HELD_SHOWN else ""
-    return "; ".join(held[:HELD_SHOWN]) + more
+    a count here and are itemized in a dry run.  Like _clip, the first is always whole and later ones are
+    counted once the note would pass half of DETAIL_LIMIT, so long paths cannot crowd out what the run did."""
+    held = [f"{item['path']}: {item['reason']}" for item in refused if item.get("held")]
+    shown: list[str] = []
+    for text in held[:HELD_SHOWN]:
+        if shown and len("; ".join([*shown, text])) > DETAIL_LIMIT // 2:
+            break
+        shown.append(text)
+    more = [f"and {len(held) - len(shown)} more"] if len(held) > len(shown) else []
+    return "; ".join(shown + more)
 
 
 def apply_retire_worktrees(
@@ -242,8 +246,8 @@ def apply_retire_worktrees(
             }
         )
         parts.append(f"retired {choice.path} ({size_text}) via {command}")
-    detail = _clip(parts) if parts else "no worktrees retired"
     held = _held_note(plan.refused)
+    detail = _clip(parts, DETAIL_LIMIT - len(held)) if parts else "no worktrees retired"
     return RetireOutcome(retired, freed, f"{detail}; {held}" if held else detail, actions, incomplete)
 
 

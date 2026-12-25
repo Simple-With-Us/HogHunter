@@ -1508,13 +1508,37 @@ class TestRetire(unittest.TestCase):
         self.assertTrue(closed.exists())
 
     def test_held_lanes_past_the_third_are_counted_and_other_refusals_are_not_named(self) -> None:
-        refused = [{"path": f"/lanes/{i}", "reason": f"PR #{i} was closed without merging; {lanes.HELD_FOR_OWNER}"} for i in range(5)]
+        refused = [{"path": f"/lanes/{i}", "reason": f"PR #{i} was closed without merging; {lanes.HELD_FOR_OWNER}", "held": True} for i in range(5)]
         note = janitor._held_note(refused + [{"path": "/lanes/other", "reason": "a process is using it"}])
         self.assertTrue(note.endswith("; and 2 more"), note)
         self.assertIn("/lanes/2: PR #2", note)
         self.assertNotIn("/lanes/3", note)
         self.assertNotIn("other", note)
         self.assertEqual(janitor._held_note([{"path": "/lanes/other", "reason": "a process is using it"}]), "")
+
+    def test_a_refusal_that_only_quotes_the_held_words_is_not_named_as_held(self) -> None:
+        # Another refusal can carry a path, and a path can hold any words (PR 497 review).
+        closed, outer = self.sb.lane("claude-closed"), self.sb.lane("claude-outer")
+        inner = outer / f"x; {lanes.HELD_FOR_OWNER}"
+        inner.mkdir()
+        rows = [self.sb.row(closed, pr_state="CLOSED"), self.sb.row(outer), self.sb.row(inner)]
+        text = self.sb.report(rows, candidates=[str(closed), str(outer)])
+        rep = lanes.load_report(self.sb.settings(), self.sb.home, doctor_returning(text, 0, None), time.time)
+        scan = lanes.removable_lanes(rep, self.sb.ctx())
+        self.assertEqual({r["path"]: r.get("held") for r in scan.refused}, {str(closed): True, str(outer): None})
+        self.assertIn(lanes.HELD_FOR_OWNER, next(r["reason"] for r in scan.refused if r["path"] == str(outer)))
+        self.assertNotIn("claude-outer", janitor._held_note(scan.refused))
+
+    def test_long_held_paths_do_not_push_the_reason_past_its_limit(self) -> None:
+        why = f"PR #7 was closed without merging; {lanes.HELD_FOR_OWNER}"
+        refused = [{"path": f"/lanes/{i}" + "x" * 150, "reason": why, "held": True} for i in range(3)]
+        note = janitor._held_note(refused)
+        self.assertLessEqual(len(note), janitor.DETAIL_LIMIT // 2 + len("; and 2 more"))
+        self.assertTrue(note.startswith(refused[0]["path"]) and note.endswith("; and 2 more"), note)
+        parts = [f"retired /lanes/done-{i} (1.0 MB) via git worktree remove" for i in range(20)]
+        detail = f"{janitor._clip(parts, janitor.DETAIL_LIMIT - len(note))}; {note}"
+        self.assertLessEqual(len(detail), janitor.DETAIL_LIMIT + len("; ... (+20 more, see )") + len(lanes.ACTION_LOG_NAME))
+        self.assertIn(f"more, see {lanes.ACTION_LOG_NAME})", detail)
 
     def test_failed_removal_is_logged_and_the_run_carries_on(self) -> None:
         first = self.sb.lane("claude-first")
