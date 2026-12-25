@@ -7,10 +7,9 @@ junk cleaner does *and* the things one cannot do for this Mac:
 
   SHRINK   APFS local snapshots, SQLite -wal files, unbounded logs
   DELETE   fleet-specific regenerable staging (BotFleet, ShipIt, Sparkle,
-           mktemp `ssr` nests, simulator runtimes, device support, duplicate
-           runtime images, old tool versions)
-  REPORT   ask-first inventory, stale build output, Xcode-shaped scratch —
-           surfaced, never auto-applied
+           mktemp `ssr` nests, device support, old tool versions)
+  REPORT   ask-first inventory, stale build output, Xcode-shaped scratch, old
+           and duplicate simulator runtimes — surfaced, never auto-applied
 
 CleanMyMac is never run, and no iOS simulator is ever deleted: not a device, not
 a runtime, not a runtime image (HH-304, owner decision December 25, 2026).
@@ -532,6 +531,9 @@ def is_forbidden(path: str) -> bool:
 
 def is_simulator(path: str) -> bool:
     """True for an iOS simulator: a device, a runtime, a runtime's image, or a folder that holds them.
+
+    That last part takes in ~/Library/Developer, ~/Library and the home folder on
+    purpose: deleting any of them deletes every simulator in it.
 
     The owner said never to delete one again (HH-304).  Like is_peer_work it sits
     inside is_forbidden, so apply_delete refuses one whichever rule names it, and

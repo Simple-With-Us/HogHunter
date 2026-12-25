@@ -5,7 +5,7 @@
 Hog Hunter never deletes an iOS simulator (HH-304):
 
 - CleanMyMac no longer runs, from the Maintenance schedule or from `hoghunter-clean --cleanmymac`, because an iOS simulator was deleted while it ran.  Its switch is gone from Settings, and so is the one for Remove Unavailable Simulator Runtimes, which never did anything.
-- Older and duplicate simulator runtimes are listed for you to remove in Xcode.  Nothing in the cleaner deletes a simulator device, runtime or runtime image, however low the disk is.
+- Older and duplicate simulator runtimes are listed for you to remove in Xcode.  An iOS 27 runtime is listed as old only with `--clean-ios27`, because it is the one in use.  Nothing in the cleaner deletes a simulator device, runtime or runtime image, however low the disk is.
 
 The iPhone Overview shows the server, not only a one-line strip:
 
