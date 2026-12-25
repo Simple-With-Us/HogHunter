@@ -971,7 +971,10 @@ class VacuumEngine:
         return self.home / "Library/Developer/Xcode/DerivedData"
 
     def _is_default_derived_data(self, path: Path) -> bool:
-        """Whether path is the default DerivedData folder, however it is spelled."""
+        """Whether path is the default DerivedData folder, however it is spelled.
+
+        A path that cannot be resolved answers False, which leaves the folder to the setting's own answer:
+        only a True here sends the step to the clearing path."""
         default = self._default_derived_data()
         if path == default:
             return True
@@ -991,8 +994,9 @@ class VacuumEngine:
         The folder Xcode's setting names is reported and never cleared, however the step was pointed at it: its
         path is the first thing a person would type in Settings > Maintenance, and typing it must not switch the
         deleting back on.  The default folder is the one exception: it keeps the step's older clearing behavior
-        even when the setting names it, as the playbook and the rollout record state.  For a typed path that takes an answer about the setting, so a look that failed, or a
-        setting that is no folder this step may compare with, reports too.  Unknown is never "another folder".
+        even when the setting names it, as the playbook and the rollout record state (_is_default_derived_data).
+        For a typed path that takes an answer about the setting, so a look that failed, or a setting that is no
+        folder this step may compare with, reports too.  Unknown is never "another folder".
 
         Xcode writes only where its setting points and leaves the default folder in place, empty, so the default
         must not hide the setting.  It used to win whenever it existed: on the owner's Mac this step answered
@@ -1039,11 +1043,12 @@ class VacuumEngine:
         path typed in Settings > Maintenance.
 
         The folder Xcode's own setting names is reported and left to the Hog Hunter disk reclaim step, whether
-        the setting or a typed path brought the step there.  That folder is wherever the setting says, on the
-        disk that carries the fleet's working copies, and this step clears by age alone; the `xcode-artifacts`
-        rule identifies each candidate, checks for an open handle and asks everything again at the delete.  Until
-        HH-285's follow-up this step cleared that folder too, so a child the rule refused could still go from
-        here (Jet's read of the Dec 17, 2026 full run)."""
+        the setting or a typed path brought the step there.  The default folder is the exception: it is cleared
+        by age as before, also when the setting names it.  Every other folder the setting names is wherever the
+        setting says, on the disk that carries the fleet's working copies, and this step clears by age alone;
+        the `xcode-artifacts` rule identifies each candidate, checks for an open handle and asks everything again
+        at the delete.  Until HH-285's follow-up this step cleared that folder too, so a child the rule refused
+        could still go from here (Jet's read of the Dec 17, 2026 full run)."""
         target = self._xcode_derived_data_path()
         if target.path is None:
             return 0, target.refused, StepStatus.SKIPPED

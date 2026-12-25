@@ -54,9 +54,11 @@ The step that runs this rule, `hoghunter_reclaim`, belongs to the `full` cadence
 
 ## The Step Reports The Setting's Folder (2026-12-24)
 
-Jet read the first full run on the new code (Dec 17) and asked why the older step could still clear a child the `xcode-artifacts` rule refuses.  It could.  From #485 `_xcode_derived_data_path` took the setting's folder, and the step's only gates are age, the keep marker, the link check and the build check; the order #486 gave the run puts reclaim first, but it makes the second step ask nothing of the first.  So the step reports that folder and clears none of it (`_report_idle_children`): its reason counts the child folders idle 90 minutes and names the Hog Hunter disk reclaim step, and the setting's folder is the `xcode-artifacts` rule's alone.  The same answer is given when that folder's path is typed in Settings > Maintenance (`_same_folder`), because typing it is how the deleting would have come back.  The default folder keeps the step's older behavior.
+Jet read the first full run on the new code (Dec 17) and asked why the older step could still clear a child the `xcode-artifacts` rule refuses.  It could.  From #485 `_xcode_derived_data_path` took the setting's folder, and the step's only gates are age, the keep marker, the link check and the build check; the order #486 gave the run puts reclaim first, but it makes the second step ask nothing of the first.  So the step reports that folder and clears none of it (`_report_idle_children`): its reason counts the child folders idle 90 minutes and names the Hog Hunter disk reclaim step, and the setting's folder is the `xcode-artifacts` rule's alone.  The same answer is given when that folder's path is typed in Settings > Maintenance (`_same_folder`), because typing it is how the deleting would have come back.  The default folder keeps the step's older behavior, also when Xcode's setting names it (`_is_default_derived_data`).
 
 Jet's review of the first head found the hole that left: a typed path fell back to the older behavior whenever the look at Xcode's setting failed or timed out, named no folder the step may compare with, or the two folders could not be compared, so one failed `defaults read` put the deleting back within reach of that folder.  The step now needs a known answer before it clears a typed folder: the setting names another folder, or names none.  Anything else reports for that run and says why, before and after a reclaim that refused the same child.
+
+Kody's review of the PR's second head found the code and the docs disagreeing on the default folder: the step reported it whenever Xcode's setting named it, while the docs said the default kept the older behavior.  The fleet's PR Autofix answered first (`b811df5b`, seat MA): the default folder is cleared as before when the setting names it (`_is_default_derived_data`), the default-folder tests no longer read the host's own setting, and the reason counts child folders, because the folder also holds Xcode's shared caches.  Kody's next pass asked for the typed default folder to be covered by a test, for the one sibling test that still read the host's setting, and for this record and the step's docstring to state the exception; the commit after it does that.
 
 ## The Rows The Cleaner Lists (2026-12-19)
 
@@ -69,7 +71,7 @@ The on-demand half was written in the lane and left uncommitted when the Z Code 
 ## Known Limits
 
 - When `hoghunter_reclaim` uses its full 600 s, about 180 s remain for the lane steps.  Retirement then has 90 s and the doctor 45 s, so on a calm Mac the doctor is cut off and the steps run on the cached report.  The cache is refreshed by janitor runs, where retirement starts with nearly the whole budget.  The reclaim step's order and rule are unchanged on purpose.
-- The Vacuum's older `xcode_derived_data` step still clears by age in the default DerivedData folder, and in a path typed in Settings > Maintenance while Xcode's setting is known to name another folder or none.  The folder Xcode's setting names is only reported there, and `_derived_data_dir_problem` keeps each folder the step may clear to a real DerivedData folder that is not the home folder or one of its parents.
+- The Vacuum's older `xcode_derived_data` step still clears by age in the default DerivedData folder, also when Xcode's setting names that folder, and in a path typed in Settings > Maintenance while Xcode's setting is known to name another folder or none, or the typed path is the default folder.  Any other folder Xcode's setting names is only reported there, and `_derived_data_dir_problem` keeps each folder the step may clear to a real DerivedData folder that is not the home folder or one of its parents.
 - The server's `maintain.py` still lists merged lanes rather than retiring them; that is a separate change with its own issue (HH-286).
 - `~/.zcode/cli/log`, `~/.zcode/cli/db` and the rest of `~/.zcode` are not touched.  Only the two folders above are read, and only for the recorder's file names.
 
@@ -91,8 +93,8 @@ After the Xcode change, in the same lane:
 
 After the HH-285 follow-up, in the same lane:
 
-- `python3 scripts/test-vacuum-lanes.py`: 252 passed.  `test_xcodes_setting_is_not_hidden_by_an_empty_default_folder` now expects the setting's folder to be reported and nothing in it cleared, with the default folder left alone for the reclaim step; the five new report-behavior tests are in that count.
-- `python3 scripts/test-robotic-vacuum.py`: 666 passed (2 skipped).
+- `python3 scripts/test-vacuum-lanes.py`: 254 passed.  `test_xcodes_setting_is_not_hidden_by_an_empty_default_folder` now expects the setting's folder to be reported and nothing in it cleared, with the default folder left alone for the reclaim step; the report-behavior tests are in that count, among them the typed default folder's.
+- `python3 scripts/test-robotic-vacuum.py`: 668 passed (2 skipped).
 
 By hand on the Mac at 8:48 PM Central: a scratch copy of the new engine, run in its read-only mode (`--scan --band full --categories xcode-artifacts --json`), listed the ten folders in Xcode's setting folder, 24.5 GiB, refused none and deleted nothing, in 10 s.
 
