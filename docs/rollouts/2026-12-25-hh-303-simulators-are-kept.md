@@ -17,6 +17,8 @@ Read from the Mac's Maintain history and its disk on Dec 25, 2026:
 - `scripts/vacuum/engine.py`: `core_simulator_caches` only reports why it did nothing, the way `simctl_delete_unavailable` already did.  `shutdown_simulators` still works when the owner switches it on, and both steps are off by default (`DEFAULT_OFF_STEPS`).
 - `Sources/Storage/DiskCleaner.swift`: no CoreSimulator cache row, no simulator device rows, no simulator removal branch, and no CoreSimulator prefix among the allowed developer paths, so an item from an older scan that names one is refused at the safety gate.
 - The app's Infisical defaults for the two step keys are `false`, the step catalog says what the steps do now, `scripts/clean.sh` stops listing the simulator caches, and `config/reclaim-policy.json` carries a `kept` tier for the two rules and a `neverDeleteSimulators` hard rule.
+- The app's own default-off list (`MaintainStore.defaultOffSteps`) carries both step ids, as the engine's does.  Without Infisical a step missing from it seeds as on, and Push would have written that on value back.
+- The lane step's keep-out list (`NEVER_TOUCH_UNDER_HOME` in `scripts/vacuum/lanes.py`) covers all of `~/Library/Developer/CoreSimulator`, where it listed `Devices` alone.
 
 ## Not Changed
 

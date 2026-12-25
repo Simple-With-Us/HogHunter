@@ -733,7 +733,9 @@ final class MaintainStore: ObservableObject {
     /// Steps the engine keeps off until the owner turns them on.  Mirrors
     /// `DEFAULT_OFF_STEPS` in scripts/vacuum/config.py: the toggle must read
     /// off on a fresh install, or the tab promises a sweep the run skips.
-    nonisolated static let defaultOffSteps: Set<String> = ["cleanmymac_cli", "coolify_remote"]
+    nonisolated static let defaultOffSteps: Set<String> = [
+        "cleanmymac_cli", "coolify_remote", "core_simulator_caches", "shutdown_simulators",
+    ]
 
     /// Steps shown in the Maintain tab.  Remote server maintenance stays hidden until a host is configured.
     var visibleCatalog: [MaintainStepCatalogEntry] {

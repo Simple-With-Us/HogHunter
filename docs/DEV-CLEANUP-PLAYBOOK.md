@@ -158,7 +158,7 @@ Today the Python half writes `lane-actions.jsonl` in its data folder, rotated at
 | `CleanTier.extreme` | Today's deep tier (orphans, AI artifacts, large files).  The developer tier is separate and does not widen it |
 | `CleanRegimen`, `CleanRegimenRunner`, `CleanPressure` | Wired by HH-183 (`HogStore.start()` starts `CleanRegimenRunner.shared`), off until the owner turns it on in the storage panel.  Mode 1 only, `.standard` only (the runner already passes it).  `schedulableRules` is the names a stored regimen may keep, and only those a cleaner category answers to do anything.  Engine-only rules stay out of it |
 | Robotic Vacuum (`scripts/vacuum/`, 20 steps) | A five-minute tick.  The lane steps (`janitor_worktree_retire`, `pressure_apps_deps`) and `hoghunter_reclaim` are Mode 1.  The older steps meet only the gates listed under `The Vacuum's Older Steps` |
-| `scripts/hoghunter-clean` tiers | safe maps to Mode 1 on every run.  semi-safe needs `--band=full`, and `duplicate-sim-runtimes` also needs 25 GB free or less.  expensive needs `--band=full` under 40 GB free, and runs unattended there; the Mode 3 rows are a separate manual surface that has not been built.  ask-first stays report-only |
+| `scripts/hoghunter-clean` tiers | safe maps to Mode 1 on every run.  semi-safe needs `--band=full`; `simulator-runtimes` and `duplicate-sim-runtimes` are kept, answer nothing and delete nothing on any band (HH-303).  expensive needs `--band=full` under 40 GB free, and runs unattended there; the Mode 3 rows are a separate manual surface that has not been built.  ask-first stays report-only |
 | `scripts/clean.sh` | Shell twin of `DiskCleaner`, with `--tier` and `--confirm-extreme` |
 
 ## What The 2026-10-07 Fleet Cleanup Did And Deliberately Avoided

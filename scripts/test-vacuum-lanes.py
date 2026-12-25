@@ -2252,6 +2252,21 @@ class TestLegacyFullSteps(unittest.TestCase):
             self.assertIn(needle, reason)
             self.assertTrue(idle.exists(), needle)
 
+    def test_no_lane_step_touches_any_simulator_folder(self) -> None:
+        """Owner directive of Dec 25, 2026 (HH-303): devices were already kept; caches, runtime images and anything
+        else under CoreSimulator are the owner's too."""
+        home = str(self.home)
+        kept = (
+            "Library/Developer/CoreSimulator",
+            "Library/Developer/CoreSimulator/Devices/Example",
+            "Library/Developer/CoreSimulator/Caches/dyld",
+            "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 22.simruntime",
+        )
+        for rel in kept:
+            reason = lanes.never_touch_reason(os.path.join(home, rel), home)
+            self.assertIn("under ~/Library/Developer/CoreSimulator", reason, rel)
+        self.assertEqual(lanes.never_touch_reason(os.path.join(home, "Library/Developer/Xcode"), home), "")
+
     def test_the_simulator_cache_step_never_deletes(self) -> None:
         """Owner directive of Dec 25, 2026 (HH-303): Hog Hunter does not delete iOS simulators, caches included.
         The step that emptied CoreSimulator/Caches stays in the catalog and only says why it did nothing."""

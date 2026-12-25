@@ -127,6 +127,25 @@ final class MaintainInfisicalTests: XCTestCase {
         XCTAssertEqual(store.stepToggles["shutdown_simulators"], false)
     }
 
+    func testAFreshInstallKeepsBothSimulatorStepsOff() throws {
+        // The app's list mirrors DEFAULT_OFF_STEPS in scripts/vacuum/config.py.  A step missing
+        // from it seeds as on, and Push would then write that on value back to Infisical
+        // (owner, Dec 25, 2026).
+        XCTAssertTrue(MaintainStore.defaultOffSteps.isSuperset(of: ["core_simulator_caches", "shutdown_simulators"]))
+        let directory = try temporaryDirectory()
+        let cache = InfisicalStore(initial: [:])
+        let infisical = InfisicalSettings(client: MaintainInfisicalClient(), store: cache, credentialProvider: { nil })
+        let store = MaintainStore(
+            supportDirectory: directory,
+            repoRoot: directory,
+            launcher: { _ in true },
+            infisical: infisical,
+            infisicalStore: cache
+        )
+        XCTAssertFalse(store.isStepEnabled("shutdown_simulators"))
+        XCTAssertFalse(store.isStepEnabled("core_simulator_caches"))
+    }
+
     func testMergedWorktreeRetentionUsesInfisicalThenConfigFallback() async throws {
         let key = InfisicalKey.maintainJanitorRetireMinDays
         let overridden = try await makeConfiguredMaintain(
