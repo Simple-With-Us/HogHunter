@@ -91,11 +91,13 @@ SCRATCH_ROOTS = ("/mnt/fleet-extra/apps/scratch", "/mnt/fleet-extra/agent-cache/
 SCRATCH_AGE = 3 * 86400
 LANE_DEPS_ROOT = "/mnt/fleet-extra/apps/lanes"
 LANE_DEPS_AGE = 3 * 86400
-# Mirrors scripts/vacuum/lanes.py REGENERABLE_NAMES.  The fleet's dependency
+# Mirrors scripts/vacuum/lanes.py REGENERABLE_NAMES, less DerivedData:  Linux
+# has no Xcode, so a folder of that name here is somebody's copy (HH-300).  The
+# fleet's dependency
 # step never deletes removal-only .mypy_cache/.ruff_cache on its own, and
 # every directory must be both untracked and explicitly ignored by Git.
 LANE_DEPS_NAMES = frozenset(("node_modules", ".next", ".turbo", "dist", "build",
-                             ".gradle", "DerivedData", "Pods", "__pycache__",
+                             ".gradle", "Pods", "__pycache__",
                              ".venv", ".pytest_cache"))
 # Entries one lane may cost (HH-295).  Each lane has its own allowance, so a
 # large lane defers itself and never discards the lanes already checked.  The
@@ -124,7 +126,7 @@ LANE_DEPS_TREE_RATE = 8000
 # Holds an inode by name without reading it or following a link.
 PIN_FLAGS = getattr(os, "O_PATH", os.O_RDONLY | os.O_NONBLOCK) | os.O_NOFOLLOW
 LANE_SELECTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-LANE_DEPS_SKIP_OUTER_DIRS = frozenset(("test", "tests", "__tests__", "docs", ".build", "Fixtures"))
+LANE_DEPS_SKIP_OUTER_DIRS = frozenset(("test", "tests", "__tests__", "docs", ".build", "Fixtures", "DerivedData"))
 SCRATCH_PRESERVE_DIRS = frozenset((".git", "node_modules", "bin", "bin-shim", "node26bin"))
 SCRATCH_PRESERVE_SUFFIXES = (
     ".tar", ".tar.gz", ".tgz", ".tar.zst", ".tzst", ".tar.bz2", ".tbz2",

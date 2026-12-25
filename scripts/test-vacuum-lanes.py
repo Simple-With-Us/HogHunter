@@ -1770,6 +1770,105 @@ class TestNestedRepositories(unittest.TestCase):
             self.assertTrue((clone / "work.py").exists(), clone)
 
 
+class TestDerivedDataContents(unittest.TestCase):
+    """HH-300: a DerivedData folder that also held a patch, a bundle and screenshots was deleted by its name."""
+
+    def setUp(self) -> None:
+        self.sb = Sandbox(self)
+        self.sb.ignore("DerivedData/", "node_modules/")
+        self.cfg = self.sb.cfg()
+
+    @staticmethod
+    def put(folder: Path, *names: str) -> None:
+        for name in names:
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x\n", encoding="utf-8")
+
+    def test_only_what_xcode_writes_may_go(self) -> None:
+        root = self.sb.home / "DerivedData"
+        self.put(root, "ModuleCache.noindex/m.pcm", "App-abc/Build/Products/a.o", "App-abc/Logs/Test/T.xcresult/Data/d", "App-abc/info.plist")
+        self.assertEqual(lanes.derived_data_blocker(str(root)), "")
+        for name in ("notes.txt", "FL-90/fl-91.patch", "FL-90/iOS/Build/a.o", "FL-90/TestResults/T.xcresult/Data/d",
+                     "FL-90/qa.xcresult/Data/d"):
+            self.put(root, name)
+            self.assertIn("which is not Xcode's own output", lanes.derived_data_blocker(str(root)), name)
+            shutil.rmtree(root / "FL-90", ignore_errors=True)
+            (root / "notes.txt").unlink(missing_ok=True)
+        self.assertEqual(lanes.derived_data_blocker(str(root)), "")
+        (root / "link").symlink_to(self.sb.home)
+        self.assertIn("holds link", lanes.derived_data_blocker(str(root)))
+        self.assertEqual(lanes.derived_data_blocker(str(root / "App-abc")), "", "only a folder of that name is judged")
+        self.assertEqual(lanes.derived_data_blocker(str(self.sb.home / "gone" / "DerivedData")), "")
+
+    def test_what_sits_inside_xcodes_own_folders_is_not_protected(self) -> None:
+        """The known limit of the check, written down so nobody relies on more.  HH-301 is to change it."""
+        for name in ("App-abc/Logs/Test/T.xcresult/Data/d", "App-abc/Build/qa.xcresult/Data/d", "Build/fix.patch"):
+            root = self.sb.home / name.replace("/", "-") / "DerivedData"
+            self.put(root, name)
+            self.assertEqual(lanes.derived_data_blocker(str(root)), "", name)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_an_unreadable_folder_is_kept(self) -> None:
+        root = self.sb.home / "DerivedData"
+        self.put(root, "App-abc/Build/a.o")
+        (root / "App-abc").chmod(0)
+        self.addCleanup((root / "App-abc").chmod, 0o755)
+        self.assertIn("what it holds is unknown", lanes.derived_data_blocker(str(root)))
+
+    def test_a_project_folder_that_vanishes_mid_scan_keeps_the_rest(self) -> None:
+        """Only a missing DerivedData folder means there is nothing to lose.  One that changes while it is read was
+        never fully examined."""
+        root = self.sb.home / "DerivedData"
+        self.put(root, "App-abc/Build/a.o")
+        with patch.object(lanes.os, "listdir", side_effect=FileNotFoundError("gone")):
+            why = lanes.derived_data_blocker(str(root))
+        self.assertIn("what it holds is unknown", why)
+
+    def test_the_pressure_step_clears_xcode_output_and_keeps_evidence(self) -> None:
+        plain, mixed = self.sb.lane("claude-plain"), self.sb.lane("claude-mixed")
+        self.put(plain, "DerivedData/App-abc/Build/a.o", "DerivedData/App-abc/info.plist")
+        # The tree as it was: the build and its package clones one folder down, the evidence beside them.
+        evidence = ("DerivedData/FL-90/fl-91.patch", "DerivedData/FL-90/relay.bundle", "DerivedData/FL-90/sim/final.png",
+                    "DerivedData/FL-90/qa.xcresult/Data/d")
+        self.put(mixed, "DerivedData/FL-90/iOS/Build/a.o", "DerivedData/FL-90/iOS/info.plist", "node_modules/pkg.js", *evidence)
+        nested_clone(mixed / "DerivedData/FL-90/iOS/SourcePackages/checkouts/Sparkle")
+        self.assertIn("nested git repository", lanes.deletable_target(str(mixed), "DerivedData")[1])
+        shutil.rmtree(mixed / "DerivedData/FL-90/iOS/SourcePackages")  # what the cleanup that day removed
+        now = time.time() + 3 * 86400
+        rows = [self.sb.row(x, pr_state="NONE", safety="NEEDS-REVIEW", idle_days=2.0, lane_age_days=2.0) for x in (plain, mixed)]
+        report = self.sb.report(rows, now=now, candidates=[])
+
+        def engine() -> VacuumEngine:
+            return VacuumEngine(self.cfg, self.sb.home, runner=Runner(), doctor_runner=doctor_returning(report), clock=lambda: now)
+
+        dry = engine()
+        dry._pressure_apps_deps(dry_run=True)
+        refusals = {a["path"]: a["reason"] for a in dry.plan if a["action"] == "refused"}
+        self.assertIn("which is not Xcode's own output", refusals.get(str(mixed / "DerivedData"), ""), dry.plan)
+        _freed, reason, status = engine()._pressure_apps_deps(dry_run=False)
+        self.assertEqual(status, StepStatus.RAN, reason)
+        self.assertFalse((plain / "DerivedData").exists())
+        self.assertFalse((mixed / "node_modules").exists())
+        for name in evidence:
+            self.assertTrue((mixed / name).is_file(), name)
+
+    def test_a_merged_lane_with_evidence_in_derived_data_is_not_removed(self) -> None:
+        plain, patch, results = (self.sb.lane("claude-" + x) for x in ("plain", "patch", "results"))
+        self.put(plain, "DerivedData/App-abc/Build/a.o")
+        self.put(patch, "DerivedData/FL-90/fl-91.patch")
+        self.put(results, "DerivedData/App-abc/Build/a.o", "DerivedData/App-abc/qa.xcresult/Data/d")
+        doctor = doctor_returning(self.sb.report([self.sb.row(x) for x in (plain, patch, results)]))
+        plan = plan_retire_worktrees(self.cfg, self.sb.home, Runner(), doctor_runner=doctor)
+        self.assertEqual([c.path for c in plan.choices], [str(plain)], plan.refused)
+        self.assertIn("FL-90/fl-91.patch, which is not Xcode's own output", refused_reason(plan, patch))
+        self.assertIn("App-abc/qa.xcresult, which is not Xcode's own output", refused_reason(plan, results))
+        outcome = retire_worktrees(self.cfg, self.sb.home, Runner(), doctor_runner=doctor)
+        self.assertEqual((outcome.retired, plain.exists()), (1, False), outcome.detail)
+        self.assertTrue((patch / "DerivedData/FL-90/fl-91.patch").is_file())
+        self.assertTrue((results / "DerivedData/App-abc/qa.xcresult/Data/d").is_file())
+
+
 class TestNestedRepoWalker(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="hhwalk-")))
