@@ -71,8 +71,10 @@ NEVER_TOUCH_UNDER_HOME = (
     "Library/Developer/CoreSimulator/Devices",
     ".grok/worktrees",
 )
-# The doctor's merged-PR evidence states (MERGED, or CLOSED on an exact head match).
-MERGED_EVIDENCE_STATES = frozenset({"MERGED", "CLOSED"})
+# The one PR state that makes a lane retirable.  The doctor also counts a PR closed without merging when its
+# head equals HEAD, because GitHub holds the commits.  That says the work can be recovered, not that anyone is
+# done with it, so such a lane is held and reported, never retired (HH-249, decided Dec 2, 2026; HH-298).
+MERGED_EVIDENCE_STATES = frozenset({"MERGED"})
 # The only ignored folders the dependency step may delete, and ignored folders that never block removal.
 # A safety invariant, not a tunable: widening it is a code change, never a config value.
 REGENERABLE_NAMES = frozenset(
@@ -1054,6 +1056,8 @@ def report_gate_retire(co: dict, report: LaneReport, ctx: LaneContext) -> str:
         return f"gh lookup for {repo} is {state!r}, not 'ok'"
     if co.get("safety") != "SAFE-TO-REMOVE":
         return f"safety is {co.get('safety')!r}"
+    if co.get("pr_state") == "CLOSED":
+        return f"PR #{co.get('pr_number')} was closed without merging; held for the owner to decide"
     if co.get("pr_state") not in MERGED_EVIDENCE_STATES:
         return f"no merged-PR evidence (PR state {co.get('pr_state')!r})"
     floor = ctx.settings.retire_min_days
@@ -1295,9 +1299,8 @@ def _ignored_contents(path: str, scan: StatusScan) -> str:
 
 def _unpushed(path: str, co: dict, ctx: LaneContext, notes: Optional[list]) -> str:
     """Commits missing from every remote ref.  On a detached HEAD they could be the only copy, so any count
-    refuses.  On the reported branch they are kept twice over: the doctor matched a MERGED or CLOSED PR to this
-    HEAD (a merged PR whose head contains HEAD, or a closed PR whose head equals it), so GitHub holds them
-    under the PR head, and `git worktree remove` keeps the branch ref.
+    refuses.  On the reported branch they are kept twice over: the doctor matched a merged PR whose head
+    contains this HEAD, so GitHub holds them under the PR head, and `git worktree remove` keeps the branch ref.
     _head_matches_report has already proven HEAD and the branch are what the report says."""
     lines, why = _git_lines(ctx, path, ["rev-list", "--count", "HEAD", "--not", "--remotes"], "rev-list")
     if lines is None:
