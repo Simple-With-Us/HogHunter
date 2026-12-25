@@ -1770,6 +1770,77 @@ class TestNestedRepositories(unittest.TestCase):
             self.assertTrue((clone / "work.py").exists(), clone)
 
 
+class TestDerivedDataContents(unittest.TestCase):
+    """HH-300: a DerivedData folder that also held a patch, a bundle and screenshots was deleted by its name."""
+
+    def setUp(self) -> None:
+        self.sb = Sandbox(self)
+        self.sb.ignore("DerivedData/", "node_modules/")
+        self.cfg = self.sb.cfg()
+
+    @staticmethod
+    def put(folder: Path, *names: str) -> None:
+        for name in names:
+            path = folder / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x\n", encoding="utf-8")
+
+    def test_only_what_xcode_writes_may_go(self) -> None:
+        root = self.sb.home / "DerivedData"
+        self.put(root, "ModuleCache.noindex/m.pcm", "App-abc/Build/Products/a.o", "App-abc/Logs/Test/T.xcresult/Data/d", "App-abc/info.plist")
+        self.assertEqual(lanes.derived_data_blocker(str(root)), "")
+        for name in ("notes.txt", "FL-90/fl-91.patch", "FL-90/iOS/Build/a.o"):
+            self.put(root, name)
+            self.assertIn("which Xcode did not make", lanes.derived_data_blocker(str(root)), name)
+            shutil.rmtree(root / "FL-90", ignore_errors=True)
+            (root / "notes.txt").unlink(missing_ok=True)
+        self.assertEqual(lanes.derived_data_blocker(str(root)), "")
+        (root / "link").symlink_to(self.sb.home)
+        self.assertIn("holds link", lanes.derived_data_blocker(str(root)))
+        self.assertEqual(lanes.derived_data_blocker(str(root / "App-abc")), "", "only a folder of that name is judged")
+        self.assertEqual(lanes.derived_data_blocker(str(self.sb.home / "gone" / "DerivedData")), "")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads everything")
+    def test_an_unreadable_folder_is_kept(self) -> None:
+        root = self.sb.home / "DerivedData"
+        self.put(root, "App-abc/Build/a.o")
+        (root / "App-abc").chmod(0)
+        self.addCleanup((root / "App-abc").chmod, 0o755)
+        self.assertIn("what it holds is unknown", lanes.derived_data_blocker(str(root)))
+
+    def test_the_pressure_step_clears_xcode_output_and_keeps_evidence(self) -> None:
+        plain, mixed = self.sb.lane("claude-plain"), self.sb.lane("claude-mixed")
+        self.put(plain, "DerivedData/App-abc/Build/a.o", "DerivedData/App-abc/info.plist")
+        evidence = ("DerivedData/FL-90/fl-91.patch", "DerivedData/FL-90/relay.bundle", "DerivedData/FL-90/sim/final.png")
+        self.put(mixed, "DerivedData/FL-90/iOS/info.plist", "node_modules/pkg.js", *evidence)
+        now = time.time() + 3 * 86400
+        rows = [self.sb.row(x, pr_state="NONE", safety="NEEDS-REVIEW", idle_days=2.0, lane_age_days=2.0) for x in (plain, mixed)]
+        report = self.sb.report(rows, now=now, candidates=[])
+
+        def engine() -> VacuumEngine:
+            return VacuumEngine(self.cfg, self.sb.home, runner=Runner(), doctor_runner=doctor_returning(report), clock=lambda: now)
+
+        dry = engine()
+        dry._pressure_apps_deps(dry_run=True)
+        refusals = {a["path"]: a["reason"] for a in dry.plan if a["action"] == "refused"}
+        self.assertIn("which Xcode did not make", refusals.get(str(mixed / "DerivedData"), ""), dry.plan)
+        _freed, reason, status = engine()._pressure_apps_deps(dry_run=False)
+        self.assertEqual(status, StepStatus.RAN, reason)
+        self.assertFalse((plain / "DerivedData").exists())
+        self.assertFalse((mixed / "node_modules").exists())
+        for name in evidence:
+            self.assertTrue((mixed / name).is_file(), name)
+
+    def test_a_merged_lane_with_evidence_in_derived_data_is_not_removed(self) -> None:
+        plain, mixed = self.sb.lane("claude-plain"), self.sb.lane("claude-mixed")
+        self.put(plain, "DerivedData/App-abc/Build/a.o")
+        self.put(mixed, "DerivedData/FL-90/fl-91.patch")
+        doctor = doctor_returning(self.sb.report([self.sb.row(plain), self.sb.row(mixed)]))
+        plan = plan_retire_worktrees(self.cfg, self.sb.home, Runner(), doctor_runner=doctor)
+        self.assertEqual([c.path for c in plan.choices], [str(plain)], plan.refused)
+        self.assertIn("FL-90/fl-91.patch, which Xcode did not make", refused_reason(plan, mixed))
+
+
 class TestNestedRepoWalker(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="hhwalk-")))

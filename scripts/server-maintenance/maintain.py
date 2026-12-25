@@ -91,11 +91,13 @@ SCRATCH_ROOTS = ("/mnt/fleet-extra/apps/scratch", "/mnt/fleet-extra/agent-cache/
 SCRATCH_AGE = 3 * 86400
 LANE_DEPS_ROOT = "/mnt/fleet-extra/apps/lanes"
 LANE_DEPS_AGE = 3 * 86400
-# Mirrors scripts/vacuum/lanes.py REGENERABLE_NAMES.  The fleet's dependency
+# Mirrors scripts/vacuum/lanes.py REGENERABLE_NAMES, less DerivedData:  Linux
+# has no Xcode, so a folder of that name here is somebody's copy (HH-300).  The
+# fleet's dependency
 # step never deletes removal-only .mypy_cache/.ruff_cache on its own, and
 # every directory must be both untracked and explicitly ignored by Git.
 LANE_DEPS_NAMES = frozenset(("node_modules", ".next", ".turbo", "dist", "build",
-                             ".gradle", "DerivedData", "Pods", "__pycache__",
+                             ".gradle", "Pods", "__pycache__",
                              ".venv", ".pytest_cache"))
 # Entries one lane may cost (HH-295).  Each lane has its own allowance, so a
 # large lane defers itself and never discards the lanes already checked.  The
