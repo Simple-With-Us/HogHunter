@@ -2181,113 +2181,29 @@ class TestPressureProbeBudget(unittest.TestCase):
 
 
 class TestCleanMyMacStep(_EngineHome):
-    """The CleanMyMac CLI step is opt-in, invoke-only, and never required:
-    off until the owner turns it on, a skip when the CLI is absent, and a
-    failure with the tail when a sweep exits non-zero."""
+    """CleanMyMac never runs: the iOS simulator was deleted while it did (HH-304).  The step stays in the catalog,
+    so a saved setting still reads, and says why it did nothing."""
 
-    def engine_with(self, runner):
+    def test_it_never_starts_a_program_even_when_turned_on(self):
+        from vacuum.config import step_enabled, steps_for_trigger
         from vacuum.engine import VacuumEngine
 
-        return VacuumEngine(self.cfg, home=self.home, runner=runner)
-
-    @staticmethod
-    def ok_runner(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 0, stdout="done\n", stderr="")
-
-    def test_off_by_default_and_full_only_when_enabled(self):
-        from vacuum.config import STEP_CATALOG, step_enabled, steps_for_trigger
-
-        self.assertIn("cleanmymac_cli", STEP_CATALOG)
-        self.assertEqual(STEP_CATALOG["cleanmymac_cli"]["triggers"], ["full"])
-        fresh = load_config(home=self.home)
-        self.assertFalse(step_enabled(fresh, "cleanmymac_cli"))
-        self.assertNotIn("cleanmymac_cli", steps_for_trigger(fresh, "full"))
-        fresh.setdefault("steps", {})["cleanmymac_cli"] = {"enabled": True}
-        self.assertTrue(step_enabled(fresh, "cleanmymac_cli"))
-        self.assertIn("cleanmymac_cli", steps_for_trigger(fresh, "full"))
-        self.assertNotIn("cleanmymac_cli", steps_for_trigger(fresh, "janitor"))
-
-    def test_missing_cli_is_a_skip(self):
-        engine = self.engine_with(self.ok_runner)
-        with patch("vacuum.engine.shutil.which", return_value=None):
-            with patch.object(sys, "platform", "darwin"):
-                _freed, reason, status = engine._cleanmymac_cli()
-        self.assertEqual(status, StepStatus.SKIPPED)
-        self.assertIn("not installed", reason)
-
-    def test_success_runs_both_sweeps(self):
-        seen = []
-
-        def fake(argv, **kwargs):
-            seen.append(list(argv))
-            return subprocess.CompletedProcess(argv, 0, stdout="done\n", stderr="")
-
-        engine = self.engine_with(fake)
-        with patch("vacuum.engine.shutil.which", return_value="/opt/homebrew/bin/cleanmymac"):
-            with patch.object(sys, "platform", "darwin"):
-                freed, reason, status = engine._cleanmymac_cli()
-        self.assertEqual((freed, status), (0, StepStatus.RAN))
-        self.assertEqual(seen, [
-            ["cleanmymac", "clean", "junk", "--force"],
-            ["cleanmymac", "optimize", "purgeable"],
-        ])
-        self.assertIn("clean junk --force", reason)
-
-    def test_connected_cli_picked_in_settings_is_the_one_run(self):
-        """Settings > Maintenance writes the picked installation to tool_paths; the step runs that file.  A
-        relative or non-executable pick is ignored and PATH decides, as before."""
-        seen = []
-
-        def fake(argv, **kwargs):
-            seen.append(list(argv))
-            return subprocess.CompletedProcess(argv, 0, stdout="done\n", stderr="")
-
-        picked = self.home / "bin" / "CleanMyMac_5_CLI"
+        self.assertFalse(step_enabled(load_config(home=self.home), "cleanmymac_cli"), "off on a fresh install")
+        picked = self.home / "bin" / "cleanmymac"
         picked.parent.mkdir(parents=True)
         picked.write_text("#!/bin/sh\n", encoding="utf-8")
         picked.chmod(0o755)
         self.cfg["tool_paths"] = {"cleanmymac": str(picked)}
-        with patch("vacuum.engine.shutil.which", return_value=None):
-            with patch.object(sys, "platform", "darwin"):
-                _freed, _reason, status = self.engine_with(fake)._cleanmymac_cli()
-        self.assertEqual(status, StepStatus.RAN)
-        self.assertEqual([argv[0] for argv in seen], [str(picked), str(picked)])
-
-        picked.chmod(0o644)
-        for bad in (str(picked), "bin/CleanMyMac_5_CLI"):
-            self.cfg["tool_paths"] = {"cleanmymac": bad}
-            with patch("vacuum.engine.shutil.which", return_value=None):
-                with patch.object(sys, "platform", "darwin"):
-                    _freed, reason, status = self.engine_with(fake)._cleanmymac_cli()
-            self.assertEqual(status, StepStatus.SKIPPED, bad)
-            self.assertIn("not installed", reason)
-
-    def test_nonzero_exit_fails_with_the_tail(self):
-        def fake(argv, **kwargs):
-            return subprocess.CompletedProcess(argv, 2, stdout="", stderr="line one\nboom\n")
-
-        engine = self.engine_with(fake)
-        with patch("vacuum.engine.shutil.which", return_value="/opt/homebrew/bin/cleanmymac"):
-            with patch.object(sys, "platform", "darwin"):
-                _freed, reason, status = engine._cleanmymac_cli()
-        self.assertEqual(status, StepStatus.FAILED)
-        self.assertIn("boom", reason)
-
-    def test_never_runs_anything_real(self):
-        """No test may launch the real CLI: with no `cleanmymac` on PATH the
-        step skips before any runner is touched, and dry runs skip too."""
-        from vacuum.engine import VacuumEngine
-
-        engine = VacuumEngine(self.cfg, home=self.home, runner=Mock(side_effect=AssertionError("must not run")))
-        with patch("vacuum.engine.shutil.which", return_value=None):
-            with patch.object(sys, "platform", "darwin"):
-                _freed, _reason, status = engine._cleanmymac_cli()
-        self.assertEqual(status, StepStatus.SKIPPED)
         self.cfg.setdefault("steps", {})["cleanmymac_cli"] = {"enabled": True}
-        with patch.object(sys, "platform", "darwin"):
-            _freed, reason, status = self.engine._dispatch("cleanmymac_cli", False, "cheap", {}, "normal", dry_run=True)
-        self.assertEqual(status, StepStatus.SKIPPED)
-        self.assertIn("dry run", reason)
+        self.assertIn("cleanmymac_cli", steps_for_trigger(self.cfg, "full"), "the control: the saved setting is on")
+        engine = VacuumEngine(self.cfg, home=self.home, runner=Mock(side_effect=AssertionError("started a program")))
+        with patch("vacuum.engine.shutil.which", return_value=str(picked)), patch.object(sys, "platform", "darwin"), \
+                patch("vacuum.engine.work.run_process", side_effect=AssertionError("started a program")):
+            for dry_run in (False, True):
+                freed, reason, status = engine._dispatch("cleanmymac_cli", False, "cheap", {}, "normal", dry_run=dry_run)
+                self.assertEqual((freed, status), (0, StepStatus.SKIPPED), reason)
+            _freed, reason, _status = engine._cleanmymac_cli()
+        self.assertIn("iOS simulators", reason)
 
 
 class TestStepReasonsArePlural(_EngineHome):

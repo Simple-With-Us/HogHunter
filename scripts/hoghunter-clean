@@ -12,10 +12,9 @@ junk cleaner does *and* the things one cannot do for this Mac:
   REPORT   ask-first inventory, stale build output, Xcode-shaped scratch —
            surfaced, never auto-applied
 
-The CleanMyMac CLI (MacPaw's free public beta, closed-source, never vendored)
-stays an opt-in extra: `--cleanmymac` runs its non-interactive sweeps
-(`clean junk --force`, `optimize purgeable`) after this engine's own work,
-and only when the CLI is installed.  Without the flag it is never invoked.
+CleanMyMac is never run, and no iOS simulator is ever deleted: not a device, not
+a runtime, not a runtime image (HH-304, owner decision December 25, 2026).
+`--cleanmymac` is still accepted, so an old caller does not fail, and does nothing.
 
 Every rule encodes a lesson from BF-HOUSEKEEPER's wake log; see
 config/reclaim-policy.json for the machine-readable version of the same
@@ -27,7 +26,6 @@ Usage
   hoghunter-clean --clean                apply the safe tier
   hoghunter-clean --clean --band=full   also apply semi-safe tier
   hoghunter-clean --clean --budget-sec=600   stop starting work after 10 minutes
-  hoghunter-clean --clean --cleanmymac  also run the CleanMyMac CLI sweeps
   hoghunter-clean --scan --categories=snapshots,logs --json
 
 Modes are mutually exclusive with --categories=... --policy to see everything.
@@ -145,7 +143,6 @@ XCODE_SCRATCH_DELETE_FREE_GB = 60.0
 # clean run above it does not scan for the rule, main leaves its candidates out,
 # and apply_candidate reads df again before each delete.
 PRESSURE_RULES: dict[str, tuple[str, float]] = {
-    "duplicate-sim-runtimes": ("semi-safe", PRESSURE_RULE_FREE_GB),
     "xcode-scratch": ("safe", XCODE_SCRATCH_DELETE_FREE_GB),
     "temp-staged": ("semi-safe", PRESSURE_RULE_FREE_GB),
 }
@@ -157,7 +154,10 @@ PRESSURE_ONLY_RULES = frozenset(PRESSURE_RULES)
 # folder), and they reclaim almost nothing once every gate holds.  A clean run
 # has no reader for the report and does not pay for the walks.  xcode-scratch
 # left this set on Nov 5 (HH-219): it deletes what it can positively identify.
-REPORT_ONLY_WALK_RULES = frozenset({"stale-build-output", "tmp-build-trees", "tmp-large-trees"})
+# The two simulator rules joined it on December 25, 2026 (HH-304): the owner said
+# never to delete an iOS simulator again.
+REPORT_ONLY_WALK_RULES = frozenset({"stale-build-output", "tmp-build-trees", "tmp-large-trees",
+                                    "simulator-runtimes", "duplicate-sim-runtimes"})
 
 # The early warning (HH-219).  Under this much free space, the ask-first trees
 # are sized, and when the report-only rows add up to more than the floor, the
@@ -378,7 +378,7 @@ class Candidate:
     bytes: int
     reason: str
     tier: str = "safe"          # safe | semi-safe | expensive | ask-first
-    op: str = "delete"          # delete | truncate | wal-checkpoint | snapshot-delete | simctl-runtime-delete
+    op: str = "delete"          # delete | truncate | wal-checkpoint | snapshot-delete
     detail: str = ""
     applied: bool = False
     error: str = ""
@@ -503,65 +503,15 @@ def _run_full(cmd: Sequence[str], timeout: int = 20) -> tuple[str, str, int]:
 
 
 # --------------------------------------------------------------------------
-# CleanMyMac CLI -- opt-in extra, never a dependency.  The CLI is MacPaw's
-# closed-source free public beta: it is invoked when installed, never
-# vendored.  Only its non-interactive sweeps run here (`clean junk --force`
-# skips the review step by MacPaw's own flag; `optimize purgeable` has no
-# review step).  Interactive-only commands (`purge`, `analyze`, the per-item
-# review) are deliberately out.  Mirrors VacuumEngine._cleanmymac_cli in
-# scripts/vacuum/engine.py; keep the two command lists in sync.
+# CleanMyMac -- never run.  On December 25, 2026 the iOS 27.3 simulator runtime
+# was deleted from the owner's Mac while the Vacuum's CleanMyMac step was running
+# `clean junk --force` and `optimize purgeable`, and the owner said never to
+# delete an iOS simulator again (HH-304).  It is closed source, so nobody can
+# show what it leaves alone, and a cleaner that cannot say what it will delete
+# has no place in this one.  Mirrors VacuumEngine._cleanmymac_cli.
 # --------------------------------------------------------------------------
 
-CLEANMYMAC_COMMANDS: tuple[tuple[str, ...], ...] = (
-    ("cleanmymac", "clean", "junk", "--force"),
-    ("cleanmymac", "optimize", "purgeable"),
-)
-CLEANMYMAC_TIMEOUT_SEC = 600
-
-
-def run_cleanmymac_cli(report: dict, budget_sec: float = 0.0) -> None:
-    """Run the CleanMyMac sweeps, recording each into report.  Never raises and
-    never fails the caller: a missing CLI, a spent budget, a timeout, or a
-    non-zero exit is recorded in the report and logged, and the run continues
-    with exit 0.  Fills report keys: installed, ran, commands, skipped."""
-    if budget_sec > 0 and budget_left() < MIN_HEAVY_START_SEC:
-        report["skipped"] = "budget spent"
-        log("cleanmymac: budget spent; skipping sweeps")
-        return
-    if shutil.which("cleanmymac") is None:
-        report["installed"] = False
-        report["skipped"] = "cleanmymac CLI not installed"
-        log("cleanmymac CLI not installed; skipping (--cleanmymac)")
-        return
-    report["installed"] = True
-    try:
-        version = subprocess.run(
-            ["cleanmymac", "--version"], capture_output=True, text=True, timeout=20
-        )
-        report["version"] = (version.stdout or version.stderr or "").strip()[:80]
-    except (subprocess.TimeoutExpired, OSError):
-        report["version"] = ""
-    for argv in CLEANMYMAC_COMMANDS:
-        if budget_sec > 0 and budget_left() < MIN_HEAVY_START_SEC:
-            report["skipped"] = "budget spent"
-            log("cleanmymac: budget spent; skipping remaining sweeps")
-            return
-        timeout = CLEANMYMAC_TIMEOUT_SEC
-        if budget_sec > 0:
-            timeout = int(max(MIN_HEAVY_START_SEC, min(CLEANMYMAC_TIMEOUT_SEC, budget_left())))
-        try:
-            p = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout)
-            tail = [ln for ln in ((p.stdout or "") + "\n" + (p.stderr or "")).splitlines() if ln.strip()]
-            entry = {"argv": list(argv), "exit": p.returncode, "tail": tail[-3:] if tail else []}
-            log(f"cleanmymac {' '.join(argv[1:])}: exit {p.returncode}")
-        except subprocess.TimeoutExpired:
-            entry = {"argv": list(argv), "exit": "timeout", "tail": [f"no finish within {timeout}s"]}
-            log(f"cleanmymac {' '.join(argv[1:])}: timed out after {timeout}s")
-        except OSError as exc:
-            entry = {"argv": list(argv), "exit": "error", "tail": [f"{type(exc).__name__}: {exc}"[:200]]}
-            log(f"cleanmymac {' '.join(argv[1:])}: {exc}")
-        report["commands"].append(entry)
-    report["ran"] = True
+CLEANMYMAC_REFUSAL = "never run: it can delete iOS simulators, and nothing here can check what else it takes"
 
 
 # --------------------------------------------------------------------------
@@ -577,7 +527,26 @@ def is_forbidden(path: str) -> bool:
     for pre in FORBIDDEN_PREFIXES:
         if p == pre or p.startswith(pre + "/"):
             return True
-    return is_peer_work(p)
+    return is_peer_work(p) or is_simulator(p)
+
+
+def is_simulator(path: str) -> bool:
+    """True for an iOS simulator: a device, a runtime, a runtime's image, or a folder that holds them.
+
+    The owner said never to delete one again (HH-304).  Like is_peer_work it sits
+    inside is_forbidden, so apply_delete refuses one whichever rule names it, and
+    it reads HOME at call time.  Names match in any case, as the Mac's disk does.
+    XCTestDevices holds the copies Xcode makes for parallel tests.  Simulator
+    caches are not simulators: Xcode rebuilds them.
+    """
+    p = path.rstrip("/").lower()
+    developer = str(HOME / "Library/Developer").lower()
+    if (developer + "/").startswith(p + "/"):
+        return True
+    top, _, rest = p[len(developer) + 1:].partition("/") if p.startswith(developer + "/") else ("", "", "")
+    if top == "coresimulator":
+        return rest.split("/")[0] != "caches"
+    return top == "xctestdevices" or any(part.endswith(".simruntime") for part in Path(p).parts)
 
 
 def is_peer_work(path: str) -> bool:
@@ -1718,30 +1687,6 @@ def apply_wal_checkpoint(db: str) -> tuple[int, str]:
     return max(0, before - after), ""
 
 
-def apply_simctl_runtime_delete(identifier: str) -> tuple[int, str]:
-    """Delete one simulator runtime image through simctl.  Returns (0, error).
-
-    The image lives in Apple's secure storage area, so a directory delete is
-    not an option and would not be safe if it were.  Size is what simctl
-    reported at scan time; a fresh df is the proof.  The exit code alone is not:
-    the image must be gone, or no longer Ready, when simctl is asked again.
-    """
-    if not _RUNTIME_ID_RE.fullmatch(identifier):
-        return 0, "not a runtime identifier"
-    # A timeout kills the client, and CoreSimulatorService can still finish the
-    # request it already has, so simctl is asked again whatever this returns.
-    delete_answered = _simctl(["runtime", "delete", identifier], op_timeout(600)) is not None
-    images = _simctl_json(["runtime", "list", "-j"])
-    if images is None:
-        return 0, "simctl could not confirm the delete"
-    entry = images.get(identifier)
-    if isinstance(entry, dict) and entry.get("state") == "Ready":
-        if delete_answered:
-            return 0, "runtime image still present after delete"
-        return 0, "simctl runtime delete failed"
-    return 0, ""
-
-
 def snapshot_timestamp(name: str) -> str:
     """Convert a full APFS snapshot name into the bare stamp tmutil wants.
 
@@ -2588,12 +2533,11 @@ def _xcode_iphoneos_sdk_version() -> tuple[int, ...] | None:
 
 
 def rule_simulator_runtimes() -> list[Candidate]:
-    """Installed simulator runtimes.
+    """Older simulator runtimes, for a person to see.  Report only: the owner said
+    never to delete an iOS simulator again (HH-304), and is_simulator refuses one
+    at the delete.
 
-    Large (18+ GB measured), fully re-downloadable from Xcode.  Deleting a
-    runtime does not touch CoreSimulator/Devices, which stays ask-first.
-
-    A runtime is kept, never offered, when any of these holds:
+    A runtime is not listed when any of these holds:
     - it is the newest runtime of its platform (a freshly installed newer
       release or beta is always kept);
     - it is an iOS runtime whose major version matches the selected Xcode's
@@ -2601,7 +2545,7 @@ def rule_simulator_runtimes() -> list[Candidate]:
     - the SDK version cannot be read, for any iOS runtime (the identity of
       the runtime Xcode needs is then unknown, so the rule fails closed);
     - its bundle name does not parse.
-    A platform with exactly one runtime therefore offers nothing.
+    A platform with exactly one runtime therefore lists nothing.
     """
     if (proc_count_exact("xcodebuild") or proc_count("Simulator") or
             proc_count("CoreSimulatorService") or proc_count("[Bb]itrig")):
@@ -2615,7 +2559,7 @@ def rule_simulator_runtimes() -> list[Candidate]:
         if not root.is_dir() or has_keep_sentinel(str(root)):
             continue
         for rt in root.iterdir():
-            if rt.is_dir() and not is_forbidden(str(rt)):
+            if rt.is_dir():
                 installed.append(rt)
     newest: dict[str, tuple[int, ...]] = {}
     for rt in installed:
@@ -2638,8 +2582,8 @@ def rule_simulator_runtimes() -> list[Candidate]:
             continue
         cands.append(Candidate(
             category="simulator-runtimes", path=str(rt), bytes=dir_bytes(str(rt)),
-            reason="older simulator runtime untouched for 48h+, re-downloadable",
-            tier="expensive",
+            reason="older simulator runtime untouched for 48h+; never deleted here, remove it in Xcode",
+            tier="ask-first", op="report",
         ))
     return cands
 
@@ -6121,28 +6065,20 @@ def rule_duplicate_sim_runtimes() -> list[Candidate]:
     """A second image of a runtime and version that simctl is not choosing.
 
     The simulator-runtimes rule looks in Profiles/Runtimes.  Disk images live in
-    Apple's secure storage under /System/Library/AssetsV2, where only simctl may
-    delete them.  One re-download gets a deleted image back, and a Mac with
-    two 27.2 builds does not need one of them.
+    Apple's secure storage under /System/Library/AssetsV2.  Report only: the owner
+    said never to delete an iOS simulator again (HH-304), so nothing here can ask
+    simctl to delete one.
     """
     cands: list[Candidate] = []
     for image in duplicate_runtime_victims():
         identifier = image["identifier"]
-
-        def recheck(identifier: str = identifier) -> str | None:
-            if identifier not in {v["identifier"] for v in duplicate_runtime_victims()}:
-                return "no longer a duplicate, or a simulator or build is running"
-            return None
-
         cands.append(Candidate(
             category="duplicate-sim-runtimes", path=f"sim-runtime:{identifier}",
             bytes=image["sizeBytes"],
             reason=f"duplicate {image['runtimeIdentifier']} image, build {image['build']}, "
                    f"not the chosen one, last used {image.get('lastUsedAt') or 'never'}",
-            tier="semi-safe", op="simctl-runtime-delete",
-            detail=f"deleted with simctl; re-downloadable from Xcode; "
-                   f"deleted only at {PRESSURE_RULE_FREE_GB:.0f} GB free or less",
-            recheck=recheck,
+            tier="ask-first", op="report",
+            detail="never deleted here; remove it in Xcode",
         ))
     return cands
 
@@ -6316,8 +6252,6 @@ RULES: dict[str, tuple[Callable[[], list[Candidate]], str]] = {
     "agent-state": (rule_agent_state, "Transient state left by coding agents"),
     "xcode-artifacts": (rule_xcode_artifacts, "DerivedData and device support"),
     "tool-versions": (rule_tool_versions, "Superseded versions of installed tools"),
-    "simulator-runtimes": (rule_simulator_runtimes, "iOS simulator runtimes"),
-    "duplicate-sim-runtimes": (rule_duplicate_sim_runtimes, "Duplicate simulator runtime images"),
     "logs": (rule_unbounded_logs, "Unbounded logs (tail-truncated)"),
     "sqlite-wal": (rule_sqlite_wals, "Oversized SQLite WAL (checkpointed)"),
     "brew": (rule_brew, "Homebrew obsolete versions"),
@@ -6326,6 +6260,8 @@ RULES: dict[str, tuple[Callable[[], list[Candidate]], str]] = {
     "tmp-build-trees": (rule_tmp_build_trees, "Agent build and rebase checkouts in /private/tmp (report only)"),
     "tmp-large-trees": (rule_tmp_large_trees, "Large trees under /private/tmp, any name (report only)"),
     "stale-build-output": (rule_stale_build_output, "Stale ignored build output in main checkouts (report only)"),
+    "simulator-runtimes": (rule_simulator_runtimes, "Older iOS simulator runtimes (report only)"),
+    "duplicate-sim-runtimes": (rule_duplicate_sim_runtimes, "Duplicate simulator runtime images (report only)"),
     "ask-first": (rule_ask_first_inventory, "Ask-first inventory (report only)"),
 }
 
@@ -6739,8 +6675,6 @@ def apply_candidate(c: Candidate) -> None:
             freed, err = apply_wal_checkpoint(c.path)
         elif c.op == "snapshot-delete":
             freed, err = apply_snapshot_delete(c.path.split(":", 1)[1])
-        elif c.op == "simctl-runtime-delete":
-            freed, err = apply_simctl_runtime_delete(c.path.split(":", 1)[1])
         elif c.op == "brew-cleanup":
             _run(["/opt/homebrew/bin/brew", "cleanup", "--prune=all"], timeout=op_timeout(600))
             freed, err = 0, ""
@@ -6820,11 +6754,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="stop starting work after this many seconds and report what is left "
                         "(0 = no limit); the next run rescans and carries on")
     p.add_argument("--cleanmymac", action="store_true",
-                   help="after this engine's own work, also run the CleanMyMac CLI "
-                        "sweeps (clean junk --force, optimize purgeable) when installed; "
-                        "never invoked without this flag")
+                   help="accepted for old callers and does nothing: CleanMyMac is never run")
     p.add_argument("--clean-ios27", action="store_true",
-                   help="also clean iOS 27 simulator runtimes (preserved by default)")
+                   help="also list iOS 27 simulator runtimes; no runtime is ever deleted")
     p.add_argument("--version", action="store_true")
     args = p.parse_args(argv)
 
@@ -6869,7 +6801,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # exceeded 40 -- which on this host is almost always.
         allowed.add("semi-safe")
         if band.disk_band in ("critical", "acute"):
-            # Bulk I/O deletes (simulator runtimes, device support) are the
+            # Bulk I/O deletes (device support, large build trees) are the
             # biggest single wins -- 18.55 GB measured 2026-09-27 -- but they
             # are also the operations that thrash the disk.  This stays gated
             # on real SPACE pressure, which is the honest signal, and is no
@@ -6879,7 +6811,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Per rule, not per band.  df answered and the disk is at the rule's line,
     # or these delete nothing.
     open_rules = open_pressure_rules(band, allowed)
-    pressure_open = "duplicate-sim-runtimes" in open_rules
+    # A semi-safe rule at the 25 GB line.  temp-staged carries the same line.
+    pressure_open = "temp-staged" in open_rules
     # A clean run does not spend the scan share on rules whose candidates it
     # would throw away, or on report rows nobody reads.  A scan still runs them,
     # read-only, so it shows what they see.  Under the early-warning line the
@@ -6988,19 +6921,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     disk_free_delta_gb = (round(after_band.disk_free_gb - band.disk_free_gb, 3)
                           if after_band is not None else None)
 
+    # Kept for readers of the report, which always says it did not run.
     cleanmymac_report: dict = {
         "requested": bool(args.cleanmymac),
         "installed": shutil.which("cleanmymac") is not None,
         "ran": False,
         "commands": [],
-        "skipped": None,
+        "skipped": CLEANMYMAC_REFUSAL if args.cleanmymac else None,
     }
     if args.cleanmymac:
-        if args.clean:
-            run_cleanmymac_cli(cleanmymac_report, args.budget_sec)
-        else:
-            cleanmymac_report["skipped"] = "scan mode (nothing applied)"
-            log("scan mode: CleanMyMac sweeps reported, not run (needs --clean --cleanmymac)")
+        log(f"CleanMyMac: {CLEANMYMAC_REFUSAL}")
 
     if args.json:
         payload = {
@@ -7011,8 +6941,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "candidates": [c.as_dict() for c in cands],
             "reclaimable_mib": round(
                 sum(c.bytes for c in actionable) / (1024 * 1024), 1),
-            # Whether duplicate-sim-runtimes may delete on this run.  A scan
-            # lists its picks either way.
+            # Whether the rules with the 25 GB line may delete on this run.  A
+            # scan lists their picks either way.
             "pressure_rules_open": pressure_open,
             # Each pressure-only rule that may delete on this run (HH-219).
             "pressure_rules_open_by_rule": sorted(open_rules),
@@ -7083,11 +7013,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                       f"{after_band.disk_free_gb:.2f} GB "
                       f"({disk_free_delta_gb:+.2f} GB measured by df)")
         if cleanmymac_report["requested"]:
-            if cleanmymac_report["ran"]:
-                exits = ",".join(str(c.get("exit")) for c in cleanmymac_report["commands"])
-                print(f"CleanMyMac CLI sweeps ran (exits {exits}).")
-            else:
-                print(f"CleanMyMac CLI sweeps skipped: {cleanmymac_report['skipped']}.")
+            print(f"CleanMyMac: {CLEANMYMAC_REFUSAL}.")
         if not cands:
             if scan_truncated:
                 print("nothing reclaimable in the part of the rules this run reached; "

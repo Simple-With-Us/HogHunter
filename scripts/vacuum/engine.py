@@ -1338,32 +1338,15 @@ class VacuumEngine:
         return freed, reason, StepStatus.RAN
 
     def _cleanmymac_cli(self) -> tuple[int, str, StepStatus]:
-        """Run the CleanMyMac CLI's non-interactive sweeps when installed.  Off by default: the CLI is MacPaw
-        closed-source software, so this step only invokes it, never vendors it, and only after the owner turns
-        the step on.  Mirrors the --cleanmymac path in scripts/hoghunter-clean; keep the two command lists in
-        sync.  A missing CLI is a skip, not a failure; a non-zero exit or a timeout is a failure with the tail."""
-        cleanmymac = self._tool_command("cleanmymac", "cleanmymac")
-        if cleanmymac is None:
-            return 0, "CleanMyMac CLI not installed", StepStatus.SKIPPED
-        commands = (
-            ([cleanmymac, "clean", "junk", "--force"], 600),
-            ([cleanmymac, "optimize", "purgeable"], 300),
+        """Never runs anything.  The iOS 27.3 simulator runtime was deleted on December 25, 2026 while this step ran
+        CleanMyMac's sweeps, and the owner said never to delete an iOS simulator again (HH-304).  CleanMyMac is
+        closed source, so nobody can show what it leaves alone.  The step stays in the catalog so a saved setting
+        for it still reads; it only reports why it did nothing.  Mirrors CLEANMYMAC_REFUSAL in scripts/hoghunter-clean."""
+        return (
+            0,
+            "never run: CleanMyMac can delete iOS simulators, and nothing here can check what else it takes",
+            StepStatus.SKIPPED,
         )
-        ran: list[str] = []
-        for argv, timeout in commands:
-            try:
-                proc = self._runner(argv, capture_output=True, text=True, timeout=timeout)
-            except subprocess.TimeoutExpired:
-                return 0, f"{' '.join(argv[1:])}: no finish within {timeout}s", StepStatus.FAILED
-            except OSError as exc:
-                return 0, f"{' '.join(argv[1:])}: {type(exc).__name__}", StepStatus.FAILED
-            code = getattr(proc, "returncode", 1)
-            if code != 0:
-                out = (getattr(proc, "stdout", "") or "") + "\n" + (getattr(proc, "stderr", "") or "")
-                tail = [ln for ln in out.splitlines() if ln.strip()]
-                return 0, ((tail[-1] if tail else f"exit {code}") + f" ({' '.join(argv[1:])})")[:200], StepStatus.FAILED
-            ran.append(" ".join(argv[1:]))
-        return 0, f"CleanMyMac sweeps finished ({'; '.join(ran)})", StepStatus.RAN
 
     def _reclaim_budget(self) -> int:
         try:

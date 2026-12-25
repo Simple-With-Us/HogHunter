@@ -703,9 +703,8 @@ final class MaintainStore: ObservableObject {
         MaintainStepCatalogEntry(
             id: "cleanmymac_cli",
             title: "CleanMyMac CLI Sweep",
-            description: "Runs non-interactive junk and purgeable sweeps using CleanMyMac CLI when installed.",
-            tooltip: "Invokes the CleanMyMac CLI tool if installed locally.",
-            associatedTool: ToolCatalog.cleanMyMac
+            description: "Never runs, because CleanMyMac can delete iOS simulators.",
+            tooltip: "Never runs, because CleanMyMac can delete iOS simulators."
         ),
     ]
 
@@ -735,8 +734,19 @@ final class MaintainStore: ObservableObject {
     /// off on a fresh install, or the tab promises a sweep the run skips.
     nonisolated static let defaultOffSteps: Set<String> = ["cleanmymac_cli", "coolify_remote"]
 
-    /// Steps shown in the Maintain tab.  Remote server maintenance stays hidden until a host is configured.
+    /// Steps the engine refuses to run, so Settings and the iPhone show no
+    /// switch for them: CleanMyMac can delete iOS simulators, and
+    /// `simctl delete unavailable` does (HH-304).  They stay in `catalog` so a
+    /// saved setting still reads and an old run still has a title.
+    nonisolated static let neverRunSteps: Set<String> = ["cleanmymac_cli", "simctl_delete_unavailable"]
+
+    /// Steps shown in the Maintain tab.
     var visibleCatalog: [MaintainStepCatalogEntry] {
+        configuredCatalog.filter { !Self.neverRunSteps.contains($0.id) }
+    }
+
+    /// Every step a saved setting can name.  Remote server maintenance stays out until a host is configured.
+    private var configuredCatalog: [MaintainStepCatalogEntry] {
         guard coolifyRemoteConfigured else {
             return Self.catalog.filter { $0.id != "coolify_remote" }
         }
@@ -864,7 +874,7 @@ final class MaintainStore: ObservableObject {
 
     private func loadStepToggles() -> [String: Bool] {
         var toggles: [String: Bool] = [:]
-        for entry in visibleCatalog {
+        for entry in configuredCatalog {
             toggles[entry.id] = !Self.defaultOffSteps.contains(entry.id)
         }
         if let data = try? Data(contentsOf: configURL),

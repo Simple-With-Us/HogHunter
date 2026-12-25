@@ -52,13 +52,15 @@ What to expect.  On the 2026-10-08 doctor report (270 checkouts), a read-only re
 
 Automatic mode never removes a lane that is dirty, open, fresh, beyond its merged PR, or unknown, and never touches anything in Mode 3.
 
-### The Pressure Rule For Duplicate Runtimes
+### Simulators, And The 25 GB Pressure Rule
 
-`duplicate-sim-runtimes` runs only at 25 GB free or less, whatever triggered the run.  `--band=full` alone is not enough, because the pressure triggers also fire on a 15 GB drop in free space, on swap and on load at any free level.  The line is enforced per rule: a clean run above it does not scan for it, its candidates are left out, and each delete reads df again first.  A df that fails counts as above the line.  Other semi-safe rules, such as `snapshots`, keep the schedule they had.
+Hog Hunter never deletes an iOS simulator, not a device, a runtime or a runtime image, and never runs CleanMyMac, which can (owner, December 25, 2026, HH-304).  `duplicate-sim-runtimes` and `simulator-runtimes` only list what they find.
+
+`temp-staged` runs only at 25 GB free or less, whatever triggered the run.  `--band=full` alone is not enough, because the pressure triggers also fire on a 15 GB drop in free space, on swap and on load at any free level.  The line is enforced per rule: a clean run above it does not scan for it, its candidates are left out, and each delete reads df again first.  A df that fails counts as above the line.  Other semi-safe rules, such as `snapshots`, keep the schedule they had.
 
 | What | Rule | Gate |
 |---|---|---|
-| A duplicate simulator runtime image | `duplicate-sim-runtimes`, deleted with `xcrun simctl runtime delete <id>`, never a directory delete | Two or more Ready images of one runtime and version.  Only a Disk Image, never the image `simctl runtime match list` chooses, never an image used more recently than the rest, only one reported `deletable`.  Skipped unless exactly one Xcode is installed, while any device is not Shutdown, or while xcodebuild, Simulator or Bitrig runs.  Asks simctl only when CoreSimulatorService is already alive, so it never closes `simulator-runtimes`.  Output that does not read true gives no candidate, and an absent `lastUsedAt` is that |
+| A duplicate simulator runtime image | `duplicate-sim-runtimes`, report only since December 25, 2026 (HH-304) | Two or more Ready images of one runtime and version.  Only a Disk Image, never the image `simctl runtime match list` chooses, never an image used more recently than the rest, only one reported `deletable`.  Skipped unless exactly one Xcode is installed, while any device is not Shutdown, or while xcodebuild, Simulator or Bitrig runs.  Asks simctl only when CoreSimulatorService is already alive, so it never closes `simulator-runtimes`.  Output that does not read true gives no candidate, and an absent `lastUsedAt` is that |
 
 
 ### Disk Upkeep (HH-219)
@@ -96,6 +98,7 @@ These steps came from the retired disk janitor.  They run on the Vacuum's `full`
 | `xcode_derived_data` | Deletes DerivedData project folders in the default folder, and in a folder typed in Settings > Maintenance.  For the folder Xcode's setting names (`IDECustomDerivedDataLocation`), however the step was pointed at it, it only counts the idle child folders and clears none: those are left to the `xcode-artifacts` rule, which identifies each one.  The default folder is the exception: it keeps the step's older behavior even when the setting names it.  A typed folder is cleared only while Xcode's setting is known to name another folder or none, or the typed folder is the default folder; any other answer reports for that run (HH-285) | Skipped while xcodebuild, swift-frontend, or clang runs.  Per folder: untouched 90 minutes, no keep marker, not a symlink.  No open-handle check | On |
 | `xcode_device_support` | Deletes iOS DeviceSupport versions | Same build gate.  Per version: untouched 7 days | Off (a Mode 3 item) |
 | `simctl_delete_unavailable` | Nothing.  It reports that it would delete simulator devices in `CoreSimulator/Devices`, which no step touches | None needed | On, as a no-op |
+| `cleanmymac_cli` | Nothing.  It reports that CleanMyMac can delete iOS simulators (HH-304).  Settings shows no switch for it | None needed | Off, and never runs |
 | `npm_cache` | `npm cache clean --force`, then `~/.npm/_npx` unless a running process names that folder | No npm install running, build gate.  No 90-minute idle gate | On |
 | `pnpm_store`, `yarn_cache` | `pnpm store prune`, `yarn cache clean` | No install running, build gate.  No node fan-out gate | On |
 | `brew_cleanup` | `brew cleanup --prune=all` | No brew or node-gyp process | On |
@@ -121,7 +124,7 @@ Opt-in, manual, and never scheduled.  It is reachable only after an acknowledgem
 | Item | Action | Regenerates by | Time to regenerate |
 |---|---|---|---|
 | Docker or OrbStack | The engine's own prune (`docker system prune`, `docker builder prune`).  Volumes need a separate tick and a second prompt.  Never delete the engine's data folder | Pulling images, rebuilding | Network and image count decide; slowest row |
-| Old simulator runtimes | Runtime bundles unused 24 hours (`simulator-runtimes` rule).  Never `CoreSimulator/Devices` | Download from Xcode | A large download.  18.55 GB measured on 2026-09-27 (`config/reclaim-policy.json`) |
+| Old simulator runtimes | Listed only, for a person to remove in Xcode (`simulator-runtimes` rule, HH-304).  Never deleted here, and never `CoreSimulator/Devices` | Download from Xcode | A large download.  18.55 GB measured on 2026-09-27 (`config/reclaim-policy.json`) |
 | `node_modules` and build output in stale lanes | The Mode 1 folder list, in lanes idle 30 days or more (proposed), including lanes whose PR is open or unknown.  Only these folders, never the lane | Install and build in that lane | Next install or build |
 | Homebrew cache | `brew cleanup -s` | Re-download on next install | Per formula |
 | pnpm store | `pnpm store prune` | Re-download on next install | Per project |
@@ -138,7 +141,7 @@ Opt-in, manual, and never scheduled.  It is reachable only after an acknowledgem
 
 ## Never Touch
 
-Personal media and documents, the Photos library, Pictures, Movies, Music, and personal media found in temp folders.  iCloud and `CloudStorage`.  Secrets, keychains, SSH material, env files, and `~/.secrets`.  Virtual machine bundles (a live one is running infrastructure).  The Time Machine backup itself, as distinct from local snapshots.  Anything with unpushed commits or the only copy of commits.  Anything with a keep marker.  Integration trees (`~/Code/<App>`) and `~/apps` itself.  Other seats' worktrees under `.muse` and the `~/apps/botfleet-*` trees, which `is_forbidden` refuses at the delete itself and the ask-first report only surfaces.  Other tools' caches and plugin clones.  In-session `~/.grok/worktrees`, and harness-managed worktrees for the dependency step.  Nested git repositories inside ignored folders.  `CoreSimulator/Devices`, which is why the Vacuum never runs `xcrun simctl delete unavailable`.  The Trash, which no automatic mode empties: the regimen has no rule that selects or scans it (HH-213).  Hog Hunter itself.
+Personal media and documents, the Photos library, Pictures, Movies, Music, and personal media found in temp folders.  iCloud and `CloudStorage`.  Secrets, keychains, SSH material, env files, and `~/.secrets`.  Virtual machine bundles (a live one is running infrastructure).  The Time Machine backup itself, as distinct from local snapshots.  Anything with unpushed commits or the only copy of commits.  Anything with a keep marker.  Integration trees (`~/Code/<App>`) and `~/apps` itself.  Other seats' worktrees under `.muse` and the `~/apps/botfleet-*` trees, which `is_forbidden` refuses at the delete itself and the ask-first report only surfaces.  Other tools' caches and plugin clones.  In-session `~/.grok/worktrees`, and harness-managed worktrees for the dependency step.  Nested git repositories inside ignored folders.  Any iOS simulator: a device, a runtime or a runtime image, which is why the Vacuum never runs `xcrun simctl delete unavailable` or CleanMyMac (HH-304).  The Trash, which no automatic mode empties: the regimen has no rule that selects or scans it (HH-213).  Hog Hunter itself.
 
 One honest exception: the existing Extreme tier's Large And Old Files category lists single files under Downloads, Documents, and Desktop for the user to pick one by one.  It is unchecked by default and goes to the Trash.  The developer tier must not include it, and the Vacuum never reads those folders.
 
@@ -156,7 +159,7 @@ Today the Python half writes `lane-actions.jsonl` in its data folder, rotated at
 | `CleanTier.extreme` | Today's deep tier (orphans, AI artifacts, large files).  The developer tier is separate and does not widen it |
 | `CleanRegimen`, `CleanRegimenRunner`, `CleanPressure` | Wired by HH-183 (`HogStore.start()` starts `CleanRegimenRunner.shared`), off until the owner turns it on in the storage panel.  Mode 1 only, `.standard` only (the runner already passes it).  `schedulableRules` is the names a stored regimen may keep, and only those a cleaner category answers to do anything.  Engine-only rules stay out of it |
 | Robotic Vacuum (`scripts/vacuum/`, 20 steps) | A five-minute tick.  The lane steps (`janitor_worktree_retire`, `pressure_apps_deps`) and `hoghunter_reclaim` are Mode 1.  The older steps meet only the gates listed under `The Vacuum's Older Steps` |
-| `scripts/hoghunter-clean` tiers | safe maps to Mode 1 on every run.  semi-safe needs `--band=full`, and `duplicate-sim-runtimes` also needs 25 GB free or less.  expensive needs `--band=full` under 40 GB free, and runs unattended there; the Mode 3 rows are a separate manual surface that has not been built.  ask-first stays report-only |
+| `scripts/hoghunter-clean` tiers | safe maps to Mode 1 on every run.  semi-safe needs `--band=full`, and `temp-staged` also needs 25 GB free or less.  expensive needs `--band=full` under 40 GB free, and runs unattended there; the Mode 3 rows are a separate manual surface that has not been built.  ask-first stays report-only |
 | `scripts/clean.sh` | Shell twin of `DiskCleaner`, with `--tier` and `--confirm-extreme` |
 
 ## What The 2026-10-07 Fleet Cleanup Did And Deliberately Avoided
