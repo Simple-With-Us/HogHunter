@@ -714,12 +714,14 @@ final class CompanionAppStorageTests: XCTestCase {
         }
         // The running-app table is read on the caller's thread, and only when a walk starts.
         let reads = CompanionLocked(0)
-        let refresh: (Date) -> Void = { now in
-            let running: Set<String> = reads.withLock { (count: inout Int) -> Set<String> in
+        let runningApps: () -> Set<String> = {
+            reads.withLock { (count: inout Int) -> Set<String> in
                 count += 1
                 return []
             }
-            CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: running, now: now)
+        }
+        let refresh: (Date) -> Void = { now in
+            CompanionSnapshotBuilder.refreshTopApps(runningBundleIds: runningApps(), now: now)
         }
         let served: (Date) -> Void = { CompanionSnapshotBuilder.noteSnapshotServed(now: $0) }
         let t0 = Date()
