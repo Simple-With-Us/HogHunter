@@ -29,20 +29,6 @@ enum ToolCatalog {
         FileManager.default.homeDirectoryForCurrentUser.path
     }
 
-    static let cleanMyMac = ToolInfo(
-        id: "cleanmymac",
-        name: "CleanMyMac CLI",
-        candidatePaths: [
-            "/opt/homebrew/bin/cleanmymac",
-            "/usr/local/bin/cleanmymac",
-            "\(homePath)/.local/bin/cleanmymac",
-            "/opt/homebrew/Caskroom/cleanmymac-cli/1.0.0/CleanMyMac_5_CLI.app/Contents/MacOS/CleanMyMac_5_CLI"
-        ],
-        installUrl: "https://github.com/macpaw/cleanmymac-cli",
-        installCommand: "brew install --cask cleanmymac-cli",
-        description: "Official command-line interface for CleanMyMac system junk and purgeable storage optimization."
-    )
-
     static let npm = ToolInfo(
         id: "npm",
         name: "Node Package Manager (npm)",
@@ -100,7 +86,7 @@ enum ToolCatalog {
     /// runs.  `_tool_command` in `scripts/vacuum/engine.py` reads it for these.
     /// The PM2 step truncates log files and the Xcode steps delete folders, so
     /// neither runs a binary and a picker for them would change nothing.
-    static let pathConfigurableToolIds: Set<String> = ["cleanmymac", "npm", "brew"]
+    static let pathConfigurableToolIds: Set<String> = ["npm", "brew"]
 
     static func engineRunsPickedPath(_ tool: ToolInfo) -> Bool {
         pathConfigurableToolIds.contains(tool.id)
@@ -108,7 +94,6 @@ enum ToolCatalog {
 
     static func tool(for stepId: String) -> ToolInfo? {
         switch stepId {
-        case "cleanmymac_cli": return cleanMyMac
         case "npm_cache": return npm
         case "pm2_logs": return pm2
         case "brew_cleanup": return brew

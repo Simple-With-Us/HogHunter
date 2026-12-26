@@ -7,16 +7,15 @@ junk cleaner does *and* the things one cannot do for this Mac:
 
   SHRINK   APFS local snapshots, SQLite -wal files, unbounded logs
   DELETE   fleet-specific regenerable staging (BotFleet, ShipIt, Sparkle,
-            mktemp `ssr` nests, device support, old tool versions)
+           mktemp `ssr` nests, device support, old tool versions)
   NEVER    iOS simulators: devices, runtimes and caches stay where they are
            (owner, Dec 25, 2026)
   REPORT   ask-first inventory, stale build output, Xcode-shaped scratch —
            surfaced, never auto-applied
 
-The CleanMyMac CLI (MacPaw's free public beta, closed-source, never vendored)
-stays an opt-in extra: `--cleanmymac` runs its non-interactive sweeps
-(`clean junk --force`, `optimize purgeable`) after this engine's own work,
-and only when the CLI is installed.  Without the flag it is never invoked.
+CleanMyMac is never run (HH-304, owner decision December 25, 2026): the iOS
+simulator was deleted while it did.  `--cleanmymac` is still accepted, so an old
+caller does not fail, and does nothing.
 
 Every rule encodes a lesson from BF-HOUSEKEEPER's wake log; see
 config/reclaim-policy.json for the machine-readable version of the same
@@ -28,7 +27,6 @@ Usage
   hoghunter-clean --clean                apply the safe tier
   hoghunter-clean --clean --band=full   also apply semi-safe tier
   hoghunter-clean --clean --budget-sec=600   stop starting work after 10 minutes
-  hoghunter-clean --clean --cleanmymac  also run the CleanMyMac CLI sweeps
   hoghunter-clean --scan --categories=snapshots,logs --json
 
 Modes are mutually exclusive with --categories=... --policy to see everything.
@@ -504,65 +502,15 @@ def _run_full(cmd: Sequence[str], timeout: int = 20) -> tuple[str, str, int]:
 
 
 # --------------------------------------------------------------------------
-# CleanMyMac CLI -- opt-in extra, never a dependency.  The CLI is MacPaw's
-# closed-source free public beta: it is invoked when installed, never
-# vendored.  Only its non-interactive sweeps run here (`clean junk --force`
-# skips the review step by MacPaw's own flag; `optimize purgeable` has no
-# review step).  Interactive-only commands (`purge`, `analyze`, the per-item
-# review) are deliberately out.  Mirrors VacuumEngine._cleanmymac_cli in
-# scripts/vacuum/engine.py; keep the two command lists in sync.
+# CleanMyMac -- never run.  On December 25, 2026 the iOS 27.3 simulator runtime
+# was deleted from the owner's Mac while the Vacuum's CleanMyMac step was running
+# `clean junk --force` and `optimize purgeable`, and the owner said never to
+# delete an iOS simulator again (HH-304).  It is closed source, so nobody can
+# show what it leaves alone, and a cleaner that cannot say what it will delete
+# has no place in this one.  Mirrors VacuumEngine._cleanmymac_cli.
 # --------------------------------------------------------------------------
 
-CLEANMYMAC_COMMANDS: tuple[tuple[str, ...], ...] = (
-    ("cleanmymac", "clean", "junk", "--force"),
-    ("cleanmymac", "optimize", "purgeable"),
-)
-CLEANMYMAC_TIMEOUT_SEC = 600
-
-
-def run_cleanmymac_cli(report: dict, budget_sec: float = 0.0) -> None:
-    """Run the CleanMyMac sweeps, recording each into report.  Never raises and
-    never fails the caller: a missing CLI, a spent budget, a timeout, or a
-    non-zero exit is recorded in the report and logged, and the run continues
-    with exit 0.  Fills report keys: installed, ran, commands, skipped."""
-    if budget_sec > 0 and budget_left() < MIN_HEAVY_START_SEC:
-        report["skipped"] = "budget spent"
-        log("cleanmymac: budget spent; skipping sweeps")
-        return
-    if shutil.which("cleanmymac") is None:
-        report["installed"] = False
-        report["skipped"] = "cleanmymac CLI not installed"
-        log("cleanmymac CLI not installed; skipping (--cleanmymac)")
-        return
-    report["installed"] = True
-    try:
-        version = subprocess.run(
-            ["cleanmymac", "--version"], capture_output=True, text=True, timeout=20
-        )
-        report["version"] = (version.stdout or version.stderr or "").strip()[:80]
-    except (subprocess.TimeoutExpired, OSError):
-        report["version"] = ""
-    for argv in CLEANMYMAC_COMMANDS:
-        if budget_sec > 0 and budget_left() < MIN_HEAVY_START_SEC:
-            report["skipped"] = "budget spent"
-            log("cleanmymac: budget spent; skipping remaining sweeps")
-            return
-        timeout = CLEANMYMAC_TIMEOUT_SEC
-        if budget_sec > 0:
-            timeout = int(max(MIN_HEAVY_START_SEC, min(CLEANMYMAC_TIMEOUT_SEC, budget_left())))
-        try:
-            p = subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout)
-            tail = [ln for ln in ((p.stdout or "") + "\n" + (p.stderr or "")).splitlines() if ln.strip()]
-            entry = {"argv": list(argv), "exit": p.returncode, "tail": tail[-3:] if tail else []}
-            log(f"cleanmymac {' '.join(argv[1:])}: exit {p.returncode}")
-        except subprocess.TimeoutExpired:
-            entry = {"argv": list(argv), "exit": "timeout", "tail": [f"no finish within {timeout}s"]}
-            log(f"cleanmymac {' '.join(argv[1:])}: timed out after {timeout}s")
-        except OSError as exc:
-            entry = {"argv": list(argv), "exit": "error", "tail": [f"{type(exc).__name__}: {exc}"[:200]]}
-            log(f"cleanmymac {' '.join(argv[1:])}: {exc}")
-        report["commands"].append(entry)
-    report["ran"] = True
+CLEANMYMAC_REFUSAL = "never run: it can delete iOS simulators, and nothing here can check what else it takes"
 
 
 # --------------------------------------------------------------------------
@@ -6655,9 +6603,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="stop starting work after this many seconds and report what is left "
                         "(0 = no limit); the next run rescans and carries on")
     p.add_argument("--cleanmymac", action="store_true",
-                   help="after this engine's own work, also run the CleanMyMac CLI "
-                        "sweeps (clean junk --force, optimize purgeable) when installed; "
-                        "never invoked without this flag")
+                   help="accepted for old callers and does nothing: CleanMyMac is never run")
     p.add_argument("--version", action="store_true")
     args = p.parse_args(argv)
 
@@ -6824,14 +6770,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "installed": shutil.which("cleanmymac") is not None,
         "ran": False,
         "commands": [],
-        "skipped": None,
+        "skipped": CLEANMYMAC_REFUSAL if args.cleanmymac else None,
     }
     if args.cleanmymac:
-        if args.clean:
-            run_cleanmymac_cli(cleanmymac_report, args.budget_sec)
-        else:
-            cleanmymac_report["skipped"] = "scan mode (nothing applied)"
-            log("scan mode: CleanMyMac sweeps reported, not run (needs --clean --cleanmymac)")
+        log(f"CleanMyMac: {CLEANMYMAC_REFUSAL}")
 
     if args.json:
         payload = {
@@ -6914,11 +6856,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                       f"{after_band.disk_free_gb:.2f} GB "
                       f"({disk_free_delta_gb:+.2f} GB measured by df)")
         if cleanmymac_report["requested"]:
-            if cleanmymac_report["ran"]:
-                exits = ",".join(str(c.get("exit")) for c in cleanmymac_report["commands"])
-                print(f"CleanMyMac CLI sweeps ran (exits {exits}).")
-            else:
-                print(f"CleanMyMac CLI sweeps skipped: {cleanmymac_report['skipped']}.")
+            print(f"CleanMyMac: {CLEANMYMAC_REFUSAL}.")
         if not cands:
             if scan_truncated:
                 print("nothing reclaimable in the part of the rules this run reached; "

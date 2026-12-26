@@ -67,7 +67,7 @@ STEP_CATALOG: dict[str, dict[str, Any]] = {
         "triggers": ["full"],
     },
     "cleanmymac_cli": {
-        "title": "CleanMyMac CLI sweep (when installed)",
+        "title": "CleanMyMac CLI sweep (never runs)",
         "triggers": ["full"],
     },
     "pm2_logs": {
@@ -146,8 +146,8 @@ DEFAULT_LANES: dict[str, Any] = {
 }
 
 # Steps that stay off until the owner turns them on (--set-step STEP on).  iOS DeviceSupport is a Mode 3 item in
-# docs/DEV-CLEANUP-PLAYBOOK.md: it re-downloads only when that device is attached again.  The CleanMyMac CLI is
-# MacPaw closed-source software: invoke-only when installed, never vendored, and only with the owner's opt-in.
+# docs/DEV-CLEANUP-PLAYBOOK.md: it re-downloads only when that device is attached again.  CleanMyMac never
+# runs, whatever this says: VacuumEngine._cleanmymac_cli only reports why (HH-304).
 # The two simulator steps are off by default as well (owner, Dec 25, 2026): the cache step never deletes
 # anything, and a simulator is shut down only when the owner turns that step on himself.
 DEFAULT_OFF_STEPS: frozenset[str] = frozenset({"xcode_device_support", "cleanmymac_cli", "coolify_remote",

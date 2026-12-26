@@ -10,7 +10,7 @@
   "version": "1.1.0",
   "updated": "2026-12-25",
   "replaces": {
-    "cleanmymac": "Uninstalled 2026-09-30. A stale `brew list` entry survives (cleanmymac-cli) with no Cellar dir and `command -v` returns 1, so every cleanmymac call was a silent no-op. All callers now use hoghunter-clean."
+    "cleanmymac": "Uninstalled 2026-09-30. A stale `brew list` entry survives (cleanmymac-cli) with no Cellar dir and `command -v` returns 1, so every cleanmymac call was a silent no-op. All callers now use hoghunter-clean. It was installed again later, and since 2026-12-25 nothing here runs it: it can delete iOS simulators (HH-304)."
   },
   "tiers": {
     "$comment": "What each tier means to scripts/hoghunter-clean, and when the run may touch it.",

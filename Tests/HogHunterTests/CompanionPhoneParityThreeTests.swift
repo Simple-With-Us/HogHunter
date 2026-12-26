@@ -500,6 +500,7 @@ final class CompanionParityThreeStoreTests: XCTestCase {
         XCTAssertNil(snapshots.plain.maintain?.customScripts)
         let detailed = try XCTUnwrap(snapshots.detailed?.maintain)
         XCTAssertEqual(detailed.stepSettings?.map(\.stepId), maintain.visibleCatalog.map(\.id))
+        XCTAssertTrue(MaintainStore.neverRunSteps.isDisjoint(with: maintain.visibleCatalog.map(\.id)), "no switch for a step that never runs (HH-304)")
         XCTAssertEqual(detailed.tuning, CompanionMaintainTuning(lowFreeGiB: maintain.lowFreeGiB, worktreeRetireMinDays: maintain.worktreeRetireMinDays, pm2LogsCapMB: maintain.pm2LogsCapMB))
         XCTAssertNotNil(detailed.customScripts)
         // The remote server step stays out until a host is set, as on the Mac.

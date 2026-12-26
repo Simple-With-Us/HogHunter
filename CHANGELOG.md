@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+CleanMyMac never runs (HH-304):
+
+- Neither the Maintenance schedule nor `hoghunter-clean --cleanmymac` starts it, because an iOS simulator was deleted while it ran.  Its switch is gone from Settings and from the iPhone.
+
 The iPhone Overview shows the server, not only a one-line strip:
 
 - When the phone may see the server and its reading has numbers, the Overview tab now has a Server section with CPU, memory and disk bars and the server's three busiest processes, beside the Mac's.  It is read-only; the Server tab keeps every control.  A stale reading says so.  A failed, not-yet-read or not-set-up server keeps the one-line strip.

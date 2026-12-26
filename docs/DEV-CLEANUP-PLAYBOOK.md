@@ -54,7 +54,7 @@ Automatic mode never removes a lane that is dirty, open, fresh, beyond its merge
 
 ### The Simulator Rules Are Kept
 
-**Update, Dec 25 (HH-303).**  The owner asked that Hog Hunter stop deleting iOS simulators.  `simulator-runtimes` and `duplicate-sim-runtimes` stay in the rule table and in `config/reclaim-policy.json` as `kept`: each answers nothing on any run, nothing in the engine calls simctl, and all of `~/Library/Developer/CoreSimulator` (devices, runtimes, caches) is a never-touch prefix.  Until that day `duplicate-sim-runtimes` deleted a second Ready image of one runtime and version at 25 GB free or less, and `simulator-runtimes` offered older runtime bundles; `docs/rollouts/2026-11-04-internal-disk-rules.md` records how they worked.
+**Update, Dec 25 (HH-303).**  The owner asked that Hog Hunter stop deleting iOS simulators.  `simulator-runtimes` and `duplicate-sim-runtimes` stay in the rule table and in `config/reclaim-policy.json` as `kept`: each answers nothing on any run, nothing in the engine calls simctl, and all of `~/Library/Developer/CoreSimulator` (devices, runtimes, caches) is a never-touch prefix.  CleanMyMac never runs either (HH-304): it was running when the simulator was deleted that day.  Until that day `duplicate-sim-runtimes` deleted a second Ready image of one runtime and version at 25 GB free or less, and `simulator-runtimes` offered older runtime bundles; `docs/rollouts/2026-11-04-internal-disk-rules.md` records how they worked.
 
 | What | Rule | Gate |
 |---|---|---|
@@ -101,6 +101,7 @@ These steps came from the retired disk janitor.  They run on the Vacuum's `full`
 | `npm_cache` | `npm cache clean --force`, then `~/.npm/_npx` unless a running process names that folder | No npm install running, build gate.  No 90-minute idle gate | On |
 | `pnpm_store`, `yarn_cache` | `pnpm store prune`, `yarn cache clean` | No install running, build gate.  No node fan-out gate | On |
 | `brew_cleanup` | `brew cleanup --prune=all` | No brew or node-gyp process | On |
+| `cleanmymac_cli` | Nothing.  It reports that CleanMyMac can delete iOS simulators (HH-304).  Settings shows no switch for it | None needed | Off, and never runs |
 | `core_simulator_caches` | Nothing.  It reports that iOS simulator content is never deleted (HH-303); until Dec 25, 2026 it emptied `~/Library/Developer/CoreSimulator/Caches` | None needed | Off (owner, Dec 25, 2026) |
 | `shutdown_simulators` | Shuts down booted Xcode Simulators when no build, test or Simulator.app runs, keeping one for Bitrig | xcodebuild, xctest and Simulator.app gates | Off (owner, Dec 25, 2026) |
 | `pm2_logs`, `vitest_temp_dbs`, `spotlight_journals`, `codex_archived_sessions`, `grok_sessions`, `antigravity_brain`, `coolify_remote` | Unchanged from the janitor | Not reviewed against these rules.  `pm2_logs` truncates to empty, not to 16 MiB | On |

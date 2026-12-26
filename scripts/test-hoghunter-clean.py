@@ -1138,73 +1138,44 @@ def test_open_handles_fails_closed(hh):
         assert hh.open_handles("/x") == 1, "an lsof that errored did not look"
 
 
-def test_cleanmymac_missing_cli_skips(hh):
-    """Without the flag the CLI is never touched; with it and no CLI the run
-    records a skip and still exits clean.  The CLI is closed-source MacPaw
-    software: invoke-only, never vendored, never required."""
-    report = {"requested": True, "installed": True, "ran": False, "commands": [], "skipped": None}
-    with mock.patch.object(shutil, "which", return_value=None):
-        hh.run_cleanmymac_cli(report)
-    assert report["installed"] is False
-    assert report["ran"] is False
-    assert report["commands"] == []
-    assert report["skipped"] == "cleanmymac CLI not installed"
+def test_cleanmymac_is_never_run_even_when_asked(hh):
+    """The iOS simulator was deleted while CleanMyMac ran (HH-304).  The old flag
+    is accepted, so an old caller does not fail, and it starts nothing."""
+    band = hh.Band(10.0, 95.0, 0.0, 1.0, False, cpu_idle_pct=50.0)
+    for mode in ("--clean", "--scan"):
+        with mock.patch.object(shutil, "which", return_value="/opt/homebrew/bin/cleanmymac"), \
+                mock.patch.object(hh.subprocess, "run", side_effect=AssertionError("started a program")), \
+                mock.patch.object(hh.subprocess, "Popen", side_effect=AssertionError("started a program")):
+            code, report, err = run_main(hh, [mode, "--json", "--cleanmymac"], [], band, FakeClock())
+            _code, quiet, _err = run_main(hh, [mode, "--json"], [], band, FakeClock())
+        assert code == 0
+        assert report["cleanmymac"] == {"requested": True, "installed": True, "ran": False, "commands": [],
+                                        "skipped": hh.CLEANMYMAC_REFUSAL}, report["cleanmymac"]
+        assert "iOS simulators" in err, err
+        assert quiet["cleanmymac"]["skipped"] is None
 
 
-def test_cleanmymac_runs_only_its_two_sweeps(hh):
-    """The opt-in runs exactly `clean junk --force` and `optimize purgeable`:
-    the non-interactive pair.  Interactive-only commands (purge, analyze)
-    must never appear here."""
-    seen = []
+def test_nothing_in_the_cleaners_can_start_cleanmymac_or_delete_a_simulator(hh):
+    """Read from the code, so a call added later fails here: every list or tuple
+    that is a command line, and every list handed to `_simctl`."""
+    def words(node):
+        return [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else "" for e in node.elts]
 
-    def fake_run(argv, **kwargs):
-        seen.append(list(argv))
-        return subprocess.CompletedProcess(argv, 0, stdout="done\n", stderr="")
-
-    report = {"requested": True, "installed": False, "ran": False, "commands": [], "skipped": None}
-    with mock.patch.object(shutil, "which", return_value="/opt/homebrew/bin/cleanmymac"), \
-         mock.patch.object(hh.subprocess, "run", side_effect=fake_run):
-        hh.run_cleanmymac_cli(report)
-    assert report["installed"] is True
-    assert report["ran"] is True
-    assert report["skipped"] is None
-    assert seen[0] == ["cleanmymac", "--version"]
-    assert seen[1:] == [
-        ["cleanmymac", "clean", "junk", "--force"],
-        ["cleanmymac", "optimize", "purgeable"],
-    ]
-    for argv in seen[1:]:
-        assert argv[1] in ("clean", "optimize"), argv
-    assert [c["exit"] for c in report["commands"]] == [0, 0]
-
-
-def test_cleanmymac_failure_never_raises(hh):
-    """A non-zero exit or a timeout is recorded, not raised: the CLI is an
-    extra, and its failure must not fail the reclaim run."""
-
-    def fake_fail(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 2, stdout="", stderr="boom\n")
-
-    report = {"requested": True, "installed": False, "ran": False, "commands": [], "skipped": None}
-    with mock.patch.object(shutil, "which", return_value="/opt/homebrew/bin/cleanmymac"), \
-         mock.patch.object(hh.subprocess, "run", side_effect=fake_fail):
-        hh.run_cleanmymac_cli(report)  # must not raise
-    assert report["ran"] is True
-    assert report["commands"][0]["exit"] == 2
-    assert report["commands"][0]["tail"] == ["boom"]
-
-
-def test_cleanmymac_spent_budget_skips(hh):
-    """With a budget and no time left, the sweeps wait for the next run
-    instead of starting work that would be killed half done."""
-    report = {"requested": True, "installed": False, "ran": False, "commands": [], "skipped": None}
-    with mock.patch.object(shutil, "which", return_value="/opt/homebrew/bin/cleanmymac"), \
-         mock.patch.object(hh, "budget_left", return_value=0.0), \
-         mock.patch.object(hh.subprocess, "run") as run:
-        hh.run_cleanmymac_cli(report, budget_sec=600)
-    assert report["ran"] is False
-    assert report["skipped"] == "budget spent"
-    run.assert_not_called()
+    root, simctl_calls = ENGINE.parent, 0
+    for path in (ENGINE, root / "maintain.py", *sorted((root / "vacuum").glob("*.py"))):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            after_simctl = None
+            if isinstance(node, (ast.List, ast.Tuple)):
+                line = words(node)
+                assert not line[:1] or line[0].rsplit("/", 1)[-1].lower() != "cleanmymac", (path.name, node.lineno, line)
+                if "simctl" in line:
+                    after_simctl = line[line.index("simctl") + 1:]
+            elif isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("_simctl", "_simctl_json"):
+                after_simctl = words(node.args[0]) if isinstance(node.args[0], (ast.List, ast.Tuple)) else None
+            if after_simctl:
+                simctl_calls += 1
+                assert not {"delete", "erase"} & set(after_simctl), (path.name, node.lineno, after_simctl)
+    assert simctl_calls >= 2, "the control: the list and the shutdown are still seen"
 
 
 def test_botfleet_rollback_lists_only_stale_versioned_copies(hh):
