@@ -1012,6 +1012,7 @@ def derived_data_blocker(folder: str) -> str:
     try:
         projects = os.scandir(folder)
     except FileNotFoundError:
+        # A folder that is gone holds nothing, so it blocks nothing; one that cannot be read blocks.
         return ""
     except OSError as exc:
         return f"cannot read everything under {folder} ({type(exc).__name__}), so what it holds is unknown"

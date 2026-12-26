@@ -122,6 +122,7 @@ IDLE_MIN_TMP_BUILD_TREE = 60          # a throwaway agent checkout idle for an h
 IDLE_MIN_XCODE_SCRATCH = 24 * 60     # 24h before Xcode-shaped scratch reads as idle
 IDLE_MIN_XCODE_SCRATCH_PRESSURE = IDLE_MIN_SCRATCH  # 3h when disk free <= PRESSURE_RULE_FREE_GB
 IDLE_MIN_RELEASE = 7 * 24 * 60       # 7d before a superseded BotFleet release may go
+IDLE_MIN_SPENT_TEST_BUILD = 7 * 24 * 60  # 7d before Hog Hunter's own test builds go with their package clones
 
 # Below this a candidate is not worth the delete.  Same floor the cache rules use.
 MIN_CANDIDATE_BYTES = 8 * 1024 * 1024
@@ -2309,17 +2310,118 @@ def rule_dev_caches() -> list[Candidate]:
 # DerivedData.  It is on the internal disk because an ad hoc test host run from a
 # removable volume raises a permission prompt on every build, and it costs about
 # 3.8 GB per lane, so it is read per checkout: as one tree, one busy lane would
-# keep every stale lane on disk.  Since HH-261 a base with a repository inside
-# stays, and every base a build has used holds SwiftPM clones of Sparkle and
-# sentry-cocoa, so this rule keeps those; xcode-scratch's intermediates delete
-# is what reclaims there.
+# keep every stale lane on disk.  Every base a build has used holds SwiftPM
+# clones of Sparkle and sentry-cocoa.  HH-261 kept each base for them; since
+# HH-302 one unused for a week goes when _spent_test_build_refusal finds only
+# what Xcode and SwiftPM put there.
 _HOGHUNTER_DERIVED_DATA = "Library/Caches/HogHunterDerivedData"
+
+
+def _package_clone_is_as_downloaded(clone: Path) -> bool:
+    """Whether nobody has ever worked in this SwiftPM checkout (HH-302).
+
+    SwiftPM makes it with one clone and one checkout, and the HEAD log says
+    exactly that.  A commit, a pull, a reset or a rebase writes another line,
+    a commit that was tagged and left behind included.  Then every ref and log
+    entry, stashes among them, must be something upstream has: reachable from
+    a remote-tracking branch or a tag.  Submodules and linked worktrees keep
+    their own history elsewhere, so either one is a no, and so is anything
+    that cannot be read.  Whether files were edited is
+    _clones_allow_intermediates' question, asked first."""
+    git_dir = clone / ".git"
+    if any(os.path.lexists(git_dir / name) for name in ("modules", "worktrees")):
+        return False
+    try:
+        lines = (git_dir / "logs" / "HEAD").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    if not lines or not all(line.partition("\t")[2].startswith(("clone: from ", "checkout: moving from "))
+                            for line in lines):
+        return False
+    own = _git(clone, "rev-list", "--max-count=1", "HEAD", "--all", "--reflog", "--not", "--remotes", "--tags")
+    return own is not None and own.returncode == 0 and not own.stdout.strip()
+
+
+def _test_build_entry_refusal(logs: str, path: str, rel: str, name: str, is_dir: bool) -> str | None:
+    """A key, an archive, a project or a note anywhere in the builds, or a
+    result bundle outside `logs`, the build's own Logs folder: only a person or
+    -resultBundlePath puts one elsewhere, a Logs folder beside the build
+    included.  Xcode gives a saved bundle whatever name it is told, so one is
+    also known by its shape: a Data folder beside an Info.plist, or beside the
+    Staging folder of one that never finished.  Reading a bundle makes
+    xcresulttool write its database at the bundle's top (all 5 of the 55 on the
+    owner's Mac that have one, Dec 25), which is not something a person put
+    there."""
+    in_logs = rel == logs or rel.startswith(logs + "/")
+    if not in_logs:
+        if name.lower().endswith(".xcresult"):
+            return f"holds a test result saved outside Logs, {rel}"
+        beside = os.path.dirname(path)
+        if name == "Data" and is_dir and (os.path.lexists(os.path.join(beside, "Info.plist"))
+                                          or os.path.lexists(os.path.join(beside, "Staging"))):
+            return f"holds what looks like a test result saved outside Logs, {os.path.dirname(rel) or '.'}"
+    elif os.path.dirname(rel).endswith(".xcresult") and name.startswith("database.sqlite3"):
+        return None
+    return _derived_data_output_entry_refusal(path, rel, name, is_dir)
+
+
+def _spent_test_build_refusal(base: Path, hits: Sequence[RepositoryFinding]) -> str | None:
+    """Why a checkout's Debug builds must stay although unused for a week, or
+    None (HH-302, owner decision of Dec 25, 2026: "Yes" to deleting Hog
+    Hunter's own test builds by itself once unused for a week).
+
+    `hits` is every repository a finished walk of the base found, none for a
+    build that never resolved its packages.  The whole base must be Xcode's
+    own layout, with nothing in it a rebuild does not bring back; every
+    repository must sit in the build's own SwiftPM stores; and every package
+    clone must be as SwiftPM downloaded it.
+
+    A person's own files under Build or Logs are not told apart from output,
+    as in every DerivedData delete, and a commit pushed into SwiftPM's mirror
+    from somewhere else is not seen."""
+    s = str(base)
+    scope = _test_cache_scope(base)
+    if scope is None or scope[1] != base:
+        return "it is not one Xcode build with only Xcode's caches beside it"
+    root = scope[0]
+    refusal = _derived_data_identity_refusal(root)
+    if refusal:
+        return refusal
+    try:
+        st = os.lstat(s)
+        if st.st_uid != os.getuid() or st.st_dev != os.lstat(base.parent).st_dev:
+            return "owned by someone else, or a mount point"
+    except OSError as exc:
+        return f"could not read it ({type(exc).__name__})"
+    # Only -resultBundlePath or a person makes this folder (HH-300).
+    if os.path.lexists(root / "TestResults") or os.path.lexists(base / "TestResults"):
+        return "it holds saved test results"
+    entry_refusal = functools.partial(_test_build_entry_refusal, os.path.relpath(root / "Logs", base))
+    refusal = _derived_data_outputs_refusal(root) or tree_content_refusal(base, entry_refusal)
+    if refusal:
+        return refusal
+    for hit in hits:
+        placed = hit._replace(where=os.path.relpath(base / hit.where, root))
+        if _hit_keeps_intermediates(placed):
+            return f"the repository at {placed.where} is not one of SwiftPM's own"
+    clones = [str(base / hit.where) for hit in hits if hit.kind == "git"]
+    if not _clones_allow_intermediates(root, clones):
+        return "a package clone was edited, or could not be checked"
+    if not all(_package_clone_is_as_downloaded(Path(git_dir).parent) for git_dir in clones):
+        return "a package clone holds work of its own, or could not be checked"
+    if repo_has_process_cwd(s):
+        return "a process runs from it"
+    if process_names_path(s) or process_names_path(base.name):
+        return "a running process names it"
+    return None
 
 
 def _hoghunter_lane_refusal(s: str) -> tuple[str | None, bool]:
     """Why this checkout's Debug builds must stay, or None.  Asked at the scan
-    and again right before the delete.  A repository walk that did not finish
-    is reportable."""
+    and again right before the delete.  The second value says whether to list
+    it: a repository walk that did not finish, or builds unused for a week
+    that something in them keeps, so a check that is too strict shows itself
+    rather than quietly keeping every build (HH-302)."""
     d = Path(s)
     if d.is_symlink() or not d.is_dir() or is_forbidden(s) or has_keep_sentinel(s):
         return "not a plain folder, or it is marked to keep", False
@@ -2331,11 +2433,26 @@ def _hoghunter_lane_refusal(s: str) -> tuple[str | None, bool]:
     verdict = holds_keep_sentinel(s, probe_timeout(60.0))
     if verdict.found or not verdict.known:
         return "holds a keep marker, or the look failed", False
-    # Any repository inside keeps the checkout's builds, as it keeps the same
-    # base in xcode-scratch's test-cache sweep (HH-261).
-    finding = repository_finding(d)
-    if finding is not None:
-        return finding.reason, finding.incomplete_walk
+    # Every checkout's builds stay a week, and then go only when nothing in
+    # them is ours, SwiftPM's untouched downloads aside (HH-302).  A base with
+    # no repository inside is asked the same: it used to go after 90 minutes
+    # with none of these checks (review of PR 502).
+    hits = list(repository_hits(d))
+    unread = next((hit for hit in hits if hit.incomplete_walk), None)
+    if unread is not None:
+        return unread.reason, True
+    found = f"{hits[0].reason}, " if hits else ""
+    # The ctime shows a base moved into place, which keeps its old mtimes.
+    if changed_age_min(s) < IDLE_MIN_SPENT_TEST_BUILD:
+        return f"{found}kept: used in the last 7 days", False
+    deep_age = _deep_newest_age_min_if_known(d)
+    if deep_age is None:
+        return f"{found}kept: the walk to tell when it was last used could not finish", True
+    if deep_age < IDLE_MIN_SPENT_TEST_BUILD:
+        return f"{found}kept: used in the last 7 days", False
+    kept = _spent_test_build_refusal(d, hits)
+    if kept is not None:
+        return f"{found}kept: {kept}", True
     if tree_in_use(s):
         return "held open", False
     return None, False
@@ -2431,9 +2548,9 @@ def rule_xcode_artifacts() -> list[Candidate]:
                 _SCAN_BUDGET_EXHAUSTED = True
                 return cands
             s = str(d)
-            refusal, incomplete_walk = _hoghunter_lane_refusal(s)
+            refusal, listed = _hoghunter_lane_refusal(s)
             if refusal is not None:
-                if incomplete_walk:
+                if listed:
                     cands.append(Candidate(
                         category="xcode-artifacts", path=s, bytes=dir_bytes(s),
                         reason=f"Hog Hunter checkout's Debug builds (report only; {refusal})",
@@ -3634,7 +3751,9 @@ def repository_finding(tree: Path) -> RepositoryFinding | None:
     and no git command is run to decide it (HH-258 for the nested caches,
     HH-261 for the older rules, owner decision of Dec 5): xcode-scratch for
     a direct child, the integration build caches, the app's test cache in
-    both rules that read it, the nested caches, and stale-build-output.  It
+    its sweep, the nested caches, and stale-build-output.  xcode-artifacts
+    asks it about each checkout's test cache too, and since HH-302 lets one
+    go after a week unused (_spent_test_build_refusal, which runs git).  It
     keeps a tree for a `.git` anywhere inside; a git directory anywhere
     inside, bare or not (a `HEAD` of any type, with `objects`, `refs` or a
     `commondir` file beside it); or anything in a SwiftPM `repositories/`
@@ -3871,7 +3990,11 @@ def tree_content_refusal(tree: Path, entry_refusal: Callable[[str, str, str, boo
                 listing = list(entries)
         except OSError as exc:
             return f"could not read a folder inside it ({type(exc).__name__})"
-        count += len(listing)
+        # A .git subtree is walked so that an unreadable folder in it keeps the
+        # tree, but its entries are not judged here, so they are not charged
+        # against the cap the rest of the tree needs; the clock still bounds it.
+        if owned_on_device is not None or ".git" not in folder_rel.split("/"):
+            count += len(listing)
         if count > _MAX_WALK_ENTRIES:
             return f"too many entries to inspect (over {_MAX_WALK_ENTRIES})"
         if time.monotonic() > deadline:
@@ -4721,16 +4844,15 @@ def _shallow_newest_age_min(tree: Path, levels: int = 2) -> float:
     return (time.time() - newest) / 60.0
 
 
-def _deep_newest_age_min(tree: Path) -> float:
-    """Minutes since the newest entry anywhere in the tree changed.
-
-    Every entry is seen, with no sampling cap.  A folder that cannot be read,
-    more than _MAX_WALK_ENTRIES entries or no time left reads as just now, so a
-    walk that cannot finish never makes a root look idle (review of PR 274).
-    """
+def _deep_newest_age_min_if_known(tree: Path) -> float | None:
+    """Minutes since the newest entry anywhere in the tree changed, or None
+    when the walk could not finish: a folder that cannot be read, more than
+    _MAX_WALK_ENTRIES entries, or no time left.  Callers that must say WHY a
+    tree is kept (HH-302's lane refusal) ask this, so an unfinished walk is
+    never reported as recent use."""
     limit = probe_timeout(60.0)
     if limit <= 0:
-        return 0.0
+        return None
     deadline = time.monotonic() + limit
     count = 0
     stack = [str(tree)]
@@ -4741,15 +4863,26 @@ def _deep_newest_age_min(tree: Path) -> float:
                 listing = list(entries)
             count += len(listing)
             if count > _MAX_WALK_ENTRIES or time.monotonic() > deadline:
-                return 0.0
+                return None
             for entry in listing:
                 st = entry.stat(follow_symlinks=False)
                 newest = max(newest, st.st_mtime)
                 if stat.S_ISDIR(st.st_mode):
                     stack.append(entry.path)
     except OSError:
-        return 0.0
+        return None
     return (time.time() - newest) / 60.0
+
+
+def _deep_newest_age_min(tree: Path) -> float:
+    """Minutes since the newest entry anywhere in the tree changed.
+
+    Every entry is seen, with no sampling cap.  A folder that cannot be read,
+    more than _MAX_WALK_ENTRIES entries or no time left reads as just now, so a
+    walk that cannot finish never makes a root look idle (review of PR 274).
+    """
+    age = _deep_newest_age_min_if_known(tree)
+    return 0.0 if age is None else age
 
 
 def _derived_data_output_entry_refusal(path: str, rel: str, name: str, is_dir: bool) -> str | None:
@@ -4767,6 +4900,15 @@ def _derived_data_output_entry_refusal(path: str, rel: str, name: str, is_dir: b
 _DERIVED_DATA_OUTPUTS = (("Build", "Products"), ("SourcePackages", "artifacts"))
 
 
+def _derived_data_outputs_refusal(tree: Path) -> str | None:
+    """Why an output folder of this root is not a folder, or None."""
+    for parts in _DERIVED_DATA_OUTPUTS:
+        sub = tree.joinpath(*parts)
+        if os.path.lexists(sub) and not stat.S_ISDIR(os.lstat(sub).st_mode):
+            return f"{'/'.join(parts)} is not a directory"
+    return None
+
+
 def _derived_data_precious_refusal(tree: Path) -> str | None:
     """Why something precious anywhere in this root keeps it, or None.
 
@@ -4774,11 +4916,7 @@ def _derived_data_precious_refusal(tree: Path) -> str | None:
     only the build output: a key dropped in Logs would otherwise be deleted
     with the root (review of PR 274).  A walk that cannot finish keeps it.
     """
-    for parts in _DERIVED_DATA_OUTPUTS:
-        sub = tree.joinpath(*parts)
-        if os.path.lexists(sub) and not stat.S_ISDIR(os.lstat(sub).st_mode):
-            return f"{'/'.join(parts)} is not a directory"
-    return tree_content_refusal(tree, _derived_data_output_entry_refusal)
+    return _derived_data_outputs_refusal(tree) or tree_content_refusal(tree, _derived_data_output_entry_refusal)
 
 
 def _xcode_scratch_content_refusal(tree: Path) -> str | None:
