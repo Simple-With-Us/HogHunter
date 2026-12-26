@@ -43,7 +43,7 @@ STEP_CATALOG: dict[str, dict[str, Any]] = {
         "triggers": ["full"],
     },
     "core_simulator_caches": {
-        "title": "Clear Simulator cache folders",
+        "title": "Clear Simulator cache folders (kept: never cleared)",
         "triggers": ["full"],
     },
     "simctl_delete_unavailable": {
@@ -148,7 +148,10 @@ DEFAULT_LANES: dict[str, Any] = {
 # Steps that stay off until the owner turns them on (--set-step STEP on).  iOS DeviceSupport is a Mode 3 item in
 # docs/DEV-CLEANUP-PLAYBOOK.md: it re-downloads only when that device is attached again.  CleanMyMac never
 # runs, whatever this says: VacuumEngine._cleanmymac_cli only reports why (HH-304).
-DEFAULT_OFF_STEPS: frozenset[str] = frozenset({"xcode_device_support", "cleanmymac_cli", "coolify_remote"})
+# The two simulator steps are off by default as well (owner, Dec 25, 2026): the cache step never deletes
+# anything, and a simulator is shut down only when the owner turns that step on himself.
+DEFAULT_OFF_STEPS: frozenset[str] = frozenset({"xcode_device_support", "cleanmymac_cli", "coolify_remote",
+                                              "core_simulator_caches", "shutdown_simulators"})
 
 # Seat suffixes the keep regex protects in flat lanes (~/apps/<prefix>-<suffix>).  Order is part of the pattern.
 KEEP_SEAT_SUFFIXES: tuple[str, ...] = (

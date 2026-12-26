@@ -1,5 +1,7 @@
 # Internal Disk Rules
 
+**Update, Dec 25 (HH-303).**  Both simulator rules are kept and delete nothing: the owner asked that Hog Hunter stop deleting iOS simulators.  `docs/rollouts/2026-12-25-hh-303-simulators-are-kept.md` records the change; the simulator parts below are history.
+
 **Update, Nov 5 (HH-219).**  The owner decided to widen automatic deletes modestly.  `xcode-scratch` now deletes a positively identified DerivedData root at 60 GB free or less, and `botfleet-releases` takes superseded BotFleet releases.  See `docs/rollouts/2026-11-05-disk-upkeep-rules.md`.  Everything else below stands.
 
 Fixes HH-213.  Measured on Nov 4 with 59 GB free: the safe tier of `scripts/hoghunter-clean` found about 0 GB, because the caches were already handled and the rest of the space sat outside its rules.  This adds the rules that can act safely, closes a path that could empty the Trash, and puts everything else on the report.

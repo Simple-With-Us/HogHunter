@@ -68,7 +68,8 @@ NEVER_TOUCH_UNDER_HOME = (
     "Pictures",
     "Movies",
     "Desktop",
-    "Library/Developer/CoreSimulator/Devices",
+    # devices, runtimes and caches alike (HH-303, Dec 25, 2026)
+    "Library/Developer/CoreSimulator",
     ".grok/worktrees",
 )
 # The one PR state that makes a lane retirable.  The doctor also counts a PR closed without merging when its

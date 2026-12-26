@@ -208,7 +208,6 @@ def scan_developer():
         ("Xcode DerivedData", "Library/Developer/Xcode/DerivedData"),
         ("Xcode Archives", "Library/Developer/Xcode/Archives"),
         ("Xcode iOS DeviceSupport", "Library/Developer/Xcode/iOS DeviceSupport"),
-        ("Xcode CoreSimulator Caches", "Library/Developer/CoreSimulator/Caches"),
         ("Homebrew Cache", "Library/Caches/Homebrew"),
         ("npm Cache", ".npm/_cacache"),
         ("Yarn Cache", "Library/Caches/Yarn"),

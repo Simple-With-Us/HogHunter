@@ -684,14 +684,14 @@ final class MaintainStore: ObservableObject {
             id: "shutdown_simulators",
             title: "Shut Down Xcode Simulators",
             description: "Shuts down booted iOS Simulators when no build, test, or Simulator.app is running.",
-            tooltip: "Shuts down booted iOS Simulators when no build is running (preserving 1 simulator for Bitrig).",
+            tooltip: "Off by default.\u{00A0} Shuts down booted iOS Simulators when no build is running (preserving 1 simulator for Bitrig).",
             associatedTool: ToolCatalog.xcode
         ),
         MaintainStepCatalogEntry(
             id: "simctl_delete_unavailable",
             title: "Remove Unavailable Simulator Runtimes",
-            description: "Protects simulator devices and containers; runtime caches are safely cleared by the Simulator cache step.",
-            tooltip: "Removes unavailable iOS simulator runtime remnants.",
+            description: "Never runs.\u{00A0} It reports that it would delete simulator devices, which no cleanup step touches.",
+            tooltip: "Does nothing by design: simulator devices are the owner's to manage in Xcode.",
             associatedTool: ToolCatalog.xcode
         ),
         MaintainStepCatalogEntry(
@@ -732,13 +732,15 @@ final class MaintainStore: ObservableObject {
     /// Steps the engine keeps off until the owner turns them on.  Mirrors
     /// `DEFAULT_OFF_STEPS` in scripts/vacuum/config.py: the toggle must read
     /// off on a fresh install, or the tab promises a sweep the run skips.
-    nonisolated static let defaultOffSteps: Set<String> = ["cleanmymac_cli", "coolify_remote"]
+    nonisolated static let defaultOffSteps: Set<String> = [
+        "cleanmymac_cli", "coolify_remote", "core_simulator_caches", "shutdown_simulators",
+    ]
 
-    /// Steps the engine refuses to run, so Settings and the iPhone show no
-    /// switch for them: CleanMyMac can delete iOS simulators, and
-    /// `simctl delete unavailable` does (HH-304).  They stay in `catalog` so a
-    /// saved setting still reads and an old run still has a title.
-    nonisolated static let neverRunSteps: Set<String> = ["cleanmymac_cli", "simctl_delete_unavailable"]
+    /// Steps Settings and the iPhone show no switch for, because the engine
+    /// refuses to run them: CleanMyMac can delete iOS simulators (HH-304).
+    /// They stay in `catalog` so a saved setting still reads and an old run
+    /// still has a title.
+    nonisolated static let neverRunSteps: Set<String> = ["cleanmymac_cli"]
 
     /// Steps shown in the Maintain tab.
     var visibleCatalog: [MaintainStepCatalogEntry] {

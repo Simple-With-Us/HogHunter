@@ -8,12 +8,14 @@ junk cleaner does *and* the things one cannot do for this Mac:
   SHRINK   APFS local snapshots, SQLite -wal files, unbounded logs
   DELETE   fleet-specific regenerable staging (BotFleet, ShipIt, Sparkle,
            mktemp `ssr` nests, device support, old tool versions)
-  REPORT   ask-first inventory, stale build output, Xcode-shaped scratch, old
-           and duplicate simulator runtimes — surfaced, never auto-applied
+  NEVER    iOS simulators: devices, runtimes and caches stay where they are
+           (owner, Dec 25, 2026)
+  REPORT   ask-first inventory, stale build output, Xcode-shaped scratch —
+           surfaced, never auto-applied
 
-CleanMyMac is never run, and no iOS simulator is ever deleted: not a device, not
-a runtime, not a runtime image (HH-304, owner decision December 25, 2026).
-`--cleanmymac` is still accepted, so an old caller does not fail, and does nothing.
+CleanMyMac is never run (HH-304, owner decision December 25, 2026): the iOS
+simulator was deleted while it did.  `--cleanmymac` is still accepted, so an old
+caller does not fail, and does nothing.
 
 Every rule encodes a lesson from BF-HOUSEKEEPER's wake log; see
 config/reclaim-policy.json for the machine-readable version of the same
@@ -153,10 +155,7 @@ PRESSURE_ONLY_RULES = frozenset(PRESSURE_RULES)
 # folder), and they reclaim almost nothing once every gate holds.  A clean run
 # has no reader for the report and does not pay for the walks.  xcode-scratch
 # left this set on Nov 5 (HH-219): it deletes what it can positively identify.
-# The two simulator rules joined it on December 25, 2026 (HH-304): the owner said
-# never to delete an iOS simulator again.
-REPORT_ONLY_WALK_RULES = frozenset({"stale-build-output", "tmp-build-trees", "tmp-large-trees",
-                                    "simulator-runtimes", "duplicate-sim-runtimes"})
+REPORT_ONLY_WALK_RULES = frozenset({"stale-build-output", "tmp-build-trees", "tmp-large-trees"})
 
 # The early warning (HH-219).  Under this much free space, the ask-first trees
 # are sized, and when the report-only rows add up to more than the floor, the
@@ -182,7 +181,6 @@ POLICY_PATH = Path(__file__).resolve().parent.parent / "config" / "reclaim-polic
 # walk that can run for minutes under load, and their gate is a human
 # decision rather than a byte count -- so skip sizing unless asked.
 SIZE_ASK_FIRST = False
-CLEAN_IOS27 = False
 
 # Never touch these, no matter what a scan finds.  Data, not waste.
 FORBIDDEN_PREFIXES = (
@@ -192,7 +190,8 @@ FORBIDDEN_PREFIXES = (
     str(HOME / "Movies"),
     str(HOME / "Desktop"),
     str(HOME / "Desktop"),
-    str(HOME / "Library/Developer/CoreSimulator/Devices"),
+    # devices, runtimes and caches: iOS simulators are the owner's (Dec 25, 2026)
+    str(HOME / "Library/Developer/CoreSimulator"),
     str(HOME / ".grok/worktrees"),
 )
 KEEP_SENTINEL = ".janitor-keep"
@@ -526,29 +525,7 @@ def is_forbidden(path: str) -> bool:
     for pre in FORBIDDEN_PREFIXES:
         if p == pre or p.startswith(pre + "/"):
             return True
-    return is_peer_work(p) or is_simulator(p)
-
-
-def is_simulator(path: str) -> bool:
-    """True for an iOS simulator: a device, a runtime, a runtime's image, or a folder that holds them.
-
-    That last part takes in ~/Library/Developer, ~/Library and the home folder on
-    purpose: deleting any of them deletes every simulator in it.
-
-    The owner said never to delete one again (HH-304).  Like is_peer_work it sits
-    inside is_forbidden, so apply_delete refuses one whichever rule names it, and
-    it reads HOME at call time.  Names match in any case, as the Mac's disk does.
-    XCTestDevices holds the copies Xcode makes for parallel tests.  Simulator
-    caches are not simulators: Xcode rebuilds them.
-    """
-    p = path.rstrip("/").lower()
-    developer = str(HOME / "Library/Developer").lower()
-    if (developer + "/").startswith(p + "/"):
-        return True
-    top, _, rest = p[len(developer) + 1:].partition("/") if p.startswith(developer + "/") else ("", "", "")
-    if top == "coresimulator":
-        return rest.split("/")[0] != "caches"
-    return top == "xctestdevices" or any(part.endswith(".simruntime") for part in Path(p).parts)
+    return is_peer_work(p)
 
 
 def is_peer_work(path: str) -> bool:
@@ -2368,11 +2345,11 @@ def _integration_cache_refusal(s: str) -> str | None:
 
 
 def rule_xcode_artifacts() -> list[Candidate]:
-    """Xcode build products and simulator runtimes.
+    """Xcode build products and device support.
 
-    Simulator *runtimes* are regenerable and are historically the single
-    biggest win on this Mac (18.5 GB measured 09-27).  Simulator *Devices*
-    are NOT -- they hold user simulator state and are ask-first.
+    Simulator *runtimes* were offered here until Dec 25, 2026 and are no
+    longer: iOS simulators are the owner's to manage in Xcode.  Simulator
+    *Devices* never were; they hold user simulator state.
     """
     global _SCAN_BUDGET_EXHAUSTED
     if proc_count_exact("xcodebuild") or proc_count("clang") or proc_count("swift-frontend"):
@@ -2490,104 +2467,16 @@ def rule_xcode_artifacts() -> list[Candidate]:
     return cands
 
 
-# A runtime bundle name starts with the platform, then a separator, then the
-# version: "iOS 27.2.simruntime", "iOS_27_2.simruntime", "watchOS 11.4...".
-# The pattern is anchored so a directory that merely CONTAINS a platform word
-# ("Old iOS_26_5 backup") is not read as a runtime; whatever does not parse
-# is kept, never offered.
-_RUNTIME_NAME_RE = re.compile(r"\s*(ios|tvos|watchos|visionos|xros)[-_ ]+(\d+(?:[-_.]\d+)*)", re.I)
-
-
-def _runtime_platform_version(name: str) -> tuple[str, tuple[int, ...]] | None:
-    """('ios', (27, 2)) from a .simruntime bundle name, or None when it does not parse."""
-    m = _RUNTIME_NAME_RE.match(name)
-    if not m:
-        return None
-    version = tuple(int(p) for p in re.split(r"[-_.]", m.group(2)) if p.isdigit())
-    if not version:
-        return None
-    return m.group(1).lower(), version
-
-
-@functools.cache
-def _xcode_iphoneos_sdk_version() -> tuple[int, ...] | None:
-    """The iOS SDK version of the selected Xcode, or None when it cannot be read.
-
-    One probe per process: the selected Xcode does not change during a run,
-    and xcrun can take seconds on a cold start, so repeat callers share the
-    first answer.  A healthy xcrun answers in well under a second; a hung
-    one must not hold the scan, and the rule fails closed when it cannot
-    read the SDK.
-    """
-    try:
-        p = subprocess.run(
-            ["/usr/bin/xcrun", "--sdk", "iphoneos", "--show-sdk-version"],
-            capture_output=True, text=True, timeout=probe_timeout(5.0),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if p.returncode != 0:
-        return None
-    m = re.match(r"\s*(\d+(?:\.\d+)*)", p.stdout or "")
-    if not m:
-        return None
-    return tuple(int(x) for x in m.group(1).split("."))
-
-
 def rule_simulator_runtimes() -> list[Candidate]:
-    """Older simulator runtimes, for a person to see.  Report only: the owner said
-    never to delete an iOS simulator again (HH-304), and is_simulator refuses one
-    at the delete.
+    """Installed simulator runtimes: never offered, never deleted.
 
-    A runtime is not listed when any of these holds:
-    - it is the newest runtime of its platform (a freshly installed newer
-      release or beta is always kept);
-    - it is an iOS runtime whose major version matches the selected Xcode's
-      iOS SDK (the runtime that Xcode is built to use);
-    - the SDK version cannot be read, for any iOS runtime (the identity of
-      the runtime Xcode needs is then unknown, so the rule fails closed);
-    - its bundle name does not parse.
-    A platform with exactly one runtime therefore lists nothing.
+    Until Dec 25, 2026 this rule offered the older runtimes under
+    ~/Library/Developer/CoreSimulator/Profiles/Runtimes.  The owner then
+    asked that Hog Hunter stop deleting iOS simulators: a simulator, its
+    runtimes and its caches are his to manage in Xcode.  The rule stays in
+    the table and in config/reclaim-policy.json, and answers nothing.
     """
-    if (proc_count_exact("xcodebuild") or proc_count("Simulator") or
-            proc_count("CoreSimulatorService") or proc_count("[Bb]itrig")):
-        return []
-    roots = [
-        HOME / "Library/Developer/CoreSimulator/Profiles/Runtimes",
-        Path("/Library/Developer/CoreSimulator/Profiles/Runtimes"),
-    ]
-    installed: list[Path] = []
-    for root in roots:
-        if not root.is_dir() or has_keep_sentinel(str(root)):
-            continue
-        for rt in root.iterdir():
-            if rt.is_dir():
-                installed.append(rt)
-    newest: dict[str, tuple[int, ...]] = {}
-    for rt in installed:
-        pv = _runtime_platform_version(rt.name)
-        if pv and (pv[0] not in newest or pv[1] > newest[pv[0]]):
-            newest[pv[0]] = pv[1]
-    ios_sdk = _xcode_iphoneos_sdk_version()
-    cands: list[Candidate] = []
-    for rt in installed:
-        pv = _runtime_platform_version(rt.name)
-        if pv is None or pv[1] >= newest[pv[0]]:
-            continue
-        if pv[0] == "ios":
-            if ios_sdk is None or (ios_sdk and pv[1] and pv[1][0] == ios_sdk[0]):
-                continue
-        is_ios27 = bool(re.search(r"iOS[-_ ]?27", rt.name, re.I))
-        if is_ios27 and not CLEAN_IOS27:
-            continue
-        if newest_file_age_min(str(rt)) < 60 * 48 or open_handles(str(rt)):
-            continue
-        cands.append(Candidate(
-            category="simulator-runtimes", path=str(rt), bytes=dir_bytes(str(rt)),
-            reason="older simulator runtime untouched for 48h+; never deleted here, remove it in Xcode",
-            tier="ask-first", op="report",
-        ))
-    return cands
+    return []
 
 
 def split_find_output(raw: bytes) -> list[str]:
@@ -5893,196 +5782,16 @@ def _age_phrase(tree: Path) -> str:
 # duplicate-sim-runtimes
 # --------------------------------------------------------------------------
 
-_RUNTIME_ID_RE = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
-
-
-def _simctl(args: Sequence[str], timeout: float) -> str | None:
-    """Run simctl and return stdout, or None when it failed.  The test seam."""
-    try:
-        p = subprocess.run(["/usr/bin/xcrun", "simctl", *args],
-                           capture_output=True, text=True, timeout=timeout)
-    except (subprocess.TimeoutExpired, OSError, ValueError):
-        return None
-    return p.stdout if p.returncode == 0 else None
-
-
-def _simctl_json(args: Sequence[str]) -> dict | None:
-    """Parse simctl's JSON, or None when it is not a JSON object."""
-    out = _simctl(args, probe_timeout(30.0))
-    if out is None:
-        return None
-    try:
-        parsed = json.loads(out)
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _parse_last_used(value: object) -> tuple[bool, datetime | None]:
-    """(understood, when).  Null is understood: the image was never used."""
-    if value is None:
-        return True, None
-    if not isinstance(value, str):
-        return False, None
-    try:
-        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return False, None
-    return True, when if when.tzinfo else when.replace(tzinfo=timezone.utc)
-
-
-def _any_simulator_booted() -> bool:
-    """True when a simulator is booted, or when simctl cannot say."""
-    listing = _simctl_json(["list", "devices", "-j"])
-    devices = listing.get("devices") if listing else None
-    if not isinstance(devices, dict):
-        return True
-    for group in devices.values():
-        if not isinstance(group, list):
-            return True
-        for device in group:
-            # Booting and Shutting Down are in use, and so is a state nobody
-            # has seen.  `runtime delete` shuts down what is running on it.
-            if not isinstance(device, dict) or device.get("state") != "Shutdown":
-                return True
-    return False
-
-
-def _simulator_service_alive() -> bool:
-    """CoreSimulatorService is already running.  A failed look says no.
-
-    Asking simctl anything starts it and it lingers for minutes at least, and
-    rule_simulator_runtimes stays shut while it is alive.  So this rule asks
-    simctl only when the service is already up.  It never starts it, and that
-    older reclaim path behaves as though this rule did not exist.  The cost is a
-    run that finds the service down picks nothing here, and the next may.
-    """
-    count = proc_count("CoreSimulatorService")
-    return 0 < count < PROBE_FAILED
-
-
-def _installed_xcodes() -> list[str] | None:
-    """Every Xcode that can be found, or None when a look failed.
-
-    `simctl runtime match list` answers for the active developer directory only,
-    so a second Xcode's chosen image would look unused.  Spotlight finds one
-    anywhere it indexes; one on an unindexed volume is the limit of this.
-    """
-    found: set[str] = set()
-    for root in (Path("/Applications"), HOME / "Applications"):
-        try:
-            found.update(str(a) for a in root.glob("Xcode*.app") if a.is_dir())
-        except OSError:
-            return None
-    try:
-        spot = subprocess.run(["/usr/bin/mdfind", 'kMDItemCFBundleIdentifier == "com.apple.dt.Xcode"'],
-                              capture_output=True, text=True, timeout=probe_timeout(15.0))
-        active = subprocess.run(["/usr/bin/xcode-select", "-p"],
-                                capture_output=True, text=True, timeout=probe_timeout(15.0))
-    except (subprocess.TimeoutExpired, OSError, ValueError):
-        return None
-    if spot.returncode != 0 or active.returncode != 0:
-        return None
-    found.update(ln.strip() for ln in spot.stdout.splitlines() if ln.strip().endswith(".app"))
-    developer = active.stdout.strip()
-    suffix = "/Contents/Developer"
-    if not developer.endswith(suffix):
-        return None
-    found.add(developer[: -len(suffix)])
-    env_dir = os.environ.get("DEVELOPER_DIR", "")
-    if env_dir.endswith(suffix):
-        found.add(env_dir[: -len(suffix)])
-    return sorted(found)
-
-
-def duplicate_runtime_victims() -> list[dict]:
-    """Images that duplicate another Ready image of the same runtime and version.
-
-    Any answer that does not read true gives nothing: a tool that failed, JSON
-    that does not parse, an entry of the wrong shape, or a group where the image
-    `simctl runtime match list` chooses is not among the Ready ones.  Keeping
-    the chosen image is what keeps at least one per version.  The chooser speaks
-    for one Xcode, so with any other number of them there is no candidate.
-    """
-    if not _simulator_service_alive():
-        return []
-    # Not CoreSimulatorService: asking simctl anything starts it, so it is alive
-    # on every run of this rule whether or not a simulator is in use.
-    if proc_count_exact("xcodebuild") or proc_count_exact("Simulator") or proc_count("[Bb]itrig"):
-        return []
-    xcodes = _installed_xcodes()
-    if xcodes is None or len(xcodes) != 1:
-        return []
-    if _any_simulator_booted():
-        return []
-    images = _simctl_json(["runtime", "list", "-j"])
-    matches = _simctl_json(["runtime", "match", "list", "-j"])
-    if not images or not matches:
-        return []
-    chosen: set[str] = set()
-    for entry in matches.values():
-        build = entry.get("chosenRuntimeBuild") if isinstance(entry, dict) else None
-        if not isinstance(build, str) or not build:
-            return []
-        chosen.add(build)
-    groups: dict[tuple[str, str], list[dict]] = {}
-    for image in images.values():
-        if not isinstance(image, dict):
-            return []
-        if image.get("state") != "Ready":
-            continue
-        runtime, version = image.get("runtimeIdentifier"), image.get("version")
-        # The key must be there.  Null means never used and absent means this
-        # is not the output the rule was written for, and a renamed key would
-        # otherwise make an image used today read as never used.
-        if "lastUsedAt" not in image:
-            return []
-        understood, _when = _parse_last_used(image["lastUsedAt"])
-        if not (isinstance(runtime, str) and runtime and isinstance(version, str) and version
-                and isinstance(image.get("build"), str) and image["build"] and understood
-                and isinstance(image.get("kind"), str)):
-            return []
-        groups.setdefault((runtime, version), []).append(image)
-    victims: list[dict] = []
-    for group in groups.values():
-        if len(group) < 2 or not any(i["build"] in chosen for i in group):
-            continue
-        used = [w for w in (_parse_last_used(i.get("lastUsedAt"))[1] for i in group) if w]
-        latest = max(used) if used else None
-        for image in group:
-            when = _parse_last_used(image.get("lastUsedAt"))[1]
-            size = image.get("sizeBytes")
-            identifier = image.get("identifier")
-            if (image["build"] not in chosen
-                    and image["kind"] == "Disk Image"
-                    and image.get("deletable") is True
-                    and (when is None or (latest is not None and when < latest))
-                    and isinstance(size, int) and not isinstance(size, bool) and size > 0
-                    and isinstance(identifier, str) and _RUNTIME_ID_RE.fullmatch(identifier)):
-                victims.append(image)
-    return victims
-
 
 def rule_duplicate_sim_runtimes() -> list[Candidate]:
-    """A second image of a runtime and version that simctl is not choosing.
+    """Duplicate simulator runtime images: never offered, never deleted.
 
-    The simulator-runtimes rule looks in Profiles/Runtimes.  Disk images live in
-    Apple's secure storage under /System/Library/AssetsV2.  Report only: the owner
-    said never to delete an iOS simulator again (HH-304), so nothing here can ask
-    simctl to delete one.
+    Until Dec 25, 2026 this rule asked simctl to delete a second image of a
+    runtime version that simctl was not choosing, at 25 GB free or less.  The
+    owner then asked that Hog Hunter stop deleting iOS simulators, so nothing
+    here calls simctl any more and the rule answers nothing.
     """
-    cands: list[Candidate] = []
-    for image in duplicate_runtime_victims():
-        identifier = image["identifier"]
-        cands.append(Candidate(
-            category="duplicate-sim-runtimes", path=f"sim-runtime:{identifier}",
-            bytes=image["sizeBytes"],
-            reason=f"duplicate {image['runtimeIdentifier']} image, build {image['build']}, "
-                   f"not the chosen one, last used {image.get('lastUsedAt') or 'never'}",
-            tier="ask-first", op="report",
-            detail="never deleted here; remove it in Xcode",
-        ))
-    return cands
+    return []
 
 
 # --------------------------------------------------------------------------
@@ -6254,6 +5963,8 @@ RULES: dict[str, tuple[Callable[[], list[Candidate]], str]] = {
     "agent-state": (rule_agent_state, "Transient state left by coding agents"),
     "xcode-artifacts": (rule_xcode_artifacts, "DerivedData and device support"),
     "tool-versions": (rule_tool_versions, "Superseded versions of installed tools"),
+    "simulator-runtimes": (rule_simulator_runtimes, "iOS simulator runtimes (kept: never deleted)"),
+    "duplicate-sim-runtimes": (rule_duplicate_sim_runtimes, "Duplicate simulator runtime images (kept: never deleted)"),
     "logs": (rule_unbounded_logs, "Unbounded logs (tail-truncated)"),
     "sqlite-wal": (rule_sqlite_wals, "Oversized SQLite WAL (checkpointed)"),
     "brew": (rule_brew, "Homebrew obsolete versions"),
@@ -6262,8 +5973,6 @@ RULES: dict[str, tuple[Callable[[], list[Candidate]], str]] = {
     "tmp-build-trees": (rule_tmp_build_trees, "Agent build and rebase checkouts in /private/tmp (report only)"),
     "tmp-large-trees": (rule_tmp_large_trees, "Large trees under /private/tmp, any name (report only)"),
     "stale-build-output": (rule_stale_build_output, "Stale ignored build output in main checkouts (report only)"),
-    "simulator-runtimes": (rule_simulator_runtimes, "Older iOS simulator runtimes (report only)"),
-    "duplicate-sim-runtimes": (rule_duplicate_sim_runtimes, "Duplicate simulator runtime images (report only)"),
     "ask-first": (rule_ask_first_inventory, "Ask-first inventory (report only)"),
 }
 
@@ -6757,15 +6466,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "(0 = no limit); the next run rescans and carries on")
     p.add_argument("--cleanmymac", action="store_true",
                    help="accepted for old callers and does nothing: CleanMyMac is never run")
-    p.add_argument("--clean-ios27", action="store_true",
-                   help="also list iOS 27 simulator runtimes; no runtime is ever deleted")
     p.add_argument("--version", action="store_true")
     args = p.parse_args(argv)
 
-    global SIZE_ASK_FIRST, CLEAN_IOS27, _REPORT_DEPENDENCY_TREES
+    global SIZE_ASK_FIRST, _REPORT_DEPENDENCY_TREES
     _REPORT_DEPENDENCY_TREES = not args.clean
     SIZE_ASK_FIRST = args.size_ask_first
-    CLEAN_IOS27 = args.clean_ios27 or os.environ.get("HOGHUNTER_CLEAN_IOS27") == "1"
     started = time.monotonic()
     set_budget(args.budget_sec)
     _reset_lsof_state()
@@ -6803,7 +6509,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # exceeded 40 -- which on this host is almost always.
         allowed.add("semi-safe")
         if band.disk_band in ("critical", "acute"):
-            # Bulk I/O deletes (device support, large build trees) are the
+            # Bulk I/O deletes (simulator runtimes, device support) are the
             # biggest single wins -- 18.55 GB measured 2026-09-27 -- but they
             # are also the operations that thrash the disk.  This stays gated
             # on real SPACE pressure, which is the honest signal, and is no
@@ -6813,8 +6519,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Per rule, not per band.  df answered and the disk is at the rule's line,
     # or these delete nothing.
     open_rules = open_pressure_rules(band, allowed)
-    # A semi-safe rule at the 25 GB line.  temp-staged carries the same line.
-    pressure_open = "temp-staged" in open_rules
     # A clean run does not spend the scan share on rules whose candidates it
     # would throw away, or on report rows nobody reads.  A scan still runs them,
     # read-only, so it shows what they see.  Under the early-warning line the
@@ -6923,7 +6627,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     disk_free_delta_gb = (round(after_band.disk_free_gb - band.disk_free_gb, 3)
                           if after_band is not None else None)
 
-    # Kept for readers of the report, which always says it did not run.
     cleanmymac_report: dict = {
         "requested": bool(args.cleanmymac),
         "installed": shutil.which("cleanmymac") is not None,
@@ -6943,9 +6646,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "candidates": [c.as_dict() for c in cands],
             "reclaimable_mib": round(
                 sum(c.bytes for c in actionable) / (1024 * 1024), 1),
-            # Whether the rules with the 25 GB line may delete on this run.  A
-            # scan lists their picks either way.
-            "pressure_rules_open": pressure_open,
+            # Kept for older readers.  No simulator rule deletes any more
+            # (owner, Dec 25, 2026), so this is always False.
+            "pressure_rules_open": False,
             # Each pressure-only rule that may delete on this run (HH-219).
             "pressure_rules_open_by_rule": sorted(open_rules),
             "applied_mib": round(sum(c.bytes for c in actionable if c.applied) / (1024 * 1024), 1),

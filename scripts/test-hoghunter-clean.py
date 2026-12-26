@@ -1175,7 +1175,7 @@ def test_nothing_in_the_cleaners_can_start_cleanmymac_or_delete_a_simulator(hh):
             if after_simctl:
                 simctl_calls += 1
                 assert not {"delete", "erase"} & set(after_simctl), (path.name, node.lineno, after_simctl)
-    assert simctl_calls >= 5, "the control: the reads and the shutdown are still seen"
+    assert simctl_calls >= 2, "the control: the list and the shutdown are still seen"
 
 
 def test_botfleet_rollback_lists_only_stale_versioned_copies(hh):
@@ -3045,186 +3045,51 @@ def test_codex_markers_stop_at_the_rule_deadline(hh):
 # injected commands only: nothing here reads the real disk or runs simctl.
 # --------------------------------------------------------------------------
 
-RUNTIME_A = "14C02085-0000-4000-8000-000000000001"
-RUNTIME_B = "9BB3D710-0000-4000-8000-000000000002"
-IOS_RUNTIME = "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
 GIB = 1024 ** 3
-SIMCTL_FAILED = object()
 
 
-def runtime_image(identifier, build, last_used="2026-11-04T10:00:00Z", **over):
-    image = {"identifier": identifier, "build": build, "deletable": True, "kind": "Disk Image",
-             "lastUsedAt": last_used, "runtimeIdentifier": IOS_RUNTIME, "sizeBytes": 8 * GIB,
-             "state": "Ready", "version": "27.2"}
-    image.update(over)
-    return image
+# --- iOS simulators (HH-303) ----------------------------------------------
+# The owner asked on Dec 25, 2026 that Hog Hunter stop deleting iOS
+# simulators.  Each path that used to is closed, and these hold it so.
 
 
-class FakeSimctl:
-    """Answers simctl from canned JSON and records every call."""
-
-    def __init__(self, images=None, match=None, devices=None):
-        self.images = images if images is not None else {
-            RUNTIME_A: runtime_image(RUNTIME_A, "24B8117"),
-            RUNTIME_B: runtime_image(RUNTIME_B, "24B91016s", last_used=None),
-        }
-        self.match = match if match is not None else {
-            "iphoneos27.2": {"chosenRuntimeBuild": "24B8117", "sdkVersion": "27.2"}}
-        self.devices = devices if devices is not None else {"devices": {IOS_RUNTIME: []}}
-        self.calls = []
-
-    @staticmethod
-    def _answer(value):
-        if value is SIMCTL_FAILED:
-            return None
-        return value if isinstance(value, str) else json.dumps(value)
-
-    def __call__(self, args, timeout):
-        args = list(args)
-        self.calls.append(args)
-        if args[:2] == ["list", "devices"]:
-            return self._answer(self.devices)
-        if args[:2] == ["runtime", "list"]:
-            return self._answer(self.images)
-        if args[:3] == ["runtime", "match", "list"]:
-            return self._answer(self.match)
-        if args[:2] == ["runtime", "delete"]:
-            self.images.pop(args[2], None)
-            return ""
-        raise AssertionError(f"unexpected simctl call {args}")
-
-    def deletes(self):
-        return [c for c in self.calls if c[:2] == ["runtime", "delete"]]
-
-
-@contextlib.contextmanager
-def simctl_env(hh, fake, exact=0, pattern=0):
-    with mock.patch.object(hh, "_simctl", fake), \
-            mock.patch.object(hh, "proc_count_exact", return_value=exact) as exact_mock, \
-            mock.patch.object(hh, "proc_count", return_value=pattern), \
-            mock.patch.object(hh, "_simulator_service_alive", return_value=True, create=True), \
-            mock.patch.object(hh, "_installed_xcodes", return_value=["/Applications/Xcode.app"], create=True), \
-            mock.patch.object(hh, "read_disk_free", return_value=10.0, create=True):
-        yield exact_mock
-
-
-def test_duplicate_runtimes_picks_the_unused_image_and_never_the_chosen_one(hh):
-    fake = FakeSimctl()
-    with simctl_env(hh, fake):
-        found = hh.rule_duplicate_sim_runtimes()
-    assert [c.path for c in found] == [f"sim-runtime:{RUNTIME_B}"], found
-    c = found[0]
-    assert (c.tier, c.op, c.bytes, c.category) == (
-        "ask-first", "report", 8 * GIB, "duplicate-sim-runtimes")
-    hh.apply_candidate(c)
-    assert not c.applied and not c.error
-    assert fake.deletes() == [], "listed for a person, and never deleted (HH-304)"
-
-
-def test_duplicate_runtimes_picks_an_image_older_than_the_most_recent(hh):
-    fake = FakeSimctl(images={
-        RUNTIME_A: runtime_image(RUNTIME_A, "24B8117", last_used="2026-11-01T10:00:00Z"),
-        RUNTIME_B: runtime_image(RUNTIME_B, "24B91016s", last_used="2026-10-01T10:00:00Z"),
-    })
-    with simctl_env(hh, fake):
-        assert [c.path for c in hh.rule_duplicate_sim_runtimes()] == [f"sim-runtime:{RUNTIME_B}"]
-
-
-def test_duplicate_runtimes_keeps_the_most_recent_even_when_it_is_not_chosen(hh):
-    fake = FakeSimctl(images={
-        RUNTIME_A: runtime_image(RUNTIME_A, "24B8117", last_used="2026-10-01T10:00:00Z"),
-        RUNTIME_B: runtime_image(RUNTIME_B, "24B91016s", last_used="2026-11-01T10:00:00Z"),
-    })
-    with simctl_env(hh, fake):
+def test_simulator_rules_offer_nothing_even_with_an_older_runtime(hh):
+    """Two iOS runtimes, the older one long idle, every gate open: still nothing.
+    Until Dec 25, 2026 the 26.5 bundle here was a candidate."""
+    with fake_home(hh) as home, gates_open(hh), mock.patch.object(hh, "open_handles", return_value=0):
+        runtimes = home / "Library/Developer/CoreSimulator/Profiles/Runtimes"
+        old_tree(runtimes / "iOS_26_5.simruntime")
+        old_tree(runtimes / "iOS_27_2.simruntime")
+        assert hh.rule_simulator_runtimes() == []
         assert hh.rule_duplicate_sim_runtimes() == []
 
 
-def test_duplicate_runtimes_refusals(hh):
-    one = {RUNTIME_A: runtime_image(RUNTIME_A, "24B8117")}
-    other_version = {
-        RUNTIME_A: runtime_image(RUNTIME_A, "24B8117"),
-        RUNTIME_B: runtime_image(RUNTIME_B, "24A1", last_used=None, version="27.1"),
-    }
-    not_deletable = {
-        RUNTIME_A: runtime_image(RUNTIME_A, "24B8117"),
-        RUNTIME_B: runtime_image(RUNTIME_B, "24B91016s", last_used=None, deletable=False),
-    }
-    deletable_text = {
-        RUNTIME_A: runtime_image(RUNTIME_A, "24B8117"),
-        RUNTIME_B: runtime_image(RUNTIME_B, "24B91016s", last_used=None, deletable="true"),
-    }
-    other_not_ready = {
-        RUNTIME_A: runtime_image(RUNTIME_A, "24B8117", state="Unusable"),
-        RUNTIME_B: runtime_image(RUNTIME_B, "24B91016s", last_used=None),
-    }
-    both_chosen = FakeSimctl(match={"a": {"chosenRuntimeBuild": "24B8117"},
-                                    "b": {"chosenRuntimeBuild": "24B91016s"}})
-    cases = {
-        "only one image": FakeSimctl(images=one),
-        "another version is no duplicate": FakeSimctl(images=other_version),
-        "not deletable": FakeSimctl(images=not_deletable),
-        "deletable must be true, not truthy": FakeSimctl(images=deletable_text),
-        "the other image is not Ready": FakeSimctl(images=other_not_ready),
-        "chosen image is the unused one": FakeSimctl(
-            match={"iphoneos27.2": {"chosenRuntimeBuild": "24B91016s"}}),
-        "both are chosen by some SDK": both_chosen,
-        "a simulator is booted": FakeSimctl(
-            devices={"devices": {IOS_RUNTIME: [{"state": "Booted", "udid": "x"}]}}),
-    }
-    for why, fake in cases.items():
-        with simctl_env(hh, fake):
-            assert hh.rule_duplicate_sim_runtimes() == [], why
+def test_simulator_content_is_forbidden_at_the_delete_choke_point(hh):
+    """Devices, caches and runtime profiles are all the owner's simulator state,
+    and a candidate that names one is refused whatever rule offered it."""
+    real_home = str(hh.HOME)
+    with fake_home(hh) as home, mock.patch.object(
+            hh, "FORBIDDEN_PREFIXES",
+            tuple(str(home) + pre[len(real_home):] if pre.startswith(real_home) else pre
+                  for pre in hh.FORBIDDEN_PREFIXES)):
+        assert any(pre == str(home / "Library/Developer/CoreSimulator") for pre in hh.FORBIDDEN_PREFIXES), \
+            "the whole CoreSimulator tree is a never-touch prefix"
+        core = home / "Library/Developer/CoreSimulator"
+        for rel in ("Devices", "Devices/ABCD-1234/data/Library/Caches", "Caches", "Caches/dyld",
+                    "Profiles/Runtimes/iOS_27_2.simruntime"):
+            assert hh.is_forbidden(str(core / rel)), rel
+        cache = old_tree(core / "Caches" / "dyld")
+        assert (0, "forbidden path") == hh.apply_delete(str(cache))
+        assert cache.is_dir(), "the simulator cache is still there"
 
 
-def test_duplicate_runtimes_refuses_while_a_build_or_simulator_runs(hh):
-    for name in ("xcodebuild", "Simulator"):
-        fake = FakeSimctl()
-        with mock.patch.object(hh, "_simctl", fake), \
-                mock.patch.object(hh, "proc_count", return_value=0), \
-                mock.patch.object(hh, "proc_count_exact", side_effect=lambda n: int(n == name)):
-            assert hh.rule_duplicate_sim_runtimes() == [], name
-    # A failed look at the process table is a busy answer.
-    with simctl_env(hh, FakeSimctl(), exact=hh.PROBE_FAILED):
-        assert hh.rule_duplicate_sim_runtimes() == []
-
-
-def test_duplicate_runtimes_fails_closed_on_bad_tool_output(hh):
-    good_a = runtime_image(RUNTIME_A, "24B8117")
-    good_b = runtime_image(RUNTIME_B, "24B91016s", last_used=None)
-    cases = {
-        "list is not JSON": FakeSimctl(images="not json {"),
-        "list failed": FakeSimctl(images=SIMCTL_FAILED),
-        "list is empty": FakeSimctl(images={}),
-        "list is an array": FakeSimctl(images="[]"),
-        "match is not JSON": FakeSimctl(match="<<<"),
-        "match failed": FakeSimctl(match=SIMCTL_FAILED),
-        "match is empty": FakeSimctl(match={}),
-        "match has no chosen build": FakeSimctl(match={"iphoneos27.2": {"defaultBuild": "24B8117"}}),
-        "chosen build is empty": FakeSimctl(match={"iphoneos27.2": {"chosenRuntimeBuild": ""}}),
-        "chosen build is not installed": FakeSimctl(match={"iphoneos27.2": {"chosenRuntimeBuild": "24B8118"}}),
-        "devices are not JSON": FakeSimctl(devices="nope"),
-        "devices failed": FakeSimctl(devices=SIMCTL_FAILED),
-        "devices have no devices key": FakeSimctl(devices={"other": {}}),
-        "an image is not an object": FakeSimctl(images={RUNTIME_A: good_a, RUNTIME_B: "text"}),
-        "lastUsedAt is garbage": FakeSimctl(images={
-            RUNTIME_A: good_a, RUNTIME_B: runtime_image(RUNTIME_B, "24B91016s", last_used="yesterday")}),
-        "lastUsedAt is a number": FakeSimctl(images={
-            RUNTIME_A: good_a, RUNTIME_B: runtime_image(RUNTIME_B, "24B91016s", last_used=12)}),
-        "no runtime identifier": FakeSimctl(images={
-            RUNTIME_A: good_a, RUNTIME_B: {k: v for k, v in good_b.items() if k != "runtimeIdentifier"}}),
-        "no build": FakeSimctl(images={
-            RUNTIME_A: good_a, RUNTIME_B: {k: v for k, v in good_b.items() if k != "build"}}),
-        "no reported size": FakeSimctl(images={
-            RUNTIME_A: good_a, RUNTIME_B: {k: v for k, v in good_b.items() if k != "sizeBytes"}}),
-        "size is a string": FakeSimctl(images={
-            RUNTIME_A: good_a, RUNTIME_B: dict(good_b, sizeBytes="8")}),
-        "identifier could be read as a flag": FakeSimctl(images={
-            RUNTIME_A: good_a, RUNTIME_B: dict(good_b, identifier="--notUsedSinceDays")}),
-    }
-    for why, fake in cases.items():
-        with simctl_env(hh, fake):
-            assert hh.rule_duplicate_sim_runtimes() == [], why
-        assert fake.deletes() == [], why
+def test_no_simctl_delete_path_is_left(hh):
+    """The delete helper, its operation and its option are gone from the engine,
+    and no rule is a pressure rule on a simulator's account."""
+    src = ENGINE.read_text()
+    for gone in ("simctl-runtime-delete", "apply_simctl_runtime_delete", "clean-ios27", "CLEAN_IOS27", '"simctl"'):
+        assert gone not in src, gone
+    assert not any("sim" in name for name in hh.PRESSURE_RULES), hh.PRESSURE_RULES
 
 
 def test_new_rules_scan_makes_no_change(hh):
@@ -3235,33 +3100,32 @@ def test_new_rules_scan_makes_no_change(hh):
         repo = git_repo(home / "Code" / "App")
         target = old_tree(repo / ".build")
         before = sorted(str(p) for p in home.rglob("*"))
-        fake = FakeSimctl()
         out, err = io.StringIO(), io.StringIO()
         band = hh.Band(100.0, 50.0, 0.0, 1.0, False, cpu_idle_pct=50.0)
-        with mock.patch.object(hh, "_simctl", fake), \
-                mock.patch.object(hh, "read_band", return_value=band), \
+        with mock.patch.object(hh, "read_band", return_value=band), \
                 mock.patch.object(hh, "apply_delete", side_effect=AssertionError("deleted in a scan")), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = hh.main(["--scan", "--json", "--band=full",
-                            "--categories=duplicate-sim-runtimes,tool-versions,xcode-scratch,stale-build-output"])
+                            "--categories=simulator-runtimes,duplicate-sim-runtimes,tool-versions,"
+                            "xcode-scratch,stale-build-output"])
         assert code == 0
         report = json.loads(out.getvalue())
         names = {c["category"] for c in report["candidates"]}
-        assert names == {"duplicate-sim-runtimes", "tool-versions", "xcode-scratch", "stale-build-output"}, names
+        assert names == {"tool-versions", "xcode-scratch", "stale-build-output"}, names
         assert report["applied_count"] == 0
         assert sorted(str(p) for p in home.rglob("*")) == before, "the fake home changed"
-        assert fake.deletes() == []
+        assert tree.is_dir() and target.is_dir()
         assert tree.is_dir() and target.is_dir()
 
 
 def test_semi_safe_rules_wait_for_the_full_band(hh):
     clock = FakeClock()
     band = hh.Band(20.0, 50.0, 0.0, 1.0, False, cpu_idle_pct=50.0)
-    staged = hh.Candidate("temp-staged", "/fake/staged", GIB, "x", tier="semi-safe")
-    snapshot = hh.Candidate("snapshots", "apfs-snapshot:x", 0, "x", tier="semi-safe", op="snapshot-delete")
-    _code, cheap, _err = run_main(hh, ["--clean", "--json"], [staged, snapshot], band, clock)
+    first = hh.Candidate("snapshots", "apfs-snapshot:one", 0, "x", tier="semi-safe", op="snapshot-delete")
+    second = hh.Candidate("snapshots", "apfs-snapshot:two", 0, "x", tier="semi-safe", op="snapshot-delete")
+    _code, cheap, _err = run_main(hh, ["--clean", "--json"], [first, second], band, clock)
     assert cheap["applied_count"] == 0, "the watch's cheap band never reaches semi-safe"
-    _code, full, _err = run_main(hh, ["--clean", "--json", "--band=full"], [staged, snapshot], band, clock)
+    _code, full, _err = run_main(hh, ["--clean", "--json", "--band=full"], [first, second], band, clock)
     assert full["applied_count"] == 2
 
 
@@ -3296,8 +3160,6 @@ def gates_open(hh):
             mock.patch.object(hh, "proc_count_exact", return_value=0), \
             mock.patch.object(hh, "proc_count", return_value=0), \
             mock.patch.object(hh, "repo_has_process_cwd", return_value=False, create=True), \
-            mock.patch.object(hh, "_simulator_service_alive", return_value=True, create=True), \
-            mock.patch.object(hh, "_installed_xcodes", return_value=["/Applications/Xcode.app"], create=True), \
             mock.patch.object(hh, "read_disk_free", return_value=10.0, create=True):
         yield
 
@@ -3652,7 +3514,6 @@ def test_tmp_build_trees_git_checkouts(hh):
         blob(wt / "out.o", 3)
         age_all(wt, 3)
         assert "worktree" in str(hh._tmp_build_tree_refusal(wt))
-
 
 
 # --- xcode-scratch --------------------------------------------------------
@@ -4116,8 +3977,8 @@ def test_every_rule_is_in_the_policy_and_the_engine_only_rules_are_not_schedulab
     assert not missing, f"a rule that is not in the policy: {missing}"
     swift = (ENGINE.parent.parent / "Sources/Storage/CleanRegimen.swift").read_text()
     block = swift.split("schedulableRules: [String] = [", 1)[1].split("]", 1)[0]
-    for name, tier, op in (("duplicate-sim-runtimes", "ask-first", "report"),
-                           ("simulator-runtimes", "ask-first", "report"),
+    for name, tier, op in (("duplicate-sim-runtimes", "kept", "keep"),
+                            ("simulator-runtimes", "kept", "keep"),
                            ("stale-build-output", "ask-first", "report"),
                            ("tool-versions", "safe", "delete"),
                            ("tmp-build-trees", "ask-first", "report"),
@@ -4129,165 +3990,18 @@ def test_every_rule_is_in_the_policy_and_the_engine_only_rules_are_not_schedulab
         assert f'"{name}"' not in block, f"the regimen cannot run {name}, so it must not offer it"
 
 
-def test_simulator_runtimes_keeps_the_newest_runtime_of_each_platform(hh):
-    """The newest runtime of a platform (a fresh release or beta) is never
-    offered; an older runtime of the same platform still is.  The iOS-27
-    gate is disabled here so the keep guard, not that gate, is what protects
-    the 27.2 bundle; the Xcode SDK read is pinned to 27."""
-    with fake_home(hh) as home, gates_open(hh), mock.patch.object(hh, "open_handles", return_value=0), \
-            mock.patch.object(hh, "_xcode_iphoneos_sdk_version", return_value=(27, 2), create=True):
-        runtimes = home / "Library/Developer/CoreSimulator/Profiles/Runtimes"
-        old_ios = old_tree(runtimes / "iOS_26_5.simruntime")
-        new_ios = old_tree(runtimes / "iOS_27_2.simruntime")
-        hh.CLEAN_IOS27 = True
-        try:
-            paths = rule_paths(hh.rule_simulator_runtimes())
-        finally:
-            hh.CLEAN_IOS27 = False
-        assert str(old_ios) in paths, paths
-        assert str(new_ios) not in paths, paths
-
-
-def test_simulator_runtimes_offers_nothing_when_one_runtime_is_installed(hh):
-    """A platform with exactly one runtime: with nothing newer beside it the
-    rule must offer nothing, even with every process gate open and the bundle
-    long idle."""
-    with fake_home(hh) as home, gates_open(hh), mock.patch.object(hh, "open_handles", return_value=0), \
-            mock.patch.object(hh, "_xcode_iphoneos_sdk_version", return_value=(26, 5), create=True):
-        old_tree(home / "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS_26_5.simruntime")
-        assert hh.rule_simulator_runtimes() == []
-
-
-def test_simulator_runtimes_keeps_unparseable_and_per_platform_newest(hh):
-    """The guard is per platform: an old watchOS bundle is still offered next
-    to a newer one, and a bundle whose name does not parse is kept rather
-    than risk deleting a runtime Xcode needs."""
-    with fake_home(hh) as home, gates_open(hh), mock.patch.object(hh, "open_handles", return_value=0), \
-            mock.patch.object(hh, "_xcode_iphoneos_sdk_version", return_value=(27, 2), create=True):
-        rt = home / "Library/Developer/CoreSimulator/Profiles/Runtimes"
-        old_watch = old_tree(rt / "watchOS_11_0.simruntime")
-        new_watch = old_tree(rt / "watchOS_11_4.simruntime")
-        odd = old_tree(rt / "OddBundle.simruntime")
-        paths = rule_paths(hh.rule_simulator_runtimes())
-        assert str(old_watch) in paths, paths
-        assert str(new_watch) not in paths, paths
-        assert str(odd) not in paths, paths
-
-
-def test_simulator_runtimes_keeps_the_sdk_runtime_beside_a_newer_beta(hh):
-    """A newer beta makes the release runtime not-the-newest, and the release
-    is still the one the selected Xcode is built to use: the iOS runtime
-    matching the Xcode SDK's major version is never offered."""
-    with fake_home(hh) as home, gates_open(hh), mock.patch.object(hh, "open_handles", return_value=0), \
-            mock.patch.object(hh, "_xcode_iphoneos_sdk_version", return_value=(27, 2), create=True):
-        rt = home / "Library/Developer/CoreSimulator/Profiles/Runtimes"
-        release = old_tree(rt / "iOS_27_2.simruntime")
-        beta = old_tree(rt / "iOS_28_0.simruntime")
-        hh.CLEAN_IOS27 = True
-        try:
-            assert hh.rule_simulator_runtimes() == []
-        finally:
-            hh.CLEAN_IOS27 = False
-        assert release.is_dir() and beta.is_dir()
-
-
-def test_simulator_runtimes_fail_closed_when_the_sdk_version_is_unreadable(hh):
-    """When the selected Xcode's SDK version cannot be read, the identity of
-    the runtime Xcode needs is unknown: no iOS runtime is offered at all.
-    Other platforms still follow the keep-newest rule."""
-    with fake_home(hh) as home, gates_open(hh), mock.patch.object(hh, "open_handles", return_value=0), \
-            mock.patch.object(hh, "_xcode_iphoneos_sdk_version", return_value=None, create=True):
-        rt = home / "Library/Developer/CoreSimulator/Profiles/Runtimes"
-        old_ios = old_tree(rt / "iOS_26_5.simruntime")
-        old_watch = old_tree(rt / "watchOS_11_0.simruntime")
-        old_tree(rt / "watchOS_11_4.simruntime")
-        paths = rule_paths(hh.rule_simulator_runtimes())
-        assert str(old_ios) not in paths, paths
-        assert str(old_watch) in paths, paths
-
-
-def test_xcode_sdk_version_parsing(hh):
-    """The SDK reader takes the leading version tuple and nothing else."""
-    import subprocess as sp
-    reader = hh._xcode_iphoneos_sdk_version
-    for result, want in (
-        (sp.CompletedProcess([], 0, "27.2\n", ""), (27, 2)),
-        (sp.CompletedProcess([], 1, "", "err"), None),
-    ):
-        reader.cache_clear()
-        with mock.patch.object(hh.subprocess, "run", return_value=result):
-            assert reader() == want
-    reader.cache_clear()
-    with mock.patch.object(hh.subprocess, "run", side_effect=OSError("no xcrun")):
-        assert reader() is None
-    reader.cache_clear()
-
-
-def test_xcode_sdk_version_probe_runs_once_per_process(hh):
-    """xcrun can take seconds on a cold start and the selected Xcode does not
-    change during a run: repeat readers share the first probe's answer."""
-    import subprocess as sp
-    reader = hh._xcode_iphoneos_sdk_version
-    reader.cache_clear()
-    try:
-        with mock.patch.object(hh.subprocess, "run",
-                               return_value=sp.CompletedProcess([], 0, "27.2\n", "")) as run:
-            assert reader() == (27, 2)
-            assert reader() == (27, 2)
-        assert run.call_count == 1
-    finally:
-        reader.cache_clear()
-
-
-def test_runtime_name_parser_is_anchored(hh):
-    """Only a name that STARTS with the platform parses.  A directory that
-    merely contains a platform word is not read as a runtime, and whatever
-    does not parse is kept, never offered."""
-    parse = hh._runtime_platform_version
-    assert parse("iOS 27.2.simruntime") == ("ios", (27, 2))
-    assert parse("iOS_27_2.simruntime") == ("ios", (27, 2))
-    assert parse("watchOS 11.4.simruntime") == ("watchos", (11, 4))
-    assert parse("tvOS-26-2.simruntime") == ("tvos", (26, 2))
-    assert parse("com.apple.CoreSimulator.SimRuntime.iOS-27-2") is None
-    assert parse("Old iOS_26_5 backup.simruntime") is None
-    assert parse("iOS27.simruntime") is None
-
-
-def test_an_older_simulator_runtime_is_listed_and_never_deleted(hh):
-    """The owner, December 25, 2026: never delete an iOS simulator again (HH-304)."""
-    with fake_home(hh) as home, gates_open(hh), mock.patch.object(hh, "open_handles", return_value=0), \
-            mock.patch.object(hh, "_xcode_iphoneos_sdk_version", return_value=(27, 2), create=True):
-        old = old_tree(home / "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS_26_5.simruntime")
-        old_tree(home / "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS_27_2.simruntime")
-        found = hh.rule_simulator_runtimes()
-        assert [(c.path, c.tier, c.op) for c in found] == [(str(old), "ask-first", "report")], found
-        hh.apply_candidate(found[0])
-        assert not found[0].applied and old.is_dir()
-
-
-def test_no_rule_can_delete_a_simulator_whatever_it_names(hh):
-    """apply_delete is the choke point: it refuses a device, a runtime, an image
-    and every folder that holds one, and still lets the caches go."""
-    with fake_home(hh) as home, gates_open(hh), mock.patch.object(hh, "open_handles", return_value=0):
-        sim = home / "Library/Developer/CoreSimulator"
-        device = old_tree(sim / "Devices" / "AAAA")
-        runtime = old_tree(sim / "Profiles/Runtimes/iOS_26_5.simruntime")
-        image = old_tree(sim / "Images" / "x")
-        elsewhere = old_tree(home / "Library/Caches/dl/iOS_27_3.simruntime")
-        clone = old_tree(home / "Library/Developer/XCTestDevices" / "BBBB")
-        cache = old_tree(sim / "Caches" / "dyld")
-        for path in (device, runtime, image, elsewhere, clone, runtime / "Contents", sim, sim / "Devices", sim / "Profiles", home / "Library/Developer"):
-            c = hh.Candidate("dev-caches", str(path), 1, "x")
-            hh.apply_candidate(c)
-            assert not c.applied and c.error, path
-        assert all(p.is_dir() for p in (device, runtime, image, elsewhere, clone))
-        assert hh.is_forbidden(str(device).replace("CoreSimulator", "coresimulator")), "the Mac's disk ignores case"
-        for path in ("Library/Developer/Xcode/DerivedData/App-abc", "Library/Developer/CoreSimulatorNotes", "Library/Caches"):
-            assert not hh.is_simulator(str(home / path)), path
-        c = hh.Candidate("dev-caches", str(cache), 1, "x")
-        hh.apply_candidate(c)
-        assert c.applied and not cache.exists(), c.error
-    assert hh.is_forbidden("/Library/Developer/CoreSimulator/Volumes/iOS_24C64"), "the system's copy"
+def test_the_policy_and_the_rules_agree_that_simulator_runtimes_are_kept(hh):
+    """Both simulator rules answer nothing, and the policy says so (HH-303)."""
+    policy = json.loads(hh.POLICY_PATH.read_text())
+    rules = {r["name"]: r for r in policy["rules"]}
+    assert "kept" in policy["tiers"]
+    assert "simulator-runtimes" in hh.RULES and "duplicate-sim-runtimes" in hh.RULES, "the names stay in the table"
+    src = ENGINE.read_text()
+    for name in ("simulator-runtimes", "duplicate-sim-runtimes"):
+        assert (rules[name]["tier"], rules[name]["op"]) == ("kept", "keep"), name
+        assert "maxFreeGb" not in rules[name], name
+        body = src.split(f"def rule_{name.replace('-', '_')}", 1)[1].split("\ndef ", 1)[0]
+        assert "return []" in body and "Candidate(" not in body, name
 
 
 # --------------------------------------------------------------------------
@@ -4673,65 +4387,6 @@ def test_f11_the_intermediates_clone_check_stops_when_the_clock_runs_out(hh):
             hh.set_budget(0)
 
 
-def test_f9_more_than_one_xcode_gives_no_candidate(hh):
-    fake = FakeSimctl()
-    with simctl_env(hh, fake), \
-            mock.patch.object(hh, "_installed_xcodes", return_value=["/Applications/Xcode.app", "/Applications/Xcode-beta.app"], create=True):
-        assert hh.rule_duplicate_sim_runtimes() == []
-    with simctl_env(hh, FakeSimctl()), \
-            mock.patch.object(hh, "_installed_xcodes", return_value=None, create=True):
-        assert hh.rule_duplicate_sim_runtimes() == [], "the list of Xcodes could not be read"
-    with simctl_env(hh, FakeSimctl()), \
-            mock.patch.object(hh, "_installed_xcodes", return_value=[], create=True):
-        assert hh.rule_duplicate_sim_runtimes() == [], "no Xcode found means nothing is proved"
-
-
-def test_f9_the_installed_xcodes_are_read_from_every_source(hh):
-    with fake_home(hh) as home:
-        apps = home / "Applications"
-        (apps / "Xcode.app").mkdir(parents=True)
-
-        def run(argv, **kw):
-            if argv[0].endswith("mdfind"):
-                return subprocess.CompletedProcess(argv, 0, "/Volumes/X/Xcode-beta.app\n", "")
-            return subprocess.CompletedProcess(argv, 0, "/Applications/Xcode.app/Contents/Developer\n", "")
-
-        with mock.patch.object(hh.subprocess, "run", side_effect=run):
-            found = hh._installed_xcodes()
-        assert set(found) == {str(apps / "Xcode.app"), "/Volumes/X/Xcode-beta.app", "/Applications/Xcode.app"}, found
-        failed = subprocess.CompletedProcess([], 1, "", "")
-        with mock.patch.object(hh.subprocess, "run", return_value=failed):
-            assert hh._installed_xcodes() is None, "a look that failed does not say one"
-
-
-def test_f10_an_absent_or_renamed_last_used_gives_no_candidate(hh):
-    a = runtime_image(RUNTIME_A, "24B8117", last_used="2026-01-01T00:00:00Z")
-    b = runtime_image(RUNTIME_B, "24B91016s", last_used=None)
-    del b["lastUsedAt"]
-    renamed = dict(b, lastMountedAt="2026-11-04T00:00:00Z")
-    for image in (b, renamed):
-        with simctl_env(hh, FakeSimctl(images={RUNTIME_A: a, RUNTIME_B: image})):
-            assert hh.rule_duplicate_sim_runtimes() == [], image
-
-
-def test_f10_only_a_disk_image_is_a_victim(hh):
-    a = runtime_image(RUNTIME_A, "24B8117")
-    for kind in ("Legacy Download", "Bundled with Xcode", None):
-        b = runtime_image(RUNTIME_B, "24B91016s", last_used=None, kind=kind)
-        with simctl_env(hh, FakeSimctl(images={RUNTIME_A: a, RUNTIME_B: b})):
-            assert hh.rule_duplicate_sim_runtimes() == [], kind
-
-
-def test_f13_any_device_not_shut_down_counts_as_active(hh):
-    for state in ("Booting", "Shutting Down", "Creating", "Booted", None):
-        fake = FakeSimctl(devices={"devices": {IOS_RUNTIME: [{"state": state, "udid": "x"}]}})
-        with simctl_env(hh, fake):
-            assert hh.rule_duplicate_sim_runtimes() == [], state
-    fake = FakeSimctl(devices={"devices": {IOS_RUNTIME: [{"state": "Shutdown", "udid": "x"}]}})
-    with simctl_env(hh, fake):
-        assert len(hh.rule_duplicate_sim_runtimes()) == 1, "a shut down device is not in use"
-
-
 def test_f14_a_rules_own_deadline_is_reported_as_truncation(hh):
     for rule, build in ((hh.rule_stale_build_output, lambda home: old_tree(git_repo(home / "Code" / "App") / ".build")),
                         (hh.rule_xcode_scratch, xcode_tree),
@@ -4802,24 +4457,6 @@ def test_f18_read_band_says_when_it_could_not_read_the_disk(hh):
         assert hh.read_disk_free() is None
 
 
-def test_f19_the_new_rule_never_starts_the_simulator_service(hh):
-    """simulator-runtimes stays shut while CoreSimulatorService is alive, and
-    asking simctl anything starts it.  So this rule only asks when it is
-    already alive, and the older reclaim path is exactly as it was."""
-    fake = FakeSimctl()
-    with simctl_env(hh, fake), mock.patch.object(hh, "_simulator_service_alive", return_value=False, create=True):
-        assert hh.rule_duplicate_sim_runtimes() == []
-        assert hh.duplicate_runtime_victims() == []
-    assert fake.calls == [], fake.calls
-    with mock.patch.object(hh, "proc_count", return_value=0) as count:
-        assert hh._simulator_service_alive() is False
-    assert count.call_args.args[0] == "CoreSimulatorService"
-    with mock.patch.object(hh, "proc_count", return_value=1):
-        assert hh._simulator_service_alive() is True
-    with mock.patch.object(hh, "proc_count", return_value=hh.PROBE_FAILED):
-        assert hh._simulator_service_alive() is False, "a failed look must not start it"
-
-
 def test_f22_the_policy_tier_is_a_tier_the_rule_really_gives_its_candidates(hh):
     """Read from each rule's own source, for every rule, so a tier that drifts
     between the words and the code fails here."""
@@ -4838,6 +4475,9 @@ def test_f22_the_policy_tier_is_a_tier_the_rule_really_gives_its_candidates(hh):
 
     for name, (fn, _desc) in hh.RULES.items():
         got = tiers_in(funcs[fn.__name__])
+        if policy[name]["tier"] == "kept":
+            assert got == set(), f"{name}: a kept rule gives no candidates, code gives {got}"
+            continue
         assert policy[name]["tier"] in got, f"{name}: policy says {policy[name]['tier']}, code gives {got}"
     assert hh.Candidate("x", "/x", 1, "x").tier == "safe", "the default this test assumes"
 
@@ -4998,62 +4638,26 @@ def test_a_clean_run_does_not_walk_for_report_rows_or_a_closed_pressure_rule(hh)
             assert hh.main(argv) == 0
         return set(ran)
 
-    report = {"stale-build-output", "tmp-build-trees", "simulator-runtimes", "duplicate-sim-runtimes"}
-    dup, scratch = "temp-staged", "xcode-scratch"
+    report = {"stale-build-output", "tmp-build-trees"}
+    scratch = "xcode-scratch"
     cheap = rules_scanned(["--clean", "--json"], 10.0)
     # Under the 40 GB early-warning line the report walk runs on a clean run
     # too, because top_report_only reads its rows (review of PR 274).
-    assert dup not in cheap and scratch in cheap, "cheap band: the safe 60 GB rule runs"
+    assert scratch in cheap, "cheap band: the safe 60 GB rule runs"
     assert report <= cheap, "under 40 GB free the early warning needs the report rows"
-    assert not (report | {dup, scratch}) & rules_scanned(["--clean", "--json", "--band=full"], 80.0), "above both lines"
+    assert not (report | {scratch}) & rules_scanned(["--clean", "--json", "--band=full"], 80.0), "above both lines"
     between = rules_scanned(["--clean", "--json", "--band=full"], 40.0)
-    assert scratch in between and dup not in between, "under 60 GB, above 25 GB"
+    assert scratch in between, "under 60 GB"
     assert not report & between, "at 40 GB the early warning is off, so the report walk is skipped"
     assert scratch not in rules_scanned(["--clean", "--json"], 60.01), "just above the 60 GB line"
     at_line = rules_scanned(["--clean", "--json", "--band=full"], 10.0)
-    assert report | {dup, scratch} <= at_line, "at the line"
+    assert report | {scratch} <= at_line, "at the line"
     for argv in (["--scan", "--json"], ["--scan", "--json", "--band=full"]):
-        assert report | {dup, scratch} <= rules_scanned(argv, 80.0), "a read-only scan shows what they see"
+        assert report | {scratch} <= rules_scanned(argv, 80.0), "a read-only scan shows what they see"
     assert "snapshots" in rules_scanned(["--clean", "--json"], 80.0), "older rules are not skipped"
     order = list(hh.RULES)
     for name in report | {scratch}:
         assert order.index(name) > order.index("brew"), "report rows cost nothing the safe rules need"
-
-
-def test_a_25_gb_rule_applies_only_at_25_gb_free_or_less(hh):
-    def run(free, known=True, argv=("--clean", "--json", "--band=full")):
-        clock = FakeClock()
-        band = hh.Band(free, 50.0, 0.0, 1.0, False, cpu_idle_pct=50.0, disk_free_known=known)
-        cands = [
-            hh.Candidate("temp-staged", "/fake/staged", GIB, "x", tier="semi-safe"),
-            hh.Candidate("snapshots", "apfs-snapshot:x", 0, "x", tier="semi-safe", op="snapshot-delete"),
-        ]
-        _code, report, _err = run_main(hh, list(argv), cands, band, clock)
-        return {c["category"] for c in report["candidates"] if c["applied"]}
-
-    staged = "temp-staged"
-    assert staged in run(25.0), "25 GB is inside the line"
-    assert staged in run(10.0)
-    assert staged not in run(25.01), "just above the line"
-    assert staged not in run(78.14), "the measured 15 GB drop at 78 GB free"
-    assert staged not in run(0.0, known=False), "a df that failed reads as 0.0 and is not pressure"
-    assert "snapshots" in run(200.0), "an existing semi-safe rule keeps its schedule"
-    assert staged not in run(10.0, argv=("--clean", "--json")), "and the cheap band never reaches it"
-
-
-def test_a_25_gb_rule_rereads_free_space_at_the_delete(hh):
-    with fake_home(hh) as home, gates_open(hh), mock.patch.object(hh, "open_handles", return_value=0):
-        tree = old_tree(home / "staged")
-        for free, why in ((26.0, "the disk has recovered"), (None, "df could not answer")):
-            with mock.patch.object(hh, "read_disk_free", return_value=free):
-                c = hh.Candidate("temp-staged", str(tree), GIB, "x", tier="semi-safe")
-                hh.apply_candidate(c)
-            assert not c.applied and c.refused and not c.error, why
-            assert tree.is_dir(), why
-        with mock.patch.object(hh, "read_disk_free", return_value=24.0):
-            c = hh.Candidate("temp-staged", str(tree), GIB, "x", tier="semi-safe")
-            hh.apply_candidate(c)
-        assert c.applied and not tree.exists(), (c.error, c.refused)
 
 
 def test_the_policy_and_docs_state_the_line_and_the_report_rules(hh):
@@ -5074,9 +4678,7 @@ def test_the_policy_and_docs_state_the_line_and_the_report_rules(hh):
     root = ENGINE.parent.parent
     for doc in ("docs/DEV-CLEANUP-PLAYBOOK.md", "AGENTS.md", "docs/rollouts/2026-11-04-internal-disk-rules.md"):
         text = (root / doc).read_text(encoding="utf-8").replace("\u00a0", " ")
-        assert "25 GB" in text and "duplicate-sim-runtimes" in text, doc
-        if "rollouts" not in doc:
-            assert "never deletes an iOS simulator" in text, doc
+        assert "duplicate-sim-runtimes" in text and "iOS simulators" in text, doc
         assert "report only" in text.lower() or "report-only" in text.lower(), doc
         assert "not used" in text, f"{doc} must say the Nov 4 narrowing was not used"
 

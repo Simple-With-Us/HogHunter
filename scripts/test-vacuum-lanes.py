@@ -2252,6 +2252,40 @@ class TestLegacyFullSteps(unittest.TestCase):
             self.assertIn(needle, reason)
             self.assertTrue(idle.exists(), needle)
 
+    def test_no_lane_step_touches_any_simulator_folder(self) -> None:
+        """Owner directive of Dec 25, 2026 (HH-303): devices were already kept; caches, runtime images and anything
+        else under CoreSimulator are the owner's too."""
+        home = str(self.home)
+        kept = (
+            "Library/Developer/CoreSimulator",
+            "Library/Developer/CoreSimulator/Devices/Example",
+            "Library/Developer/CoreSimulator/Caches/dyld",
+            "Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 22.simruntime",
+        )
+        for rel in kept:
+            reason = lanes.never_touch_reason(os.path.join(home, rel), home)
+            self.assertIn("under ~/Library/Developer/CoreSimulator", reason, rel)
+        self.assertEqual(lanes.never_touch_reason(os.path.join(home, "Library/Developer/Xcode"), home), "")
+
+    def test_the_simulator_cache_step_never_deletes(self) -> None:
+        """Owner directive of Dec 25, 2026 (HH-303): Hog Hunter does not delete iOS simulators, caches included.
+        The step that emptied CoreSimulator/Caches stays in the catalog and only says why it did nothing."""
+        caches = self.home / "Library/Developer/CoreSimulator/Caches/dyld"
+        caches.mkdir(parents=True)
+        (caches / "sharedCache").write_bytes(b"x" * 16)
+        freed, reason, status = self.engine()._core_simulator_caches()
+        self.assertEqual((freed, status), (0, StepStatus.SKIPPED), reason)
+        self.assertIn("iOS simulator content is never deleted", reason)
+        self.assertTrue((caches / "sharedCache").exists())
+
+    def test_the_simulator_steps_are_off_unless_the_owner_turns_one_on(self) -> None:
+        """A fresh configuration runs neither simulator step (owner, Dec 25, 2026); either still switches on."""
+        self.assertFalse(step_enabled({"steps": {}}, "core_simulator_caches"))
+        self.assertFalse(step_enabled({"steps": {}}, "shutdown_simulators"))
+        self.assertTrue(step_enabled({"steps": {}}, "npm_cache"), "a step with no simulator in it keeps its default")
+        for step_id in ("core_simulator_caches", "shutdown_simulators"):
+            self.assertTrue(step_enabled({"steps": {step_id: {"enabled": True}}}, step_id), step_id)
+
     def test_build_gate_uses_executable_name_not_command_line_arguments(self) -> None:
         fake_helper_args = ExecutableOnly(argv_text=("xcodebuild",))
         engine = self.engine(fake_helper_args)

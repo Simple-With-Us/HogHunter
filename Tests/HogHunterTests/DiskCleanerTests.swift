@@ -647,29 +647,29 @@ final class DiskCleanerTests: XCTestCase {
 
     // MARK: - Developer Target Tests
 
-    func testSimulatorDevicesAndCoreDeviceAreAllowedDevelopers() {
+    func testSimulatorContentIsNeverAnAllowedDeveloperPath() {
+        // Owner directive of Dec 25, 2026 (HH-303): Hog Hunter does not delete iOS simulators,
+        // their devices, runtimes or caches.  CoreDevice stays an inventoried developer path.
         let home = NSHomeDirectory()
-        let validPaths = [
+        for path in [
             "\(home)/Library/Developer/CoreSimulator/Devices/ABCD1234-DEAD-BEEF-0000-000000000000",
-            "\(home)/Library/Developer/CoreDevice/iOS 17.0"
-        ]
-        for path in validPaths {
-            XCTAssertTrue(
-                cleaner.isSafeToDelete(url: URL(fileURLWithPath: path), category: .developer),
-                "Developer path \(path) must be permitted now that CoreSimulator/Devices and CoreDevice are inventoried"
-            )
+            "\(home)/Library/Developer/CoreSimulator/Caches/dyld",
+            "\(home)/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS_27_2.simruntime",
+        ] {
+            XCTAssertFalse(cleaner.isSafeToDelete(url: URL(fileURLWithPath: path), category: .developer), path)
         }
+        XCTAssertTrue(cleaner.isSafeToDelete(url: URL(fileURLWithPath: "\(home)/Library/Developer/CoreDevice/iOS 17.0"), category: .developer))
     }
 
-    func testSimulatorAndCoreDeviceItemsAreUnselectedByDefault() {
-        // Opt-in only: other users may actively develop for iOS.  An auto-clean
-        // would force a full re-download of every simulator runtime next launch.
-        XCTAssertTrue(CleanCategory.developer.defaultSelected, "Developer category stays default-selected; only Simulator/CoreDevice rows are opt-in")
+    func testSimulatorItemsAreNotOfferedAndCoreDeviceStaysOptIn() {
+        // Owner directive of Dec 25, 2026 (HH-303): no simulator row is offered, selected or not.
+        XCTAssertTrue(CleanCategory.developer.defaultSelected, "Developer category stays default-selected")
         let developer = cleaner.scanDeveloper()
-        for item in developer where item.title.hasPrefix("iOS Simulator Devices") || item.title.hasPrefix("iOS 27 Simulator Device") || item.title == "Xcode Connected-Device Support" {
-            XCTAssertFalse(item.isSelected, "Simulator/CoreDevice items must require explicit opt-in")
+        XCTAssertEqual(developer.map(\.title).filter { $0.contains("Simulator") }, [],
+                       "No simulator row may be offered, not even unselected")
+        for item in developer where item.title == "Xcode Connected-Device Support" {
+            XCTAssertFalse(item.isSelected, "CoreDevice items must require explicit opt-in")
             XCTAssertEqual(item.category, .developer)
-            XCTAssertGreaterThan(item.bytes, 0)
         }
         // Existing selected-by-default developer targets must stay selected.
         for item in developer where item.title == "Xcode DerivedData" {
@@ -822,59 +822,27 @@ final class DiskCleanerTests: XCTestCase {
         XCTAssertTrue(cleaner.isSafeToDelete(url: lane, category: .developer))
     }
 
-    func testPrimaryIOS27SimulatorPreservationAndSeparateOption() async throws {
+    func testASimulatorDeviceIsNeverMovedEvenWhenAnItemNamesOne() async throws {
+        // Owner directive of Dec 25, 2026 (HH-303): the scan offers no simulator row, and an
+        // item from an older scan that names one is refused by the safety gate.
         let fm = FileManager.default
         let simBase = tempDirectory.appendingPathComponent("Library/Developer/CoreSimulator/Devices", isDirectory: true)
-        let primaryDir = simBase.appendingPathComponent("Device-iOS27-Primary", isDirectory: true)
-        let secondaryDir = simBase.appendingPathComponent("Device-iOS27-Secondary", isDirectory: true)
-        let oldDir = simBase.appendingPathComponent("Device-iOS26", isDirectory: true)
-
-        try fm.createDirectory(at: primaryDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: secondaryDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: oldDir, withIntermediateDirectories: true)
-
-        let now = Date()
-        func writeDevicePlist(dir: URL, name: String, runtime: String, lastUsed: Date) throws {
-            let dict: [String: Any] = [
-                "UDID": dir.lastPathComponent,
-                "name": name,
-                "runtime": runtime,
-                "lastUsedAt": lastUsed,
-                "state": 1
-            ]
-            let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
-            try data.write(to: dir.appendingPathComponent("device.plist"))
-            try "dummy payload data".write(to: dir.appendingPathComponent("data.bin"), atomically: true, encoding: .utf8)
-        }
-
-        try writeDevicePlist(dir: primaryDir, name: "Primary iPhone 18", runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", lastUsed: now)
-        try writeDevicePlist(dir: secondaryDir, name: "Secondary iPhone 17", runtime: "com.apple.CoreSimulator.SimRuntime.iOS-27-0", lastUsed: now.addingTimeInterval(-3600))
-        try writeDevicePlist(dir: oldDir, name: "Legacy iPhone 16", runtime: "com.apple.CoreSimulator.SimRuntime.iOS-26-0", lastUsed: now.addingTimeInterval(-7200))
+        let device = simBase.appendingPathComponent("Device-iOS27", isDirectory: true)
+        try fm.createDirectory(at: device, withIntermediateDirectories: true)
+        let payload = device.appendingPathComponent("data.bin")
+        try "dummy payload data".write(to: payload, atomically: true, encoding: .utf8)
 
         let testCleaner = DiskCleaner(homeDirectory: tempDirectory)
-        let items = testCleaner.scanDeveloper()
+        let base = simBase.standardizedFileURL.path
+        XCTAssertFalse(testCleaner.scanDeveloper().contains { $0.url.standardizedFileURL.path.hasPrefix(base) })
 
-        let aggregateItem = items.first { $0.title == "iOS Simulator Devices (Except Default iOS 27)" }
-        let primaryItem = items.first { $0.title.hasPrefix("iOS 27 Simulator Device (Primary:") }
-
-        XCTAssertNotNil(aggregateItem, "Aggregate item without default iOS 27 must be present")
-        XCTAssertNotNil(primaryItem, "Primary iOS 27 simulator item must be present as separate option")
-
-        guard let aggregateItem, let primaryItem else { return }
-        XCTAssertFalse(aggregateItem.isSelected, "Aggregate simulator item must be unselected by default")
-        XCTAssertFalse(primaryItem.isSelected, "Primary iOS 27 simulator item must be unselected by default")
-
-        // Clean only the aggregate item: the primary iOS 27 device must survive intact
-        let result = await testCleaner.clean(items: [aggregateItem], createSnapshot: false)
-        XCTAssertEqual(result.errors, [])
-        XCTAssertTrue(fm.fileExists(atPath: primaryDir.path), "Primary iOS 27 device must be preserved when cleaning other simulators")
-        XCTAssertFalse(fm.fileExists(atPath: secondaryDir.path), "Secondary device must be removed by aggregate clean")
-        XCTAssertFalse(fm.fileExists(atPath: oldDir.path), "Legacy device must be removed by aggregate clean")
-
-        // Clean the primary item specifically: now primary is cleaned as well
-        let primaryResult = await testCleaner.clean(items: [primaryItem], createSnapshot: false)
-        XCTAssertEqual(primaryResult.errors, [])
-        XCTAssertFalse(fm.fileExists(atPath: primaryDir.path), "Primary iOS 27 device must be removed when explicitly chosen")
+        let stale = CleanItem(
+            category: .developer, title: "iOS Simulator Devices", subtitle: "~/Library/Developer/CoreSimulator/Devices",
+            url: simBase, bytes: 1024, fileCount: 1, isApproximate: false, lastModified: nil, isSelected: true,
+            detail: "A row from an older scan."
+        )
+        _ = await testCleaner.clean(items: [stale], createSnapshot: false)
+        XCTAssertTrue(fm.fileExists(atPath: payload.path), "The simulator device is still there")
     }
 
     // MARK: - Temp Files Category (/tmp)

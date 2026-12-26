@@ -46,10 +46,10 @@ The table records the built-in defaults used when no connected value overrides t
 | `hoghunter.regimen.pressuredChunkPauseSeconds` | `10` | Regimen pause between chunks under pressure |
 | `hoghunter.regimen.expensiveTierFreeGb` | `40` | Free space below which the expensive tier opens |
 | `hoghunter.settingsRefreshMinutes` | `5` | How often the app re-reads Infisical |
-| `hoghunter.maintain.step.shutdown_simulators` | `true` | Maintain step toggle: Shut down Xcode Simulators |
+| `hoghunter.maintain.step.shutdown_simulators` | `false` | Maintain step toggle: Shut down Xcode Simulators |
 | `hoghunter.maintain.step.xcode_derived_data` | `true` | Maintain step toggle: Clear Xcode build cache |
 | `hoghunter.maintain.step.xcode_device_support` | `false` | Maintain step toggle: Clear old iPhone debug symbols |
-| `hoghunter.maintain.step.core_simulator_caches` | `true` | Maintain step toggle: Clear Simulator cache folders |
+| `hoghunter.maintain.step.core_simulator_caches` | `false` | Maintain step toggle: Clear Simulator cache folders (never clears; iOS simulator content is the owner's, HH-303) |
 | `hoghunter.maintain.step.cleanmymac_cli` | `false` | Kept so a saved value still reads.  The step never runs, because CleanMyMac can delete iOS simulators (HH-304) |
 | `hoghunter.maintain.step.coolify_remote` | `false` | Maintain step toggle: Remote server maintenance |
 | `hoghunter.maintain.step.janitor_worktree_retire` | `true` | Maintain step toggle: Retire old merged git worktrees |

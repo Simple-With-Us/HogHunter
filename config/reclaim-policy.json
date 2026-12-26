@@ -8,7 +8,7 @@
     "relax a tier without a measured reason."
   ],
   "version": "1.1.0",
-  "updated": "2026-12-16",
+  "updated": "2026-12-25",
   "replaces": {
     "cleanmymac": "Uninstalled 2026-09-30. A stale `brew list` entry survives (cleanmymac-cli) with no Cellar dir and `command -v` returns 1, so every cleanmymac call was a silent no-op. All callers now use hoghunter-clean. It was installed again later, and since 2026-12-25 nothing here runs it: it can delete iOS simulators (HH-304)."
   },
@@ -17,7 +17,8 @@
     "safe": "Every run, including the watch's cheap band.  A rule with maxFreeGb (xcode-scratch) also needs the disk at or under that line, enforced per rule in the code and read again from df before each delete.",
     "semi-safe": "Only --band=full, which the pressure triggers take on any hit: 25 GB free or less, a 15 GB drop in free space at any level, swap, or load.  A rule with maxFreeGb (temp-staged) also needs the disk at or under that line, enforced per rule in the code and read again from df before each delete.",
     "expensive": "Only --band=full while the disk is acute or critical (under 40 GB free).  Bulk deletes that are the biggest wins and the biggest I/O bursts.",
-    "ask-first": "Reported, never applied.  The stale-build-output and tmp-build-trees walks run on a scan and not on a clean run.  xcode-scratch rows that fail its positive identification are reported here too."
+    "ask-first": "Reported, never applied.  The stale-build-output and tmp-build-trees walks run on a scan and not on a clean run.  xcode-scratch rows that fail its positive identification are reported here too.",
+    "kept": "Named in the table and here, and nothing else.  A kept rule offers no candidate on any run and deletes nothing: the two simulator rules since the owner asked on Dec 25, 2026 that Hog Hunter stop deleting iOS simulators."
   },
   "bands": {
     "$comment": "OWNER RULING 2026-10-02 (Jay): pressure changes the SHAPE of the work (2-4 bounded chunks), never its SCOPE. The previous rule -- 'swap >= 90 OR load1 > 40 => do less' -- was a guard whose threshold sat INSIDE this host's normal operating band: load1 runs 15-30 here continuously from real fleet build work, so it was true almost always, and wedded to a near-permanent swap reading it meant cleaning almost never ran. A guard whose threshold equals the normal state is an outage, not a guard. Deleting caches never reduces swap, and that still holds -- but it constrains what fixes swap, NOT how much regenerable waste may be cleared.",
@@ -173,18 +174,18 @@
     },
     {
       "name": "simulator-runtimes",
-      "tier": "ask-first",
-      "op": "report",
-      "title": "iOS simulator runtimes",
-      "$rationale": "Report only since 2026-12-25 (HH-304).  The iOS 27.3 runtime was deleted while the Vacuum's CleanMyMac step ran, and the owner said never to delete an iOS simulator again.  A runtime is a download of 8 GB or more, and builds stop without it.  is_simulator refuses a device, a runtime or a runtime image at the delete, whichever rule names it.  An older runtime is still listed, so a person can remove it in Xcode.",
-      "neverTouches": "~/Library/Developer/CoreSimulator, its Caches excepted"
+      "tier": "kept",
+      "op": "keep",
+      "title": "iOS simulator runtimes (kept)",
+      "$rationale": "Offered until Dec 25, 2026 as the historically biggest win on this Mac (18.55 GB measured 2026-09-27).  The owner then asked that Hog Hunter stop deleting iOS simulators: a simulator, its runtimes and its caches are his to manage in Xcode.  The rule answers nothing, and all of ~/Library/Developer/CoreSimulator is in the engine's never-touch prefixes.",
+      "neverTouches": "~/Library/Developer/CoreSimulator"
     },
     {
       "name": "duplicate-sim-runtimes",
-      "tier": "ask-first",
-      "op": "report",
-      "title": "Duplicate simulator runtime images",
-      "$rationale": "Report only since 2026-12-25 (HH-304), for the same reason as simulator-runtimes; the code that asked simctl to delete an image is gone.  Disk images live in Apple's secure storage under /System/Library/AssetsV2, which simulator-runtimes never looks at.  Listed only when two or more Ready images share a runtime identifier and version, for a Disk Image with lastUsedAt null or older than the most recently used one that reports deletable true and is not the image `simctl runtime match list` chooses.  That chooser speaks for one Xcode, so with any other number of Xcodes nothing is listed.  It calls simctl only when CoreSimulatorService is already alive, because simulator-runtimes stays shut while the service runs and simctl starts it.",
+      "tier": "kept",
+      "op": "keep",
+      "title": "Duplicate simulator runtime images (kept)",
+      "$rationale": "Until Dec 25, 2026 this rule asked simctl to delete a second image of a runtime version at 25 GB free or less.  The owner then asked that Hog Hunter stop deleting iOS simulators, so the rule answers nothing and nothing in the engine calls simctl.",
       "skipWhenAny": [
         "CoreSimulatorService not already alive",
         "any device not Shutdown",
@@ -349,7 +350,7 @@
       "items": [
         "Google DriveFS local cache (content cache + Logs only under Application Support/Google/DriveFS; Resources are program files -- KEEP)",
         "Claude / Monet / Parall vm_bundles (claudevm.bundle, ~10 GB; only when pgrep -x Claude = 0 AND lsof bundle = 0)",
-        "iOS simulators: CoreSimulator devices, runtimes and runtime images (HH-304)",
+        "CoreSimulator/Devices (user simulator state)",
         "in-session ~/.grok/worktrees",
         "BotFleet update generations (non-newest)",
         "~/BotFleet-migration-backups",
@@ -373,6 +374,7 @@
     "neverOptimizeRam": "Purging resident pages into swapfiles converts RAM pressure into disk usage on the same APFS container -- the opposite of the goal. Measured +3.6 to +7.3 GB swap per run.",
     "neverEmptyTrash": "mavis-trash parks deleted files in ~/.Trash. Never empty it without asking.",
     "neverAppleDeleting": "$TMPDIR/Deleting-<UUID> with thousands of files fresh is ACTIVE Apple staging (stuck update, APFS snapshot, bsdtar extraction). Do not touch. Only an empty data/ subtree with no live children AND mtime > 7d is an orphan.",
-    "noTimeoutCommand": "macOS has no `timeout` (exit 127). Use run_in_background + job_output, or a Python subprocess timeout."
+    "noTimeoutCommand": "macOS has no `timeout` (exit 127). Use run_in_background + job_output, or a Python subprocess timeout.",
+    "neverDeleteSimulators": "iOS simulators are the owner's (Dec 25, 2026).  Devices, runtimes and caches under ~/Library/Developer/CoreSimulator are never deleted by any rule or step, and the Maintain step that shuts simulators down is off by default.  Manage them in Xcode."
   }
 }
