@@ -305,25 +305,64 @@ enum CompanionSnapshotBuilder {
     // MARK: - Top apps storage cache
     //
     // The Mac pane refreshes its App Storage list every five minutes via
-    // `StorageStore`.  The phone wants the same top-N snapshot.  Rather than
-    // running the scanner on every phone poll), we cache it here with the same
-    // 5-minute cadence.  The cache is read on the main actor (the snapshot
-    // builder is called from `HogStore.publishCompanion`, which is `@MainActor`)
-    // and written from the scanner's background queue.
+    // `StorageStore`.  The phone wants the same top-N snapshot, so we cache
+    // it here rather than run the scanner on every phone poll.  The cache is
+    // read on the main actor (the snapshot builder is called from
+    // `HogStore.publishCompanion`, which is `@MainActor`) and written from the
+    // scanner's background queue.
+    //
+    // The walk is expensive.  On a full Mac it holds about half a core for a
+    // minute or more and opens every folder under hundreds of apps (HH-305),
+    // so it runs only while a phone is reading the snapshot.  A fetch marks
+    // the list as wanted (`noteSnapshotServed`); nothing else starts a walk.
 
     private struct TopAppsCacheEntry {
+        /// When the walk started.  The next one is timed from here, so a slow
+        /// Mac does not get a second walk right on the heels of the first.
+        var startedAt: Date
+        /// When the walk finished and these rows were stored.  What the phone
+        /// reads as `topAppsScannedAt`.
         var at: Date
         var rows: [CompanionAppStorageRow]
         var categoryTotals: [CompanionStorageCategoryTotal]
     }
 
+    /// What a refresh request amounts to right now.
+    enum TopAppsDecision: Equatable {
+        /// The list is younger than `topAppsWalkInterval`; keep it.
+        case fresh
+        /// A walk is running.
+        case inFlight
+        /// No phone fetched the snapshot within `topAppsReaderWindow`.
+        case noReader
+        /// Start a walk.
+        case walk
+    }
+
     nonisolated(unsafe) private static var topAppsCache: TopAppsCacheEntry?
-    private static let topAppsLockInterval: TimeInterval = 5 * 60
+    /// When a phone last fetched the snapshot.  Written on the server queue and
+    /// read on the main actor, so it sits behind the lock the companion server
+    /// already uses for values two queues share.
+    private static let topAppsLastServed = CompanionLocked<Date?>(nil)
+    /// The shortest time from the start of one walk to the start of the next.
+    /// The old five-minute timer worked out to about this, once the walk's own
+    /// duration was counted.
+    private static let topAppsWalkInterval: TimeInterval = 10 * 60
+    /// A phone fetches every second or two while it is open.  This long after
+    /// its last fetch it counts as closed, and the five-minute timer in
+    /// `HogStore` stops asking for the list.
+    private static let topAppsReaderWindow: TimeInterval = 2 * 60
     /// Enough rows for the phone's All/Running browser to be useful; the
     /// Storage pane on the Mac keeps the full list.
     private static let topAppsLimit = 40
     private static let topAppsQueue = DispatchQueue(label: "hoghunter.companion.topapps", qos: .utility)
-    private static var topAppsScanInFlight = false
+    nonisolated(unsafe) private static var topAppsScanInFlight = false
+    /// What a refresh walks.  Tests replace it; nothing else does.
+    nonisolated(unsafe) static var topAppsWalker: @Sendable (_ runningBundleIds: Set<String>) -> [StorageUsage] = Self.walkInstalledApps
+
+    private static func walkInstalledApps(_ runningBundleIds: Set<String>) -> [StorageUsage] {
+        StorageScanner().installedApps(runningBundleIds: runningBundleIds)
+    }
 
     /// Returns the cached top-app rows without scanning.  The phone poll
     /// reads this on every request, so it has to be free.
@@ -350,22 +389,58 @@ enum CompanionSnapshotBuilder {
         }
     }
 
-    /// Kicks off a `StorageScanner` walk on a utility queue if the cache is
-    /// stale or empty.  Subsequent calls return the cached rows immediately
-    /// and re-schedule a refresh in the background.  Safe to call on the
-    /// main actor; the heavy work happens off-thread.
-    static func refreshTopApps(runningBundleIds: @escaping () -> Set<String>) {
-        let now = Date()
-        if let cache = topAppsCache, now.timeIntervalSince(cache.at) < topAppsLockInterval {
-            return
+    /// A phone fetched the snapshot and got a 200, with any credential.
+    /// Called on the server queue.  Until this has been called within
+    /// `topAppsReaderWindow`, `refreshTopApps` starts nothing.
+    static func noteSnapshotServed(now: Date = Date()) {
+        topAppsLastServed.value = now
+    }
+
+    /// Whether `refreshTopApps` would start a walk right now, so a caller can
+    /// skip the work of gathering what a walk needs.
+    static func topAppsWantsWalk(now: Date = Date()) -> Bool {
+        topAppsDecision(
+            cacheStartedAt: topAppsCache?.startedAt,
+            inFlight: topAppsScanInFlight,
+            lastServedAt: topAppsLastServed.value,
+            now: now
+        ) == .walk
+    }
+
+    /// Whether a walk should start: the list is older than `topAppsWalkInterval`
+    /// or was never made, none is running, and a phone fetched the snapshot
+    /// recently enough to still be looking.
+    static func topAppsDecision(cacheStartedAt: Date?, inFlight: Bool, lastServedAt: Date?, now: Date) -> TopAppsDecision {
+        if let cacheStartedAt, now.timeIntervalSince(cacheStartedAt) < topAppsWalkInterval {
+            return .fresh
         }
-        if topAppsScanInFlight { return }
+        if inFlight { return .inFlight }
+        guard let lastServedAt, now.timeIntervalSince(lastServedAt) < topAppsReaderWindow else {
+            return .noReader
+        }
+        return .walk
+    }
+
+    /// Starts one `StorageScanner` walk on a utility queue when
+    /// `topAppsDecision` says `.walk`; any other answer returns at once and
+    /// leaves the cached rows alone.  `runningBundleIds` is evaluated only
+    /// when a walk starts, and on the caller's thread: the running-app table
+    /// belongs to the main actor, and the walk must not read it from its own
+    /// queue.  The heavy work happens off-thread.
+    static func refreshTopApps(runningBundleIds: @autoclosure @escaping () -> Set<String>, now: Date = Date()) {
+        guard topAppsDecision(
+            cacheStartedAt: topAppsCache?.startedAt,
+            inFlight: topAppsScanInFlight,
+            lastServedAt: topAppsLastServed.value,
+            now: now
+        ) == .walk else { return }
         topAppsScanInFlight = true
+        let startedAt = now
+        let running = runningBundleIds()
         let limit = topAppsLimit
+        let walker = topAppsWalker
         topAppsQueue.async {
-            let scanner = StorageScanner()
-            let apps = scanner.installedApps(runningBundleIds: runningBundleIds())
-            let ordered = apps.sorted { $0.totalBytes > $1.totalBytes }
+            let ordered = walker(running).sorted { $0.totalBytes > $1.totalBytes }
             let totals = categoryTotals(from: ordered)
             let top = ordered
                 .prefix(limit)
@@ -386,17 +461,23 @@ enum CompanionSnapshotBuilder {
                     )
                 }
             DispatchQueue.main.async {
-                topAppsCache = TopAppsCacheEntry(at: Date(), rows: Array(top), categoryTotals: totals)
+                topAppsCache = TopAppsCacheEntry(startedAt: startedAt, at: Date(), rows: Array(top), categoryTotals: totals)
                 topAppsScanInFlight = false
             }
         }
     }
 
-    /// Drops the in-memory top-app cache.  The next call to
-    /// `refreshTopApps(runningBundleIds:)` will rescan from scratch.
-    /// Exposed for tests and for the host's manual "Refresh" gesture so a
-    /// user-initiated pull is not gated by the 5-minute cooldown.
+    /// Drops the in-memory top-app cache.  The next snapshot a phone fetches
+    /// starts a new walk; until then the list stays empty.
     static func invalidateTopAppsCache() {
         topAppsCache = nil
+    }
+
+    /// For tests: no list, no reader, nothing in flight, and the real walker.
+    static func resetTopAppsForTesting() {
+        invalidateTopAppsCache()
+        topAppsLastServed.value = nil
+        topAppsScanInFlight = false
+        topAppsWalker = Self.walkInstalledApps
     }
 }
