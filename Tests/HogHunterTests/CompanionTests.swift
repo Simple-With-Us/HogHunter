@@ -694,7 +694,7 @@ final class CompanionAppStorageTests: XCTestCase {
         let decide = CompanionSnapshotBuilder.topAppsDecision
         let t0 = Date(timeIntervalSince1970: 1_800_000_000)
         // No list and no fetch: nothing starts.
-        XCTAssertEqual(decide(t0, false, nil, t0), .noReader)
+        XCTAssertEqual(decide(nil, false, nil, t0), .noReader)
         // A fetch with no list starts the first walk.
         XCTAssertEqual(decide(nil, false, t0.addingTimeInterval(30), t0.addingTimeInterval(30)), .walk)
         // A list younger than ten minutes is kept, even for a phone that is reading.
