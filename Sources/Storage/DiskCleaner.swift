@@ -1896,7 +1896,6 @@ final class DiskCleaner: @unchecked Sendable {
             ("Xcode DerivedData", "Library/Developer/Xcode/DerivedData", "Intermediate build files and indexing data"),
             ("Xcode Archives", "Library/Developer/Xcode/Archives", "Old build archives and dSYMs"),
             ("Xcode iOS DeviceSupport", "Library/Developer/Xcode/iOS DeviceSupport", "Symbols from connected physical iOS devices"),
-            ("Xcode CoreSimulator Caches", "Library/Developer/CoreSimulator/Caches", "Simulator runtime caches and temporary files"),
             ("Homebrew Cache", "Library/Caches/Homebrew", "Downloaded Homebrew bottles and tarballs"),
             ("npm Cache", ".npm/_cacache", "Node.js npm package download cache"),
             ("Yarn Cache", "Library/Caches/Yarn", "Yarn package cache"),
@@ -1939,73 +1938,6 @@ final class DiskCleaner: @unchecked Sendable {
 
         items.append(contentsOf: scanHogHunterDebugBuilds())
         items.append(contentsOf: scanOffHomeDerivedData())
-
-        if !scanShouldStop() {
-            // iOS Simulator Devices — installed simulators + runtimes.  Opt-in only:
-            // other users may actively develop for iOS, and an auto-clean would force
-            // a full re-download of every runtime on next boot.
-            // By default, one primary iOS 27 simulator is preserved so BitRig and test
-            // suites can run simulators without a forced re-download, with a separate option
-            // to clean that primary iOS 27 simulator as well.
-            let simDevicesURL = userHomeURL.appendingPathComponent("Library/Developer/CoreSimulator/Devices", isDirectory: true)
-            var isDir: ObjCBool = false
-            if scanFileExists(atPath: simDevicesURL.path, isDirectory: &isDir), isDir.boolValue {
-                let deviceMetas = scanSimulatorDevices(at: simDevicesURL)
-                let primary = primaryIOS27Simulator(in: deviceMetas)
-
-                if let primary = primary {
-                    let otherDevices = deviceMetas.filter { $0.url.path != primary.url.path }
-                    let otherBytes = otherDevices.reduce(0) { $0 + $1.bytes }
-                    let otherCount = otherDevices.reduce(0) { $0 + $1.fileCount }
-
-                    if otherBytes > 0 || !otherDevices.isEmpty {
-                        items.append(CleanItem(
-                            category: .developer,
-                            title: "iOS Simulator Devices (Except Default iOS 27)",
-                            subtitle: "~/Library/Developer/CoreSimulator/Devices",
-                            url: simDevicesURL,
-                            bytes: otherBytes,
-                            fileCount: otherCount,
-                            isApproximate: otherDevices.contains { $0.isApproximate },
-                            lastModified: otherDevices.contains { $0.isApproximate } ? nil : otherDevices.compactMap(\.lastUsedAt).max(),
-                            isSelected: false,
-                            detail: "Installed iOS simulator devices except the primary iOS 27 simulator (\(primary.name)), which is preserved by default for BitRig and testing.\u{00a0} Xcode re-downloads runtimes on demand."
-                        ))
-                    }
-
-                    if primary.bytes > 0 {
-                        items.append(CleanItem(
-                            category: .developer,
-                            title: "iOS 27 Simulator Device (Primary: \(primary.name))",
-                            subtitle: "~/Library/Developer/CoreSimulator/Devices/\(primary.udid)",
-                            url: primary.url,
-                            bytes: primary.bytes,
-                            fileCount: primary.fileCount,
-                            isApproximate: primary.isApproximate,
-                            lastModified: primary.isApproximate ? nil : primary.lastUsedAt,
-                            isSelected: false,
-                            detail: "The primary iOS 27 simulator (\(primary.name)), preserved by default so BitRig and local test lanes can run without re-downloading.\u{00a0} Select this option to clean it also."
-                        ))
-                    }
-                } else {
-                    let stats = directoryStats(at: simDevicesURL)
-                    if stats.bytes > 0 {
-                        items.append(CleanItem(
-                            category: .developer,
-                            title: "iOS Simulator Devices",
-                            subtitle: "~/Library/Developer/CoreSimulator/Devices",
-                            url: simDevicesURL,
-                            bytes: stats.bytes,
-                            fileCount: stats.fileCount,
-                            isApproximate: stats.isApproximate,
-                            lastModified: stats.lastModified,
-                            isSelected: false,
-                            detail: "All installed iOS simulator devices.\u{00A0} Removing them deletes every simulator; Xcode re-downloads runtimes on demand."
-                        ))
-                    }
-                }
-            }
-        }
 
         if !scanShouldStop() {
             // Xcode Connected-Device Support — symbols pulled down when an iOS
@@ -3082,47 +3014,6 @@ final class DiskCleaner: @unchecked Sendable {
                     } else {
                         errors.append("Safety check failed for path: \(item.url.path) (symlink target has no removable contents: every child was skipped or already gone)")
                     }
-                } else if item.url.standardizedFileURL.path == userHomeURL.appendingPathComponent("Library/Developer/CoreSimulator/Devices", isDirectory: true).standardizedFileURL.path {
-                    // Aggregate simulator devices item: trash child devices individually so the primary iOS 27
-                    // simulator is preserved unless explicitly selected as its own item in activeItems.
-                    let simDevicesURL = item.url
-                    // Preservation depends on a complete identity inventory, not complete sizes.
-                    // A large primary's partial size must not block cleaning other devices.
-                    let deviceMetas = scanSimulatorDevices(at: simDevicesURL, measureSizes: false)
-                    guard !deviceMetas.isEmpty else {
-                        errors.append("Simulator device inventory is incomplete; no devices were removed")
-                        continue
-                    }
-                    let primary = primaryIOS27Simulator(in: deviceMetas)
-                    let primaryPath = primary?.url.standardizedFileURL.path
-                    let primaryAlsoSelected = primaryPath != nil && activeItems.contains { $0.url.standardizedFileURL.path == primaryPath }
-
-                    var simulatorChildrenMoved = 0
-                    var simulatorBytesMoved: UInt64 = 0
-                    if let children = try? fileManager.contentsOfDirectory(at: simDevicesURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
-                        for child in children {
-                            let childPath = child.standardizedFileURL.path
-                            if child.lastPathComponent == "device_set.plist" && !primaryAlsoSelected {
-                                continue
-                            }
-                            if childPath == primaryPath {
-                                continue
-                            }
-                            if isSafeToDelete(url: child, category: item.category) {
-                                let estimatedBytes = estimatedBytesForMovingEntry(at: child)
-                                do {
-                                    try moveToTrash(child)
-                                    simulatorChildrenMoved += 1
-                                    simulatorBytesMoved &+= estimatedBytes
-                                } catch { errors.append("A simulator device could not be moved to Trash") }
-                            }
-                        }
-                    }
-                    if simulatorChildrenMoved > 0 {
-                        reclaimed &+= simulatorBytesMoved
-                        removedCount += 1
-                        noteSuccess(item)
-                    }
                 } else {
                     // Safe removal: move to macOS Trash
                     try moveToTrash(item.url)
@@ -3225,8 +3116,6 @@ final class DiskCleaner: @unchecked Sendable {
                 home + "/Library/Developer/Xcode/DerivedData",
                 home + "/Library/Developer/Xcode/Archives",
                 home + "/Library/Developer/Xcode/iOS DeviceSupport",
-                home + "/Library/Developer/CoreSimulator/Caches",
-                home + "/Library/Developer/CoreSimulator/Devices",
                 home + "/Library/Developer/CoreDevice",
                 home + "/Library/Caches/Homebrew",
                 home + "/.npm/_cacache",
@@ -3410,101 +3299,6 @@ final class DiskCleaner: @unchecked Sendable {
             add(values)
         }
         return partial()
-    }
-
-    // MARK: - Simulator Device Inspection
-
-    struct SimulatorDeviceInfo: Sendable {
-        let url: URL
-        let udid: String
-        let name: String
-        let runtime: String
-        let lastUsedAt: Date?
-        let isIOS27: Bool
-        let bytes: UInt64
-        let fileCount: Int
-        var isApproximate: Bool = false
-    }
-
-    /// Scans individual simulator devices inside `CoreSimulator/Devices`.
-    func scanSimulatorDevices(at devicesURL: URL, measureSizes: Bool = true) -> [SimulatorDeviceInfo] {
-        guard let contents = try? scanContentsOfDirectory(
-            at: devicesURL,
-            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles], requireComplete: true
-        ) else {
-            return []
-        }
-        var devices: [SimulatorDeviceInfo] = []
-        for item in contents {
-            if scanShouldStop() { markScanIncomplete(); return [] }
-            var isDir: ObjCBool = false
-            guard scanFileExists(atPath: item.path, isDirectory: &isDir), isDir.boolValue else { continue }
-            let plistURL = item.appendingPathComponent("device.plist")
-            guard scanFileExists(atPath: plistURL.path) else { markScanIncomplete(); return [] }
-
-            var name = item.lastPathComponent
-            var runtime = ""
-            var lastUsedAt: Date?
-            var udid = item.lastPathComponent
-
-            guard let data = try? Data(contentsOf: plistURL),
-                  let plist = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
-                  let parsedRuntime = plist["runtime"] as? String, !parsedRuntime.isEmpty else {
-                markScanIncomplete()
-                return []
-            }
-            do {
-                if let parsedName = plist["name"] as? String, !parsedName.isEmpty {
-                    name = parsedName
-                }
-                runtime = parsedRuntime
-                if let parsedUDID = plist["UDID"] as? String, !parsedUDID.isEmpty {
-                    udid = parsedUDID
-                }
-                if let parsedLastUsed = plist["lastUsedAt"] as? Date {
-                    lastUsedAt = parsedLastUsed
-                }
-            }
-
-            if lastUsedAt == nil {
-                if let values = try? item.resourceValues(forKeys: [.contentModificationDateKey]),
-                   let mod = values.contentModificationDate {
-                    lastUsedAt = mod
-                }
-            }
-
-            let isIOS27 = runtime.localizedCaseInsensitiveContains("iOS-27") ||
-                          runtime.localizedCaseInsensitiveContains("iOS 27") ||
-                          runtime.localizedCaseInsensitiveContains("iOS.27")
-            let stats = measureSizes ? directoryStats(at: item)
-                : DirectoryStats(bytes: 0, fileCount: 0, lastModified: nil)
-            devices.append(SimulatorDeviceInfo(
-                url: item,
-                udid: udid,
-                name: name,
-                runtime: runtime,
-                lastUsedAt: lastUsedAt,
-                isIOS27: isIOS27,
-                bytes: stats.bytes,
-                fileCount: stats.fileCount,
-                isApproximate: stats.isApproximate
-            ))
-        }
-        return devices
-    }
-
-    /// Finds the primary iOS 27 simulator device to preserve (most recently active).
-    func primaryIOS27Simulator(in devices: [SimulatorDeviceInfo]) -> SimulatorDeviceInfo? {
-        let ios27Devices = devices.filter(\.isIOS27).sorted { lhs, rhs in
-            if let lDate = lhs.lastUsedAt, let rDate = rhs.lastUsedAt {
-                return lDate > rDate
-            }
-            if lhs.lastUsedAt != nil { return true }
-            if rhs.lastUsedAt != nil { return false }
-            return lhs.name < rhs.name
-        }
-        return ios27Devices.first
     }
 
     // MARK: - Internal Helpers

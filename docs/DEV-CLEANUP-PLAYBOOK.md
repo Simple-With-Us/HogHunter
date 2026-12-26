@@ -52,13 +52,13 @@ What to expect.  On the 2026-10-08 doctor report (270 checkouts), a read-only re
 
 Automatic mode never removes a lane that is dirty, open, fresh, beyond its merged PR, or unknown, and never touches anything in Mode 3.
 
-### The Pressure Rule For Duplicate Runtimes
+### The Simulator Rules Are Kept
 
-`duplicate-sim-runtimes` runs only at 25 GB free or less, whatever triggered the run.  `--band=full` alone is not enough, because the pressure triggers also fire on a 15 GB drop in free space, on swap and on load at any free level.  The line is enforced per rule: a clean run above it does not scan for it, its candidates are left out, and each delete reads df again first.  A df that fails counts as above the line.  Other semi-safe rules, such as `snapshots`, keep the schedule they had.
+**Update, Dec 25 (HH-303).**  The owner asked that Hog Hunter stop deleting iOS simulators.  `simulator-runtimes` and `duplicate-sim-runtimes` stay in the rule table and in `config/reclaim-policy.json` as `kept`: each answers nothing on any run, nothing in the engine calls simctl, and all of `~/Library/Developer/CoreSimulator` (devices, runtimes, caches) is a never-touch prefix.  Until that day `duplicate-sim-runtimes` deleted a second Ready image of one runtime and version at 25 GB free or less, and `simulator-runtimes` offered older runtime bundles; `docs/rollouts/2026-11-04-internal-disk-rules.md` records how they worked.
 
 | What | Rule | Gate |
 |---|---|---|
-| A duplicate simulator runtime image | `duplicate-sim-runtimes`, deleted with `xcrun simctl runtime delete <id>`, never a directory delete | Two or more Ready images of one runtime and version.  Only a Disk Image, never the image `simctl runtime match list` chooses, never an image used more recently than the rest, only one reported `deletable`.  Skipped unless exactly one Xcode is installed, while any device is not Shutdown, or while xcodebuild, Simulator or Bitrig runs.  Asks simctl only when CoreSimulatorService is already alive, so it never closes `simulator-runtimes`.  Output that does not read true gives no candidate, and an absent `lastUsedAt` is that |
+| A simulator, its runtimes or its caches | `simulator-runtimes`, `duplicate-sim-runtimes`: kept, never offered | None needed.  Nothing is offered, so nothing needs a gate.  Manage simulators in Xcode |
 
 
 ### Disk Upkeep (HH-219)
@@ -99,7 +99,9 @@ These steps came from the retired disk janitor.  They run on the Vacuum's `full`
 | `npm_cache` | `npm cache clean --force`, then `~/.npm/_npx` unless a running process names that folder | No npm install running, build gate.  No 90-minute idle gate | On |
 | `pnpm_store`, `yarn_cache` | `pnpm store prune`, `yarn cache clean` | No install running, build gate.  No node fan-out gate | On |
 | `brew_cleanup` | `brew cleanup --prune=all` | No brew or node-gyp process | On |
-| `core_simulator_caches`, `pm2_logs`, `vitest_temp_dbs`, `spotlight_journals`, `codex_archived_sessions`, `grok_sessions`, `antigravity_brain`, `coolify_remote` | Unchanged from the janitor | Not reviewed against these rules.  `pm2_logs` truncates to empty, not to 16 MiB | On |
+| `core_simulator_caches` | Nothing.  It reports that iOS simulator content is never deleted (HH-303); until Dec 25, 2026 it emptied `~/Library/Developer/CoreSimulator/Caches` | None needed | Off (owner, Dec 25, 2026) |
+| `shutdown_simulators` | Shuts down booted Xcode Simulators when no build, test or Simulator.app runs, keeping one for Bitrig | xcodebuild, xctest and Simulator.app gates | Off (owner, Dec 25, 2026) |
+| `pm2_logs`, `vitest_temp_dbs`, `spotlight_journals`, `codex_archived_sessions`, `grok_sessions`, `antigravity_brain`, `coolify_remote` | Unchanged from the janitor | Not reviewed against these rules.  `pm2_logs` truncates to empty, not to 16 MiB | On |
 
 ## Mode 2: Manual On-Demand
 
@@ -121,7 +123,7 @@ Opt-in, manual, and never scheduled.  It is reachable only after an acknowledgem
 | Item | Action | Regenerates by | Time to regenerate |
 |---|---|---|---|
 | Docker or OrbStack | The engine's own prune (`docker system prune`, `docker builder prune`).  Volumes need a separate tick and a second prompt.  Never delete the engine's data folder | Pulling images, rebuilding | Network and image count decide; slowest row |
-| Old simulator runtimes | Runtime bundles unused 24 hours (`simulator-runtimes` rule).  Never `CoreSimulator/Devices` | Download from Xcode | A large download.  18.55 GB measured on 2026-09-27 (`config/reclaim-policy.json`) |
+| Old simulator runtimes | Kept (HH-303, Dec 25, 2026): the `simulator-runtimes` rule offers nothing, and nothing under `~/Library/Developer/CoreSimulator` is ever deleted  | Manage runtimes in Xcode | Not applicable: no download is forced |
 | `node_modules` and build output in stale lanes | The Mode 1 folder list, in lanes idle 30 days or more (proposed), including lanes whose PR is open or unknown.  Only these folders, never the lane | Install and build in that lane | Next install or build |
 | Homebrew cache | `brew cleanup -s` | Re-download on next install | Per formula |
 | pnpm store | `pnpm store prune` | Re-download on next install | Per project |
@@ -131,7 +133,7 @@ Opt-in, manual, and never scheduled.  It is reachable only after an acknowledgem
 **Safety checks.**  The Rules For Every Mode apply unchanged, plus these.
 
 - Prefer Apple's or the tool's own command over deleting folders.  Every row prints its exact command before it runs, and a dry run prints the same lines.
-- Unknown facts still mean skip.  Runtime rows skip while xcodebuild, Simulator, or CoreSimulatorService runs.  `duplicate-sim-runtimes` is the exception on the last name: asking simctl anything starts CoreSimulatorService, so it asks whether a device is booted instead.  Docker rows skip when the engine does not answer.
+- Unknown facts still mean skip.  Runtime rows skip while xcodebuild, Simulator, or CoreSimulatorService runs.  `simulator-runtimes` and `duplicate-sim-runtimes` are kept and offer nothing (HH-303), so no simulator rule asks simctl.  Docker rows skip when the engine does not answer.
 - Stale-lane rows repeat the Mode 1 live checks except the merged-PR test: the target is a regenerable folder inside the lane, not a symlink, with a clean tracked tree, no process cwd, no keep marker, and no file written in the last 24 hours.  The lane itself is never removed.
 - A second prompt for anything that holds data rather than cache: Docker volumes, Xcode Archives.
 - A failed step is reported and not retried in the same run.
@@ -156,7 +158,7 @@ Today the Python half writes `lane-actions.jsonl` in its data folder, rotated at
 | `CleanTier.extreme` | Today's deep tier (orphans, AI artifacts, large files).  The developer tier is separate and does not widen it |
 | `CleanRegimen`, `CleanRegimenRunner`, `CleanPressure` | Wired by HH-183 (`HogStore.start()` starts `CleanRegimenRunner.shared`), off until the owner turns it on in the storage panel.  Mode 1 only, `.standard` only (the runner already passes it).  `schedulableRules` is the names a stored regimen may keep, and only those a cleaner category answers to do anything.  Engine-only rules stay out of it |
 | Robotic Vacuum (`scripts/vacuum/`, 20 steps) | A five-minute tick.  The lane steps (`janitor_worktree_retire`, `pressure_apps_deps`) and `hoghunter_reclaim` are Mode 1.  The older steps meet only the gates listed under `The Vacuum's Older Steps` |
-| `scripts/hoghunter-clean` tiers | safe maps to Mode 1 on every run.  semi-safe needs `--band=full`, and `duplicate-sim-runtimes` also needs 25 GB free or less.  expensive needs `--band=full` under 40 GB free, and runs unattended there; the Mode 3 rows are a separate manual surface that has not been built.  ask-first stays report-only |
+| `scripts/hoghunter-clean` tiers | safe maps to Mode 1 on every run.  semi-safe needs `--band=full`; `simulator-runtimes` and `duplicate-sim-runtimes` are kept, answer nothing and delete nothing on any band (HH-303).  expensive needs `--band=full` under 40 GB free, and runs unattended there; the Mode 3 rows are a separate manual surface that has not been built.  ask-first stays report-only |
 | `scripts/clean.sh` | Shell twin of `DiskCleaner`, with `--tier` and `--confirm-extreme` |
 
 ## What The 2026-10-07 Fleet Cleanup Did And Deliberately Avoided
@@ -185,7 +187,7 @@ The Swift developer tier comes after two open pull requests are resolved, to avo
 
 - A path under `~/apps/lanes` is refused in every `CleanCategory`.
 - The BotFleet carve-out is the only allowed child of `~/apps`.
-- `CoreSimulator/Devices` is refused in every category, including after #81.
+- All of `~/Library/Developer/CoreSimulator` (devices, runtimes, caches) is refused in every category, and the Disk Cleaner offers no simulator row (HH-303, Dec 25, 2026).  Before that day only `CoreSimulator/Devices` was refused.
 - Archives and DeviceSupport are refused under `.standard`.
 - The developer tier is absent from `CleanTier` use in `CompanionServer` and `CleanRegimenRunner` (a source scan or a type-level check).
 - Developer scan and clean do nothing until the acknowledgement is set.

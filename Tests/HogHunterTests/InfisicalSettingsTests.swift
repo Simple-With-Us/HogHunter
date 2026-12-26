@@ -556,10 +556,10 @@ final class InfisicalSettingsTests: XCTestCase {
 
     @MainActor
     func testMaintainKeysAndDefaults() {
-        XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainStepShutdownSimulators], "true")
+        XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainStepShutdownSimulators], "false")
         XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainStepXcodeDerivedData], "true")
         XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainStepXcodeDeviceSupport], "false")
-        XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainStepCoreSimulatorCaches], "true")
+        XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainStepCoreSimulatorCaches], "false")
         XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainStepCleanmymacCli], "false")
         XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainStepCoolifyRemote], "false")
         XCTAssertEqual(InfisicalDefaults.values[InfisicalKey.maintainStepJanitorWorktreeRetire], "true")
