@@ -73,7 +73,7 @@ export function makePlan({sourceHead, evidence, sparkleFloor, existingPlan = nul
 
 export function isReleasePath(path) {
   if (/^scripts\/ios-fleet\/(test-[^/]+|README\.md)$/.test(path)) return false;
-  return /^(ios\/|Sources\/|Assets\.xcassets(?:\/|$)|macos\/|project\.yml$|HogHunter\.entitlements$|scripts\/(?:mac-release-build\.sh|make_appcast\.sh|build-run-stamp\.sh|install\.sh|release-build-policy\.mjs|release-inventory\.mjs|infisical-fetch\.mjs|ios-[^/]+\.sh)$|scripts\/ios-fleet\/|\.github\/workflows\/(?:mac-release|ios-testflight)\.yml$|\.github\/actions\/infisical-secrets\/)/.test(path);
+  return /^(ios\/|Sources\/|CloudWidgets\/|Assets\.xcassets(?:\/|$)|macos\/|project\.yml$|HogHunter\.entitlements$|scripts\/(?:mac-release-build\.sh|make_appcast\.sh|build-run-stamp\.sh|install\.sh|release-build-policy\.mjs|release-inventory\.mjs|infisical-fetch\.mjs|ios-[^/]+\.sh)$|scripts\/ios-fleet\/|\.github\/workflows\/(?:mac-release|ios-testflight)\.yml$|\.github\/actions\/infisical-secrets\/)/.test(path);
 }
 
 export function selectPlan({plan, requestedHead, sparkleFloor, isAncestor, changedPaths = []}) {

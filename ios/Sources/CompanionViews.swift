@@ -216,7 +216,6 @@ struct StatusChip: View {
 
 struct CompanionRootView: View {
     @Bindable var model: CompanionModel
-    @State private var showingCloudResources = false
     @State private var cloudConsumer = UUID()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -226,19 +225,18 @@ struct CompanionRootView: View {
             content
                 .navigationTitle("Hog Hunter")
                 .navigationBarTitleDisplayMode(.inline)
-                .navigationDestination(isPresented: $showingCloudResources) {
+                .navigationDestination(isPresented: $model.showingCloudResources) {
                     CloudResourceList(store: .shared).navigationTitle("Cloud Resources")
                 }
-                .onOpenURL { url in
-                    if url == CloudWidgetCache.link { showingCloudResources = true }
-                }
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button { showingCloudResources = true } label: {
-                            Label("Cloud Resources", systemImage: "server.rack")
-                                .labelStyle(.iconOnly)
+                    if !model.isDemoMode {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button { model.showingCloudResources = true } label: {
+                                Label("Cloud Resources", systemImage: "server.rack")
+                                    .labelStyle(.iconOnly)
+                            }
+                            .accessibilityLabel("Cloud Resources")
                         }
-                        .accessibilityLabel("Cloud Resources")
                     }
                     ToolbarItem(placement: .topBarLeading) {
                         Menu {

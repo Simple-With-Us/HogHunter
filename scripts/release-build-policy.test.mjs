@@ -63,6 +63,7 @@ test('the Mac publisher is triggered for iOS-only changes and ships a unique fix
   assert.ok(ios.includes('ref: ${{ needs.plan-build.outputs.source_head }}'));
   assert.ok(ios.includes('mode=--preview-plan'));
   assert.equal(isReleasePath('ios/Sources/App.swift'), true);
+  assert.equal(isReleasePath('CloudWidgets/CloudResourceWidgets.swift'), true);
   assert.equal(isReleasePath('scripts/ios-fleet/ship-testflight.sh'), true);
   assert.equal(isReleasePath('scripts/ios-fleet/test-next-shared-build.sh'), false);
   assert.equal(isReleasePath('docs/rollouts/update.md'), false);

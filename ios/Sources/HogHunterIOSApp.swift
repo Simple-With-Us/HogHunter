@@ -18,6 +18,10 @@ struct HogHunterIOSApp: App {
                     // A link may show the confirmation or switch tabs.  It
                     // never calls triggerRemoteClean.  Only the Run Safe
                     // Clean button does.
+                    if url == CloudWidgetCache.link {
+                        if !model.isDemoMode { model.showingCloudResources = true }
+                        return
+                    }
                     switch CompanionDeepLink.classify(url) {
                     case .confirmClean:
                         model.requestCleanDialog()

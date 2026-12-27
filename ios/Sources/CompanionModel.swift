@@ -215,6 +215,8 @@ final class CompanionModel {
     var isApplyingCleanSettings: Bool { cleanSettingsInFlight > 0 }
     var statusLine = "Looking for Hog Hunter on this Wi-Fi."
     var isDemoMode = false
+    /// Set by the toolbar button and the Cloud Resources widget link.
+    var showingCloudResources = false
 
     var isRemoteSheetPresented = false
     var showForgetConfirm = false
