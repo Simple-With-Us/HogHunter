@@ -7,6 +7,28 @@ import SwiftUI
  *  miss shows WHICH layer failed. Inert without the flag. */
 class HogHunterAppDelegate: NSObject, NSApplicationDelegate {
     private var screenshotWindow: NSWindow?
+    private var cloudResourcesWindow: NSWindow?
+
+    @MainActor
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard ApplicationRunMode.current.allowsLiveProbes, urls.contains(CloudWidgetCache.link) else { return }
+        let window: NSWindow
+        if let existing = cloudResourcesWindow {
+            window = existing
+        } else {
+            window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 550),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.title = "Cloud Resources"
+            window.contentViewController = NSHostingController(rootView: CloudResourceList(store: .shared))
+            window.center()
+            AppActivationManager.shared.registerWindow(window, role: .auxiliary)
+            cloudResourcesWindow = window
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        AppActivationManager.shared.updatePolicy()
+    }
 
     /// One app, one menu bar item, one set of timers.
     ///

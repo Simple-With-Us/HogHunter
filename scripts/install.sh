@@ -447,6 +447,12 @@ sign_developer_id_nested() {
     perl -e 'alarm 20; exec @ARGV or exit 1' codesign --force --options runtime --timestamp \
       --sign "$SIGNING_IDENTITY" "$fw" || return 1
   done
+  local widget="$APP_PATH/Contents/PlugIns/HogHunterMacWidgets.appex"
+  if [[ -d "$widget" ]]; then
+    perl -e 'alarm 20; exec @ARGV or exit 1' codesign --force --options runtime --timestamp \
+      --entitlements "$REPO_ROOT/macos/Widgets/CloudWidgets.entitlements" \
+      --sign "$SIGNING_IDENTITY" "$widget" || return 1
+  fi
   perl -e 'alarm 20; exec @ARGV or exit 1' codesign --force --options runtime --timestamp \
     --entitlements "$ENTITLEMENTS_FILE" \
     --sign "$SIGNING_IDENTITY" "$APP_PATH" || return 1

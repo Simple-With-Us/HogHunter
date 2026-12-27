@@ -44,6 +44,7 @@ INFO_PLIST="$APP_CONTENTS/Info.plist"
 ZIP_FILE="$DIST_DIR/HogHunter.zip"
 DMG_FILE="$DIST_DIR/HogHunter.dmg"
 ENTITLEMENTS="$ROOT_DIR/HogHunter.entitlements"
+WIDGET_ENTITLEMENTS="$ROOT_DIR/macos/Widgets/CloudWidgets.entitlements"
 
 # --- Auto-update (Sparkle 2) -------------------------------------------------
 SPARKLE_FEED_URL_DEFAULT="https://github.com/Simple-With-Us/HogHunter/releases/latest/download/appcast.xml"
@@ -198,6 +199,11 @@ sign_with_identity() {
   done < <(framework_helper_paths)
   while IFS= read -r target; do
     [[ -n "$target" ]] || continue
+    if [[ "$target" == "$APP_CONTENTS/PlugIns/HogHunterMacWidgets.appex" ]]; then
+      codesign_bounded --force ${sign_opts[@]+"${sign_opts[@]}"} \
+        --entitlements "$WIDGET_ENTITLEMENTS" --sign "$identity" "$target" || return 1
+      continue
+    fi
     codesign_bounded --force ${sign_opts[@]+"${sign_opts[@]}"} --sign "$identity" "$target" && continue
     status=$?
     [[ "$status" != "$WATCHDOG_STATUS" ]] || return 1
@@ -238,6 +244,10 @@ build_and_stage() {
   echo "architectures: $archs"
   [[ "$archs" == arm64 ]] || { echo "error: expected arm64-only Mac release, got: $archs" >&2; exit 1; }
   assert_sparkle_embedded
+  [[ -x "$APP_CONTENTS/PlugIns/HogHunterMacWidgets.appex/Contents/MacOS/HogHunterMacWidgets" ]] || {
+    echo "error: Mac cloud widget extension was not embedded." >&2
+    exit 1
+  }
   write_versions
   write_sparkle_plist_entries
 }

@@ -1,19 +1,19 @@
 import Foundation
 
-struct WindowsResourceSnapshot: Decodable, Equatable {
-    struct CPU: Decodable, Equatable {
+struct WindowsResourceSnapshot: Decodable, Equatable, Sendable {
+    struct CPU: Decodable, Equatable, Sendable {
         let model: String
         let logicalProcessors: Int
         let usagePercent: Double?
     }
 
-    struct Memory: Decodable, Equatable {
+    struct Memory: Decodable, Equatable, Sendable {
         let totalBytes: Int64
         let availableBytes: Int64
         var usedBytes: Int64 { totalBytes - availableBytes }
     }
 
-    struct Disk: Decodable, Equatable, Identifiable {
+    struct Disk: Decodable, Equatable, Sendable, Identifiable {
         let drive: String
         let totalBytes: Int64
         let freeBytes: Int64
@@ -21,7 +21,7 @@ struct WindowsResourceSnapshot: Decodable, Equatable {
         var usedBytes: Int64 { totalBytes - freeBytes }
     }
 
-    struct GPU: Decodable, Equatable, Identifiable {
+    struct GPU: Decodable, Equatable, Sendable, Identifiable {
         let index: Int
         let name: String
         let usagePercent: Double?

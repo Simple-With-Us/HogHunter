@@ -24,6 +24,7 @@ on:
     branches: [main]
     paths:
       - 'Sources/**'
+      - 'CloudWidgets/**'
       - 'Assets.xcassets/**'
       - 'ios/**'
       - 'scripts/ios-*.sh'
@@ -49,6 +50,7 @@ on:
   pull_request:
     paths:
       - 'Sources/**'
+      - 'CloudWidgets/**'
       - 'project.yml'
       - 'scripts/mac-release-build.sh'
       - 'scripts/check-mac-identity.sh'

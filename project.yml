@@ -56,6 +56,7 @@ targets:
     platform: macOS
     sources:
       - path: Sources
+      - path: CloudWidgets/CloudResourceWidgets.swift
       - path: Assets.xcassets
       - path: macos/PrivacyInfo.xcprivacy
         buildPhase: resources
@@ -66,6 +67,8 @@ targets:
       # Contents/Frameworks; scripts/mac-release-build.sh asserts that.
       - package: Sparkle
         product: Sparkle
+      - target: HogHunterMacWidgets
+      - sdk: WidgetKit.framework
       - sdk: ServiceManagement.framework
       - sdk: UserNotifications.framework
       - sdk: libsqlite3.tbd
@@ -100,6 +103,28 @@ targets:
           CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
           CODE_SIGN_ENTITLEMENTS: HogHunter.entitlements
 
+  HogHunterMacWidgets:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: macos/Widgets/HogHunterMacWidgets.swift
+      - path: CloudWidgets/CloudResourceWidgets.swift
+      - path: Sources/Companion/CloudWidgetCache.swift
+    dependencies:
+      - sdk: WidgetKit.framework
+      - sdk: SwiftUI.framework
+    settings:
+      base:
+        PRODUCT_NAME: HogHunterMacWidgets
+        PRODUCT_BUNDLE_IDENTIFIER: com.simplewithus.hoghunter.macos.widgets
+        INFOPLIST_KEY_CFBundleDisplayName: "Hog Hunter"
+        INFOPLIST_FILE: macos/Widgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: macos/Widgets/CloudWidgets.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+      configs:
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: com.simplewithus.hoghunter.macos.development.widgets
+
   HogHunterTests:
     type: bundle.unit-test
     platform: macOS
@@ -131,10 +156,18 @@ targets:
     platform: iOS
     sources:
       - path: ios/Sources
+      - path: CloudWidgets/CloudResourceWidgets.swift
       # Same widget views the extension draws, so -HogHunterWidgetPreview can
       # render them.  The @main widget stays in the extension target only.
       - path: ios/Widgets/HogHunterWidgetViews.swift
       - path: Sources/Companion/CompanionSnapshot.swift
+      - path: Sources/Companion/CloudWidgetCache.swift
+      - path: Sources/Companion/CloudWidgetPairedAdapter.swift
+      - path: Sources/Network/WindowsResourceClient.swift
+      - path: Sources/Network/WindowsResourceSnapshot.swift
+      - path: Sources/Network/CloudResourceSource.swift
+      - path: Sources/Store/CloudResourceStore.swift
+      - path: Sources/UI/CloudResourceList.swift
       - path: Sources/Companion/CompanionHTTP.swift
       # Decides whether the Mac is on the local network or Tailscale, the same
       # way the Mac decides it about the phone.
@@ -182,7 +215,9 @@ targets:
     platform: iOS
     sources:
       - path: ios/Widgets
+      - path: CloudWidgets/CloudResourceWidgets.swift
       - path: Sources/Companion/CompanionSnapshot.swift
+      - path: Sources/Companion/CloudWidgetCache.swift
     dependencies:
       - sdk: WidgetKit.framework
       - sdk: SwiftUI.framework
