@@ -44,10 +44,67 @@ final class ProcessIdentityTests: XCTestCase {
         let outcome = ProcessControl.tame(members: [key], fallbackName: "sleep")
         XCTAssertEqual(outcome.actedOn, 1)
         XCTAssertEqual(nice(key), 20)
-        XCTAssertTrue(ProcessControl.isTamed(pid: key.pid))
-        // Restoring is not asserted: lowering a nice value needs root on
-        // macOS (EACCES), so untame cannot succeed for an ordinary user.
-        // Filed as a follow-up on the board; it is outside this batch.
+        XCTAssertTrue(ProcessControl.isTamed(key))
+        // Restoring is not asserted here: lowering a scheduling value
+        // needs root on macOS (EACCES), so untame cannot succeed for
+        // an ordinary user.  What the refused restore must do —
+        // report itself plainly and leave the record stating the
+        // true remaining state — is asserted in
+        // testUntameOfAGentleTameReportsTheRestoreRefusalPlainly.
+    }
+
+    /// Gentle asks for 10 and changes no scheduling class — below the
+    /// strong signal the tamed read used to require (a value of 15 or
+    /// the background class), so a Gentle-tamed process read as
+    /// untamed and its row offered Tame again instead of Restore
+    /// Priority.  It reads as tamed now, from Tame's own record.
+    func testGentleTameReadsAsTamed() throws {
+        let key = try spawnSleeper()
+        let outcome = ProcessControl.tame(members: [key], fallbackName: "sleep", strength: .gentle)
+        XCTAssertEqual(outcome.actedOn, 1)
+        XCTAssertEqual(nice(key), 10)
+        XCTAssertTrue(ProcessControl.isTamed(key))
+    }
+
+    /// A restore this app cannot make must be refused in plain
+    /// words — what macOS refused and what it means for the process —
+    /// never as the raw system error, and the record of the tame must
+    /// survive the refusal so the state stays tracked and the row
+    /// keeps offering the restore with its explanation.
+    func testUntameOfAGentleTameReportsTheRestoreRefusalPlainly() throws {
+        let key = try spawnSleeper()
+        _ = ProcessControl.tame(members: [key], fallbackName: "sleep", strength: .gentle)
+        XCTAssertEqual(nice(key), 10)
+
+        let restored = ProcessControl.untame(members: [key], fallbackName: "sleep")
+
+        XCTAssertEqual(restored.actedOn, 0)
+        let message = try XCTUnwrap(restored.message)
+        XCTAssertTrue(
+            message.contains("only a privileged process can"),
+            "the refusal must be explained in plain words, got: \(message)"
+        )
+        XCTAssertFalse(
+            message.contains("Operation not permitted"),
+            "the raw system error is not an explanation: \(message)"
+        )
+        XCTAssertEqual(nice(key), 10, "a refused restore changes nothing")
+        XCTAssertTrue(
+            ProcessControl.TameRecord.contains(key),
+            "the record survives a refused restore"
+        )
+    }
+
+    /// The record must not widen the read:  a process lowered to the
+    /// same value by something other than Tame is not Tame's to
+    /// restore, and does not read as tamed.
+    func testAProcessLoweredOutsideTameDoesNotReadAsTamed() throws {
+        let key = try spawnSleeper()
+        errno = 0
+        let result = setpriority(PRIO_PROCESS, id_t(key.pid), 10)
+        XCTAssertEqual(result, 0, String(cString: strerror(errno)))
+        XCTAssertEqual(nice(key), 10)
+        XCTAssertFalse(ProcessControl.isTamed(key))
     }
 
     func testTameLeavesARecycledPidAlone() throws {
@@ -124,6 +181,111 @@ final class ProcessIdentityTests: XCTestCase {
     func testAnEmptyRowSaysItIsOnlyInHistory() {
         let outcome = ProcessControl.quit(members: [], fallbackName: "Gone", force: false)
         XCTAssertEqual(outcome.message, "That hog is only in history.\u{00A0} Switch to Now to act on a live process.")
+    }
+}
+
+/// Tame's own record, and the tamed decision it feeds:  the record is
+/// keyed by the full identity, and the decision takes Gentle's value
+/// as tamed only when the record says this app put it there.
+final class TameRecordTests: XCTestCase {
+    private func suite() -> UserDefaults {
+        UserDefaults(suiteName: "tame-record-\(UUID().uuidString)")!
+    }
+
+    private func entry(
+        _ key: ProcessKey, baseline: Int? = 0, applied: Int? = 10,
+        backgroundClass: Bool = false, restoreAvailable: Bool = false
+    ) -> ProcessControl.TameRecord.Entry {
+        ProcessControl.TameRecord.Entry(
+            key: key, baselineValue: baseline, appliedValue: applied,
+            appliedBackgroundClass: backgroundClass,
+            valueRestoreAvailable: restoreAvailable
+        )
+    }
+
+    func testTheRecordRoundTripsByIdentity() {
+        let defaults = suite()
+        let key = ProcessKey(pid: 4242, startTime: 99)
+        XCTAssertFalse(ProcessControl.TameRecord.contains(key, in: defaults))
+        ProcessControl.TameRecord.record([entry(key)], in: defaults)
+        XCTAssertTrue(ProcessControl.TameRecord.contains(key, in: defaults))
+        // The same pid with another start time is another process.
+        XCTAssertFalse(ProcessControl.TameRecord.contains(
+            ProcessKey(pid: 4242, startTime: 100), in: defaults
+        ))
+        ProcessControl.TameRecord.forget([key], in: defaults)
+        XCTAssertFalse(ProcessControl.TameRecord.contains(key, in: defaults))
+    }
+
+    /// The entry carries the attempt and its restore state — what
+    /// was found, what was applied, whether this tame set the class,
+    /// and whether the value can be put back — because the restore
+    /// and the tamed read both work from the record, not from a
+    /// re-read of state the system will not give back.
+    func testAnEntryCarriesTheAttemptAndItsRestoreState() {
+        let defaults = suite()
+        let key = ProcessKey(pid: 4242, startTime: 99)
+        let written = entry(
+            key, baseline: 3, applied: 20, backgroundClass: true, restoreAvailable: false
+        )
+        ProcessControl.TameRecord.record([written], in: defaults)
+        XCTAssertEqual(ProcessControl.TameRecord.entry(for: key, in: defaults), written)
+    }
+
+    /// A later record for the same process replaces the earlier
+    /// one:  after a partial restore, the entry states what remains,
+    /// not what the tame first applied.
+    func testALaterEntryReplacesTheEarlierOne() {
+        let defaults = suite()
+        let key = ProcessKey(pid: 4242, startTime: 99)
+        ProcessControl.TameRecord.record(
+            [entry(key, applied: 20, backgroundClass: true)], in: defaults
+        )
+        let remaining = entry(key, applied: 20, backgroundClass: false)
+        ProcessControl.TameRecord.record([remaining], in: defaults)
+        XCTAssertEqual(ProcessControl.TameRecord.entry(for: key, in: defaults), remaining)
+    }
+
+    /// Records written by the identity-only record carry over:  the
+    /// Tame they came from was the strong one, so a bare key decodes
+    /// as a value of 20 with the class set and no baseline.
+    func testTheIdentityOnlyRecordCarriesOver() throws {
+        let defaults = suite()
+        let key = ProcessKey(pid: 4242, startTime: 99)
+        let legacy = try JSONEncoder().encode([key])
+        defaults.set(legacy, forKey: "ProcessControl.tamedProcesses")
+        let carried = try XCTUnwrap(
+            ProcessControl.TameRecord.entry(for: key, in: defaults)
+        )
+        XCTAssertEqual(carried.appliedValue, 20)
+        XCTAssertTrue(carried.appliedBackgroundClass)
+        XCTAssertNil(carried.baselineValue)
+        XCTAssertFalse(carried.valueRestoreAvailable)
+        XCTAssertNil(defaults.data(forKey: "ProcessControl.tamedProcesses"))
+    }
+
+    func testTheTamedDecision() {
+        // The strong signal stands on its own.
+        XCTAssertTrue(ProcessControl.isTamed(
+            schedulingValue: 20, backgroundClass: false, recordedByTame: false
+        ))
+        XCTAssertTrue(ProcessControl.isTamed(
+            schedulingValue: 0, backgroundClass: true, recordedByTame: false
+        ))
+        // Gentle's 10 reads as tamed only from Tame's own record.
+        XCTAssertTrue(ProcessControl.isTamed(
+            schedulingValue: 10, backgroundClass: false, recordedByTame: true
+        ))
+        XCTAssertFalse(ProcessControl.isTamed(
+            schedulingValue: 10, backgroundClass: false, recordedByTame: false
+        ))
+        // A recorded process restored elsewhere no longer reads as tamed.
+        XCTAssertFalse(ProcessControl.isTamed(
+            schedulingValue: 0, backgroundClass: false, recordedByTame: true
+        ))
+        XCTAssertFalse(ProcessControl.isTamed(
+            schedulingValue: nil, backgroundClass: false, recordedByTame: true
+        ))
     }
 }
 
@@ -285,5 +447,38 @@ final class CompanionProcessRoutingTests: XCTestCase {
         _ = CompanionHTTP.response(request: request, body: Data(), token: code, quitHandler: { req, _ in seen = req; return (200, Data()) }, deviceAuthenticator: { $0 == device })
         XCTAssertEqual(seen?.rowId, id)
         XCTAssertEqual(seen?.pid, 7)
+    }
+}
+
+/// Whether Tame can put back what it changes, answered by the same
+/// derivation production uses — the pattern the Focus backend's
+/// exactRestore set:  a double answers with the derivation itself, so
+/// the answer tested is the answer the shipping app gives.
+final class TameRestoreAvailabilityTests: XCTestCase {
+    /// Putting a scheduling value back means lowering it, and the
+    /// kernel refuses that to any caller that is not the superuser —
+    /// the owner included.  An unprivileged app can tame and can
+    /// never restore the value; the derivation must say so, because
+    /// everything built on it (the record, the restore's report) is
+    /// only honest if it does.
+    func testTheSchedulingValueRestoreNeedsPrivilege() {
+        XCTAssertFalse(
+            ProcessControl.restoreAvailability(step: .schedulingValue, privileged: false)
+        )
+        XCTAssertTrue(
+            ProcessControl.restoreAvailability(step: .schedulingValue, privileged: true)
+        )
+    }
+
+    /// The background class is a different shape:  its setter checks
+    /// ownership only, in both directions, so the app that set the
+    /// class on its owner's process can also clear it.
+    func testTheBackgroundClassRestoreIsAvailableToTheOwner() {
+        XCTAssertTrue(
+            ProcessControl.restoreAvailability(step: .backgroundClass, privileged: false)
+        )
+        XCTAssertTrue(
+            ProcessControl.restoreAvailability(step: .backgroundClass, privileged: true)
+        )
     }
 }

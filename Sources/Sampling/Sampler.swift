@@ -131,7 +131,7 @@ final class Sampler: @unchecked Sendable {
                     diskWriteBytesPerSec: diskWrite,
                     idleWakeupsPerSec: wakeups,
                     isSleepBlocker: sleepBlockers.contains(pid),
-                    isTamed: ProcessControl.isTamed(pid: pid)
+                    isTamed: ProcessControl.isTamed(key)
                 )
             )
         }

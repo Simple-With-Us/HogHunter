@@ -949,6 +949,19 @@ struct CompanionSnapshot: Codable, Equatable {
     /// block.  True says the Mac will listen, not that this link will be
     /// accepted: the routes also need a Tailscale connection.
     var remoteServerControlAllowed: Bool? = nil
+    /// The phone's Tame confirmation text.  It names no strength, on
+    /// purpose:  the Mac's handler rereads its saved setting when the
+    /// command arrives, and the setting can change between this
+    /// snapshot and that moment — a confirmation naming a strength
+    /// would promise behavior the protocol cannot guarantee (Jet,
+    /// seq 651).  The text says only what is always true:  the
+    /// action uses the Mac's current Tame setting, and the app
+    /// cannot raise the priority back afterwards.
+    static func macTameConfirmation(appName: String, hostName: String) -> String {
+        "Lowers CPU priority for \(appName) so it does not starve other apps on \(hostName)."
+            + "\u{00A0} This uses the Mac's current Tame setting."
+            + "\u{00A0} Hog Hunter cannot raise its priority back afterwards; it stays slowed until it quits."
+    }
 }
 
 struct CompanionPulse: Codable, Equatable {
