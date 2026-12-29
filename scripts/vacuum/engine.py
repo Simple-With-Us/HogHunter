@@ -1254,7 +1254,9 @@ class VacuumEngine:
             return 0
         return max(0, free_after - free_before)
 
-    def _hoghunter_reclaim(self, band: str) -> tuple[int, str, StepStatus]:
+    def _hoghunter_reclaim(
+        self, band: str, *, off_home_xcode_limit_gb: float | None = None,
+    ) -> tuple[int, str, StepStatus]:
         """Run hoghunter-clean with a time budget, report the bytes it really freed, and treat "budget spent" as
         a good partial run: it removes the most valuable things first and the next run rescans and carries on.
         Only a cleaner that overruns its budget plus the grace period, or exits non-zero, is a failure."""
@@ -1268,21 +1270,22 @@ class VacuumEngine:
                 raise work.BudgetExceeded("maintenance work budget exhausted; insufficient reclaim shutdown reserve")
             budget = min(budget, max(1, int(remaining - _RECLAIM_GRACE_SECONDS)))
         cmd = [str(path), "--clean", f"--band={band}", "--json", f"--budget-sec={budget}"]
+        if off_home_xcode_limit_gb is not None:
+            cmd.append(f"--xcode-off-home-max-free-gb={off_home_xcode_limit_gb}")
         # The disk is measured around the child, so a child the tick's budget
         # stops is reported with what it actually freed.  The cleaner reports
         # its own delta when it finishes, and that one is preferred; this is
         # the witness for the runs that never get to print.
-        free_before = self._disk_free()
+        free_before = self._disk_free() if off_home_xcode_limit_gb is None else None
         code, out, err, timed_out = _run_in_own_group(cmd, budget + _RECLAIM_GRACE_SECONDS)
         if timed_out:
-            freed = self._measured_freed_bytes(free_before)
+            freed = self._measured_freed_bytes(free_before) if free_before is not None else 0
             self._step_incomplete = True
-            return (
-                freed,
-                f"stopped: hoghunter-clean overran its {budget}s budget by more than "
-                f"{_RECLAIM_GRACE_SECONDS}s; {lanes.format_size(freed)} measured before it was stopped",
-                StepStatus.FAILED,
-            )
+            reason = (f"stopped: hoghunter-clean overran its {budget}s budget by more than "
+                      f"{_RECLAIM_GRACE_SECONDS}s")
+            if free_before is not None:
+                reason += f"; {lanes.format_size(freed)} measured before it was stopped"
+            return freed, reason, StepStatus.FAILED
         if code != 0:
             tail = [ln for ln in (err or "").strip().splitlines() if ln.strip()]
             return 0, (tail[-1] if tail else f"reclaim exited {code}")[:200], StepStatus.FAILED
@@ -1304,7 +1307,12 @@ class VacuumEngine:
         # success.  (Measured 2026-10-19: 6.48 GB estimated, 0.05 GB of
         # actual change, because the host spent it as fast as it was freed.)
         delta_gb = report.get("disk_free_delta_gb")
-        if delta_gb is not None:
+        if off_home_xcode_limit_gb is not None:
+            reason = (f"external Xcode cache: removed {applied} of {_plural(total, 'item')}"
+                      if total else "no eligible external Xcode caches on a drive below the free-space floor")
+            # Candidate sizes are estimates, and the startup df does not measure this disk.
+            freed = 0
+        elif delta_gb is not None:
             measured = int(float(delta_gb) * (1024 ** 3))
             # The delta is the NET change in free space: the host can spend
             # what the run freed, so it is often negative.  `freed` is summed
@@ -1342,6 +1350,8 @@ class VacuumEngine:
         reason = _cut_reason("; ".join(clauses))
         if failed and not applied:
             return 0, reason, StepStatus.FAILED
+        if off_home_xcode_limit_gb is not None and not total and not self._step_incomplete:
+            return 0, reason, StepStatus.SKIPPED
         return freed, reason, StepStatus.RAN
 
     def _cleanmymac_cli(self) -> tuple[int, str, StepStatus]:
@@ -1753,7 +1763,9 @@ class VacuumEngine:
         janitor_cfg = self.cfg.get("janitor", {})
         low = float(janitor_cfg.get("low_free_gib", 80))
         if free_gib >= low:
-            return 0, f"free {free_gib:.0f}G above {low:.0f}G threshold", StepStatus.SKIPPED
+            if dry_run:
+                return 0, "would check the external Xcode volume", StepStatus.SKIPPED
+            return self._hoghunter_reclaim("cheap", off_home_xcode_limit_gb=low)
         if dry_run:
             return 0, "would reclaim caches", StepStatus.SKIPPED
         # The band follows the configured floors: at or below the pressure

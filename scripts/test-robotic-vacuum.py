@@ -1487,6 +1487,18 @@ class TestHogHunterReclaimStep(_EngineHome):
         self.assertIn("--budget-sec=600", run.call_args.args[0])
         self.assertIn("--band=full", run.call_args.args[0], "12 GiB free is under the 80 GiB pressure floor")
 
+    def test_healthy_startup_disk_checks_only_external_xcode_and_does_not_credit_its_delta(self):
+        self.fake_cleaner()
+        self.cfg.setdefault("janitor", {})["low_free_gib"] = 90
+        sample = {"disk_free_gb": 120.0}
+        with patch("vacuum.engine._run_in_own_group", return_value=(0, _report(
+            applied_count=1, actionable_count=1, disk_free_delta_gb=2,
+        ), "", False)) as run:
+            freed, reason, status = self.engine._janitor_cache_reclaim(sample, "normal", dry_run=False)
+        self.assertIn("--xcode-off-home-max-free-gb=90.0", run.call_args.args[0])
+        self.assertEqual((freed, status), (0, StepStatus.RAN))
+        self.assertIn("external Xcode cache: removed 1", reason)
+
     def test_the_reclaim_band_follows_the_configured_pressure_floor(self):
         """At or below the pressure floor the reclaim takes the full band; above
         it (but below the low floor) it stays cheap.  The floors are the

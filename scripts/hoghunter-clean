@@ -2461,7 +2461,7 @@ def _integration_cache_refusal(s: str) -> str | None:
     return None
 
 
-def rule_xcode_artifacts() -> list[Candidate]:
+def rule_xcode_artifacts(*, off_home_limit_gb: float | None = None) -> list[Candidate]:
     """Xcode build products and device support.
 
     Simulator *runtimes* were offered here until Dec 25, 2026 and are no
@@ -2469,8 +2469,10 @@ def rule_xcode_artifacts() -> list[Candidate]:
     *Devices* never were; they hold user simulator state.
     """
     global _SCAN_BUDGET_EXHAUSTED
-    if proc_count_exact("xcodebuild") or proc_count("clang") or proc_count("swift-frontend"):
+    if _build_running():
         return []
+    if off_home_limit_gb is not None:
+        return _xcode_setting_candidates(off_home_limit_gb)
     cands: list[Candidate] = []
     dd = HOME / "Library/Developer/Xcode/DerivedData"
     if dd.is_dir() and newest_file_age_min(str(dd)) > IDLE_MIN_OK:
@@ -4630,7 +4632,24 @@ def _xcode_setting_child_refusal(tree: Path) -> str | None:
         return f"could not read it ({type(exc).__name__})"
 
 
-def _xcode_setting_candidates() -> list[Candidate]:
+def _off_home_xcode_pressure_refusal(root: Path, limit_gb: float) -> str | None:
+    """Check the local, validated DerivedData root's own filesystem."""
+    try:
+        if root.stat().st_dev == HOME.stat().st_dev:
+            return "on the startup filesystem"
+        space = os.statvfs(root)
+    except OSError:
+        return "free space on its volume is unavailable"
+    if space.f_bavail * space.f_frsize >= limit_gb * 1024 ** 3:
+        return "its volume is at or above the reclaim floor"
+    return None
+
+
+def _off_home_xcode_contents_refusal(tree: Path) -> str | None:
+    return _derived_data_precious_refusal(tree) or repository_refusal(tree)
+
+
+def _xcode_setting_candidates(off_home_limit_gb: float | None = None) -> list[Candidate]:
     """Idle project folders and shared caches in the folder Xcode's setting
     names for DerivedData, when that is not the default folder.
 
@@ -4653,6 +4672,8 @@ def _xcode_setting_candidates() -> list[Candidate]:
         # under it is offered, whatever it holds.
         root_pin = pin_path(dd, dd)
         refusal = _xcode_setting_root_refusal(dd)
+        if refusal is None and off_home_limit_gb is not None:
+            refusal = _off_home_xcode_pressure_refusal(dd, off_home_limit_gb)
         if refusal is None and (root_pin is None or pinned_path_refusal(root_pin) is not None):
             refusal = "it changed while it was read"
         if refusal is not None:
@@ -4686,6 +4707,8 @@ def _xcode_setting_candidates() -> list[Candidate]:
                 continue
             if _xcode_setting_in_use(s):
                 continue
+            if off_home_limit_gb is not None and _off_home_xcode_contents_refusal(d):
+                continue
             shared = d.name in _XCODE_SHARED_CACHES
 
             def recheck(s: str = s, root: str = str(dd), pin: PinnedPath = pin,
@@ -4701,6 +4724,9 @@ def _xcode_setting_candidates() -> list[Candidate]:
                     refusal = _xcode_setting_child_refusal(Path(s))
                 if refusal is None and _xcode_setting_in_use(s):
                     refusal = "used in the last 90 minutes, or held open"
+                if refusal is None and off_home_limit_gb is not None:
+                    refusal = (_off_home_xcode_contents_refusal(Path(s))
+                               or _off_home_xcode_pressure_refusal(Path(root), off_home_limit_gb))
                 # Last, after the slow probes: the gates above read the path
                 # by name, and a folder on it swapped for a link meanwhile
                 # would have had them judge the link's target.
@@ -6322,7 +6348,8 @@ def _scan_rule_order(ordered: list[tuple[str, tuple]]) -> list[tuple[str, tuple]
 
 
 def scan(cats: Sequence[str] | None, skip: Iterable[str] = (),
-         advance_cursor: bool = False) -> list[Candidate]:
+         advance_cursor: bool = False, *,
+         off_home_xcode_limit_gb: float | None = None) -> list[Candidate]:
     global _SCAN_BUDGET_EXHAUSTED, _SCAN_PHASE
     _SCAN_BUDGET_EXHAUSTED = False
     _STALE_BUILD_MEMO.clear()
@@ -6340,7 +6367,10 @@ def scan(cats: Sequence[str] | None, skip: Iterable[str] = (),
     # A caller that names its categories asked for exactly those rules, so the
     # cursor does not apply there: it would change what the caller asked for.
     ordered = list(RULES.items())
-    rotate = not cats
+    if off_home_xcode_limit_gb is not None:
+        scoped_rule = functools.partial(rule_xcode_artifacts, off_home_limit_gb=off_home_xcode_limit_gb)
+        ordered = [("xcode-artifacts", (scoped_rule, RULES["xcode-artifacts"][1]))]
+    rotate = not cats and off_home_xcode_limit_gb is None
     if rotate:
         ordered = _scan_rule_order(ordered)
     try:
@@ -6594,6 +6624,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--categories", default="", help="comma-separated subset")
     p.add_argument("--min-free-gb", type=float, default=0.0,
                    help="skip the safe tier entirely above this much free space")
+    p.add_argument("--xcode-off-home-max-free-gb", type=float,
+                   help="only check the configured off-home Xcode cache below this GiB of free space")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("--policy", action="store_true", help="print the policy and exit")
     p.add_argument("--list", action="store_true", help="list rule names and exit")
@@ -6606,6 +6638,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                    help="accepted for old callers and does nothing: CleanMyMac is never run")
     p.add_argument("--version", action="store_true")
     args = p.parse_args(argv)
+    off_home_xcode = args.xcode_off_home_max_free_gb
+    if off_home_xcode is not None and (
+        not 0 < off_home_xcode < float("inf") or args.categories or args.min_free_gb
+    ):
+        p.error("--xcode-off-home-max-free-gb requires a positive finite limit and its own scope")
 
     global SIZE_ASK_FIRST, _REPORT_DEPENDENCY_TREES
     _REPORT_DEPENDENCY_TREES = not args.clean
@@ -6671,7 +6708,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     # The early warning sizes the ask-first trees, so it can say which to review.
     if early_warning:
         SIZE_ASK_FIRST = True
-    cands = scan(cats or None, skip=skip, advance_cursor=args.clean)
+    if off_home_xcode is None:
+        cands = scan(cats or None, skip=skip, advance_cursor=args.clean)
+    else:
+        cands = scan(None, off_home_xcode_limit_gb=off_home_xcode)
 
     log(f"band={args.band} pressure={band.pressure_label} "
         f"({band.cpu_idle_pct:.0f}% idle, load1 {band.load1:.0f}, "
@@ -6746,7 +6786,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             log(f"scan stopped at {SCAN_BUDGET_FRACTION:.0%} of the budget, leaving the "
                 f"rest for the deletes; there may be more to find than this run listed")
         # Snapshots report zero bytes by nature, so trust df, not the tally.
-        if budget_left() > 0:
+        if off_home_xcode is None and budget_left() > 0:
             after = read_band()
             after_band = after
             snapshot_delta = (after.disk_free_gb - band.disk_free_gb) * 1024
@@ -6805,7 +6845,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "scan_truncated": scan_truncated,
             "budget_spent": budget_spent,
             # The measured change in free space, next to the estimate above.
-            "disk_free_gb_before": round(band.disk_free_gb, 3),
+            "disk_free_gb_before": round(band.disk_free_gb, 3) if off_home_xcode is None else None,
             "disk_free_gb_after": (round(after_band.disk_free_gb, 3)
                                    if after_band is not None else None),
             "disk_free_delta_gb": disk_free_delta_gb,
