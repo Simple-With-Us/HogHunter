@@ -2169,6 +2169,29 @@ def test_xcode_artifacts_follows_xcodes_setting_to_another_folder(hh):
         shutil.rmtree(root.parent, ignore_errors=True)
 
 
+def test_off_home_xcode_scan_is_scoped_and_rechecks_pressure(hh):
+    root = _xcode_setting_scratch()
+    home = _xcode_setting_home(hh, root)
+    try:
+        external = _xcode_location_project(root, "App-external")
+        kept = _xcode_location_project(root, "App-with-clone")
+        (kept / "SourcePackages/checkouts/Dependency/.git").mkdir(parents=True)
+        _xcode_location_project(home / hh._XCODE_DEFAULT_DERIVED_DATA, "App-internal")
+        with xcode_setting_gates(hh, home):
+            # Both fixtures share a filesystem. Its actual device has to be refused.
+            assert not hh.scan(None, off_home_xcode_limit_gb=100)
+            with mock.patch.object(hh, "_off_home_xcode_pressure_refusal",
+                                   side_effect=[None, "its volume recovered"]) as pressure:
+                found = hh.scan(None, off_home_xcode_limit_gb=100)
+                assert [c.path for c in found] == [str(external)]
+                assert found[0].recheck() == "its volume recovered"
+                assert pressure.call_args_list == [mock.call(root, 100), mock.call(root, 100)]
+            assert (kept / "SourcePackages/checkouts/Dependency/.git").is_dir()
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(root.parent, ignore_errors=True)
+
+
 def test_xcode_setting_folder_on_a_share_is_never_read(hh):
     """Nothing on a network volume is a cache this Mac can rebuild, and the
     share a local disk has mounted inside it counts as the share."""
