@@ -35,3 +35,7 @@ The Vacuum gains two things (`scripts/vacuum/lanes.py`):
 
 - Server:  146 lanes, 20 would retire, about 107 MB.  The rest were active within 7 days, locked, or held unsaved or unpushed work.
 - Mac:  no lane would retire today.  53 of 264 checkouts have an unknown pull request state (the doctor's list stops at 500), and many more hold unsaved work or a remote the doctor cannot read.  The Xcode step would clear 1.1 GB.
+
+## First Live Run
+
+December 29:  1 lane was removed and 18 were restored but kept.  Most integration repositories belong to root, and Git, running as the lane's owner, refused the removal from there.  The removal now names that repository as safe for the one command.  Nothing was lost:  the 18 lanes have their committed files back, and because that touched them they wait another 7 days.

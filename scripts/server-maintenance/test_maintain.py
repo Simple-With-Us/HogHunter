@@ -1478,6 +1478,8 @@ class MaintenanceTests(unittest.TestCase):
         removal = [c for c in self.commands if "remove" in c]
         self.assertEqual(len(removal), 1)
         self.assertFalse({"--force", "-f"}.intersection(removal[0]))
+        # The integration repository may belong to root while Git runs as the lane's owner.
+        self.assertTrue({f"safe.directory={store}", f"safe.directory={store / '.git'}"}.issubset(removal[0]))
         self.assertFalse(any({"prune", "gc", "branch"}.intersection(c) for c in self.commands))
         self.assertNotIn(str(lane), json.dumps(result))
         # The audit record alone is enough to bring it back.
