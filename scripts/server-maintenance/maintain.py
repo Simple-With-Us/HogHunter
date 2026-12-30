@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import grp
@@ -22,7 +23,7 @@ import uuid
 VERSION = 1
 STRATEGIES = ("package-cache", "rotated-logs", "docker-images", "docker-build-cache",
               "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived",
-              "agent-tmp-dirs", "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps")
+              "agent-tmp-dirs", "fleet-scratch", "fleet-agent-cache", "fleet-lane-retire", "fleet-lane-deps")
 DOCKER_STRATEGIES = ("docker-images", "docker-build-cache")
 # Directory strategies (HH-260):  one root;  a candidate is a directory
 # directly under the root whose WHOLE tree is at least the age floor old.
@@ -125,6 +126,40 @@ LANE_DEPS_TREE_RESERVE = 20
 LANE_DEPS_TREE_RATE = 8000
 # Holds an inode by name without reading it or following a link.
 PIN_FLAGS = getattr(os, "O_PATH", os.O_RDONLY | os.O_NONBLOCK) | os.O_NOFOLLOW
+# Idle lane retirement (HH-286, owner approval 2026-12-29):  a linked worktree
+# idle this long, clean and already pushed is removed whole;  its branch stays.
+LANE_RETIRE_DAYS = 7
+LANE_RETIRE_CONFIG = "/etc/hoghunter/lane-retire.json"
+LANE_RETIRE_WALK_LIMIT = 400000
+# Entries the look for links between lanes may read, over every tree together.
+LANE_RETIRE_LINK_LIMIT = 4000000
+# Seconds of the work budget it may use while other strategies wait their turn.
+LANE_RETIRE_SHARE = 30
+# A removal cut short leaves a held lock and half a lane, so none is started
+# without this many seconds plus one for every LANE_DEPS_TREE_RATE entries.
+LANE_RETIRE_RESERVE = 10
+# Ignored folders any tool rebuilds.  Everything else Git ignores (databases,
+# env files, notes) holds the lane, because `git worktree remove` deletes it.
+LANE_RETIRE_CACHE_NAMES = LANE_DEPS_NAMES | {".mypy_cache", ".ruff_cache", ".tox", ".nox",
+                                             ".parcel-cache", ".swc", ".nyc_output"}
+LANE_RETIRE_CACHE_FILES = (".pyc", ".tsbuildinfo")
+# A cleaner has deleted committed files from folders with these names.  Unstaged
+# deletions there, and nothing else, are put back before the lane is removed.
+LANE_RETIRE_RESTORE_NAMES = frozenset(("build", "__pycache__"))
+LANE_RETIRE_RESTORE_LIMIT = 1000
+# The most of a lane's own HEAD log that is read, and the most commits it may name.
+LANE_RETIRE_REFLOG_BYTES = 1024**2
+LANE_RETIRE_REFLOG_IDS = 512
+LANE_RETIRE_GITHUB = re.compile(r"(?:https://(?:[^/@\s]+@)?github\.com/|ssh://git@github\.com(?::22)?/|git@github\.com:)\S+")
+LANE_RETIRE_OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "BISECT_START",
+                          "rebase-merge", "rebase-apply", "sequencer")
+LANE_RETIRE_REFERENCE_ROOTS = (
+    "/etc/systemd", "/run/systemd/system", "/run/systemd/transient", "/usr/lib/systemd/system",
+    "/usr/local/lib/systemd", "/etc/crontab", "/etc/anacrontab", "/etc/cron.d", "/etc/cron.hourly",
+    "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/var/spool/cron",
+    "/usr/local/bin", "/usr/local/sbin", "/usr/local/libexec",
+    "/home/jay/.local/bin", "/home/jay/.local/libexec", "/home/jay/.config/systemd")
+LANE_RETIRE_REFERENCE_BYTES = 8 * 1024**2
 LANE_SELECTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 LANE_DEPS_SKIP_OUTER_DIRS = frozenset(("test", "tests", "__tests__", "docs", ".build", "Fixtures", "DerivedData"))
 SCRATCH_PRESERVE_DIRS = frozenset((".git", "node_modules", "bin", "bin-shim", "node26bin"))
@@ -191,6 +226,10 @@ def size_text_bytes(text):
 
 class StopWork(Exception):
     pass
+
+
+class LaneHeld(Exception):
+    """A lane stays, for this reason;  "deferred" means it was not fully judged."""
 
 
 class Maintenance:
@@ -313,10 +352,10 @@ class Maintenance:
             return None
         return {"mount": "/mnt/fleet-extra", "device": device, **self.usage(s)}
 
-    def command(self, argv, *, identity=None):
+    def command(self, argv, *, identity=None, timeout=20):
         """Own the process group; cap output and kill/reap on timeout/cancellation."""
         self.check()
-        end = min(self.deadline, self.monotonic() + 20)
+        end = min(self.deadline, self.monotonic() + timeout)
         child_env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": "/root", "LC_ALL": "C"}
         credentials = {}
         if identity is not None:
@@ -990,9 +1029,32 @@ class Maintenance:
         lane_real = str(self.resolved(lane_path))
         return any(cwd == lane_real or cwd.startswith(lane_real + "/") for cwd in self.process_cwds)
 
-    def lane_idle_floor(self, lane_path, age=LANE_DEPS_AGE):
+    @staticmethod
+    def lane_head_time(worktree):
+        """When this worktree's HEAD last moved, 0 when nothing recorded it.  An
+        unreadable reflog raises."""
+        newest = 0
+        try:
+            info = (worktree / "HEAD").lstat()
+            newest = max(info.st_mtime, info.st_ctime)
+        except FileNotFoundError:
+            pass
+        try:
+            with os.fdopen(os.open(worktree / "logs/HEAD", os.O_RDONLY | os.O_NOFOLLOW), "rb") as log:
+                log.seek(max(0, os.fstat(log.fileno()).st_size - 8192))
+                entries = log.read().splitlines()
+        except FileNotFoundError:
+            entries = []
+        if entries:
+            moved = REFLOG_TIME.search(entries[-1])
+            if moved is None:
+                raise ValueError("unreadable reflog")
+            newest = max(newest, int(moved.group(1)))
+        return newest
+
+    def lane_idle_floor(self, lane_path, age=LANE_DEPS_AGE, idle=LANE_IDLE_AGE):
         """The age this lane's folders must reach, or None while the lane is in
-        use.  It is idle only when nothing shows work for LANE_IDLE_AGE:  no
+        use.  It is idle only when nothing shows work for `idle` seconds:  no
         process sits inside it, its HEAD has not moved and no uncommitted file
         changed.  An idle lane with uncommitted edits to tracked files keeps
         LANE_DEPS_AGE even when `age` is the shorter pressure floor.  The index
@@ -1000,7 +1062,7 @@ class Maintenance:
         reflog is read by its last entry, not its mtime:  Git's own expiry
         rewrites the file in every lane at once.  A fact that cannot be read
         means the lane is in use."""
-        fresh = lambda s: self.clock() - max(s.st_mtime, s.st_ctime) < LANE_IDLE_AGE
+        fresh = lambda s: self.clock() - max(s.st_mtime, s.st_ctime) < idle
         if self.process_in_lane(lane_path):
             return None
         try:
@@ -1008,21 +1070,8 @@ class Maintenance:
             if not self.lane_git_binding(lane_path, identity[0]):
                 return None
             worktree = Path(os.fsdecode(self.lane_git_marker(lane_path / ".git", identity[0])[len(b"gitdir: "):-1]))
-            try:
-                if fresh((worktree / "HEAD").lstat()):
-                    return None
-            except FileNotFoundError:
-                pass
-            try:
-                with os.fdopen(os.open(worktree / "logs/HEAD", os.O_RDONLY | os.O_NOFOLLOW), "rb") as log:
-                    log.seek(max(0, os.fstat(log.fileno()).st_size - 8192))
-                    entries = log.read().splitlines()
-            except FileNotFoundError:
-                entries = []
-            if entries:
-                moved = REFLOG_TIME.search(entries[-1])
-                if moved is None or self.clock() - int(moved.group(1)) < LANE_IDLE_AGE:
-                    return None
+            if self.clock() - self.lane_head_time(worktree) < idle:
+                return None
             code, out = self.runner(["/usr/bin/git", "-c", "core.fsmonitor=false", "-C", str(lane_path),
                                      "status", "--porcelain", "--no-renames", "-z", "--untracked-files=all"],
                                     identity=identity)
@@ -1395,6 +1444,549 @@ class Maintenance:
         self.lane_deps_kept = len(candidates) - begun - self.lane_deps_unstarted
         return removed
 
+    def lane_retire_days(self):
+        """The idle floor in days:  LANE_RETIRE_DAYS, or the operator's override.
+        None when the override exists but cannot be trusted, which turns the
+        strategy off instead of guessing what the operator meant."""
+        path = self.path(LANE_RETIRE_CONFIG)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return LANE_RETIRE_DAYS
+        except OSError:
+            return None
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                folder = path.parent.lstat()
+                if (not stat.S_ISREG(info.st_mode) or not stat.S_ISDIR(folder.st_mode)
+                        or any(i.st_uid != os.geteuid() or i.st_mode & 0o022 for i in (info, folder))):
+                    return None
+                value = json.loads(handle.read(4097))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(value, dict) or set(value) != {"min_idle_days"}:
+            return None
+        days = value["min_idle_days"]
+        return days if type(days) is int and 1 <= days <= 90 else None
+
+    def lane_retire_tick(self):
+        """Stop at the strategy's own share of the budget, not only at the run's."""
+        self.check()
+        if self.monotonic() >= self.lane_retire_until:
+            raise LaneHeld("deferred")
+
+    def lane_retire_processes(self):
+        """What running processes hold:  open and mapped inodes, and every path
+        or argument they name (command line, executable, descriptors, mappings,
+        mounts).  The text never leaves this process.  A process that ends while
+        it is read is gone;  any other failure raises."""
+        held = set(self.active_files())
+        names, namespaces, count = set(), set(), 0
+        gone = (FileNotFoundError, ProcessLookupError)
+        with os.scandir(self.path("/proc")) as processes:
+            for process in processes:
+                self.lane_retire_tick()
+                if not process.name.isdecimal():
+                    continue
+                base = Path(process.path)
+                try:
+                    names.add((base / "cmdline").read_bytes().replace(b"\0", b"\n"))
+                    try:
+                        names.add(os.fsencode(os.readlink(base / "exe")))
+                    except gone:
+                        pass  # A kernel thread has no executable.
+                    for fd in os.scandir(base / "fd"):
+                        count += 1
+                        if count > 50000:
+                            raise StopWork("file descriptor inventory limit")
+                        try:
+                            names.add(os.fsencode(os.readlink(fd.path)))
+                        except gone:
+                            pass
+                    for line in (base / "maps").read_bytes().splitlines():
+                        fields = line.split(None, 5)
+                        if len(fields) < 5 or fields[4] == b"0":
+                            continue
+                        major, minor = fields[3].split(b":")
+                        held.add((os.makedev(int(major, 16), int(minor, 16)), int(fields[4])))
+                        if len(fields) == 6:
+                            names.add(fields[5])
+                    namespace = os.readlink(base / "ns/mnt")
+                    if namespace not in namespaces:
+                        names.add((base / "mountinfo").read_bytes())
+                        namespaces.add(namespace)
+                except gone:
+                    continue
+        return held, b"\n".join(names)
+
+    def lane_retire_references(self):
+        """Text of every unit, cron file and installed script, with the targets of
+        their links.  None when any of it could not be read in full."""
+        texts, count = [], 0
+        for absolute in LANE_RETIRE_REFERENCE_ROOTS:
+            stack = [self.path(absolute)]
+            while stack:
+                self.lane_retire_tick()
+                path = stack.pop()
+                count += 1
+                if count > 20000:
+                    return None
+                try:
+                    if path.is_symlink():
+                        texts += [os.fsencode(os.readlink(path)), os.fsencode(self.resolved(path))]
+                    elif path.is_dir():
+                        stack.extend(path.iterdir())
+                        continue
+                    if not stat.S_ISREG(path.stat().st_mode):
+                        continue
+                    with open(path, "rb") as handle:
+                        head = handle.read(4)
+                        if head == b"\x7fELF":
+                            continue  # A compiled program is not a script that names a lane.
+                        data = head + handle.read(LANE_RETIRE_REFERENCE_BYTES)
+                    if len(data) > LANE_RETIRE_REFERENCE_BYTES:
+                        return None
+                    texts.append(data)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return None
+        return b"\n".join(texts)
+
+    def lane_retire_links(self):
+        """Lanes that another lane links into, or None when the look was
+        incomplete.  Reads three levels of each lane, and the packages directly
+        inside each node_modules it meets there."""
+        root = self.path(LANE_DEPS_ROOT)
+        # Both spellings, because a link may be written through another link.
+        prefixes = {str(root) + "/", str(self.resolved(root)) + "/"}
+        selector = lambda path: next(("/".join(path[len(p):].split("/")[:2]) for p in prefixes if path.startswith(p)), None)
+        linked, visited = set(), 0
+        try:
+            stack = [(repo.path, -1, False) for repo in os.scandir(root) if repo.is_dir(follow_symlinks=False)]
+        except OSError:
+            return None
+        while stack:
+            self.lane_retire_tick()
+            current, depth, packages = stack.pop()
+            try:
+                entries = list(os.scandir(current))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                return None
+            for entry in entries:
+                self.lane_retire_tick()
+                visited += 1
+                if visited > LANE_RETIRE_LINK_LIMIT:
+                    return None
+                try:
+                    if entry.is_symlink():
+                        first = os.path.normpath(os.path.join(current, os.readlink(entry.path)))
+                        for target in (first, str(self.resolved(entry.path))):
+                            lane = selector(target)
+                            if lane is not None and lane != selector(entry.path):
+                                linked.add(lane)
+                    elif entry.name != ".git" and entry.is_dir(follow_symlinks=False):
+                        if packages:
+                            if entry.name.startswith("@"):
+                                stack.append((entry.path, depth + 1, True))
+                        elif depth < 3 or entry.name == "node_modules":
+                            stack.append((entry.path, depth + 1, entry.name == "node_modules"))
+                except FileNotFoundError:
+                    continue
+                except (OSError, RuntimeError):
+                    return None
+        return linked
+
+    @staticmethod
+    def lane_named_in(text, *names):
+        """True when any "Repo/lane" name stands alone in the text, under any
+        spelling of the folders above it."""
+        return any(name in text and re.search(rb"(?<![A-Za-z0-9_-])" + re.escape(name) + rb"(?![A-Za-z0-9_-])", text)
+                   for name in map(os.fsencode, names))
+
+    def lane_retire_git(self, lane_path, *args, codes=(0,)):
+        """Read-only Git as the lane's owner;  any other exit code raises."""
+        identity = self.lane_git_identity()
+        if not self.lane_git_binding(lane_path, identity[0]):
+            raise LaneHeld("invalid-registration")
+        self.lane_retire_tick()
+        code, out = self.runner(["/usr/bin/git", "--no-replace-objects", "-c", "core.fsmonitor=false",
+                                 "-C", str(lane_path), *args], identity=identity)
+        if code not in codes:
+            raise ValueError("git refused a read")
+        return out
+
+    def lane_retire_quick(self, lane_path, seconds, processes):
+        """The checks that start no command and walk nothing.  Returns the
+        worktree's own folder in the store."""
+        uid = self.lane_git_identity()[0]
+        if not self.lane_git_binding(lane_path, uid):
+            raise LaneHeld("invalid-registration")
+        worktree = Path(os.fsdecode(self.lane_git_marker(lane_path / ".git", uid)[len(b"gitdir: "):-1]))
+        if self.protected(lane_path):
+            raise LaneHeld("keep-marker")
+        admin = {entry.name for entry in os.scandir(worktree)}
+        if "locked" in admin:
+            raise LaneHeld("locked")
+        if admin.intersection(LANE_RETIRE_OPERATIONS) or any(name.endswith(".lock") for name in admin):
+            raise LaneHeld("operation-in-progress")
+        # Refs kept only for this worktree are deleted with it.
+        def unreadable(error):
+            if not isinstance(error, FileNotFoundError):  # No refs folder is the normal case.
+                raise LaneHeld("unreadable")
+
+        if any(files for _path, _dirs, files in os.walk(worktree / "refs", onerror=unreadable)):
+            raise LaneHeld("private-refs")
+        if "modules" in admin or os.path.lexists(lane_path / ".gitmodules"):
+            raise LaneHeld("submodule")
+        if "HEAD" not in admin:
+            raise LaneHeld("unreadable")
+        self.lane_retire_process_check(lane_path, worktree, processes)
+        if self.clock() - self.lane_head_time(worktree) < seconds:
+            raise LaneHeld("recently-active")
+        return worktree
+
+    def lane_retire_process_check(self, lane_path, worktree, processes, inodes=frozenset()):
+        repo = lane_path.parent.name
+        if (self.process_in_lane(lane_path) or self.process_in_lane(worktree)
+                or not inodes.isdisjoint(processes[0])
+                or self.lane_named_in(processes[1], f"{repo}/{lane_path.name}", f"{repo}/.git/worktrees/{worktree.name}")):
+            raise LaneHeld("in-use")
+
+    def lane_retire_walk(self, lane_path, seconds):
+        """Every entry in the lane, ignored ones too:  all old, all on this disk,
+        all removable by the owner, and no repository or keep marker inside."""
+        uid = self.lane_git_identity()[0]
+        top = lane_path.lstat()
+        inodes, total, newest, visited = {(top.st_dev, top.st_ino)}, 0, 0, 0
+        stack = [(str(lane_path), top)]
+        while stack:
+            current, info = stack.pop()
+            # Git removes the lane as its owner.  A folder it could not empty
+            # would leave half a lane, so that lane is never started.
+            if info.st_uid != uid or info.st_mode & 0o700 != 0o700 or info.st_mode & stat.S_ISVTX:
+                raise LaneHeld("not-removable")
+            newest = max(newest, info.st_mtime, info.st_ctime)
+            if self.clock() - newest < seconds:
+                raise LaneHeld("recently-active")
+            for entry in list(os.scandir(current)):
+                self.lane_retire_tick()
+                visited += 1
+                if visited > LANE_RETIRE_WALK_LIMIT:
+                    raise LaneHeld("too-large")
+                if entry.name.casefold() == ".janitor-keep":
+                    raise LaneHeld("keep-marker")
+                if entry.name == ".git" and current != str(lane_path):
+                    raise LaneHeld("nested-repository")
+                s = entry.stat(follow_symlinks=False)
+                if s.st_dev != top.st_dev:
+                    raise LaneHeld("unusual-entry")
+                inodes.add((s.st_dev, s.st_ino))
+                newest = max(newest, s.st_mtime, s.st_ctime)
+                if self.clock() - newest < seconds:
+                    raise LaneHeld("recently-active")
+                if stat.S_ISDIR(s.st_mode):
+                    stack.append((entry.path, s))
+                elif stat.S_ISREG(s.st_mode):
+                    if s.st_nlink == 1:
+                        total += int(s.st_size)
+                elif not stat.S_ISLNK(s.st_mode):
+                    raise LaneHeld("unusual-entry")
+        return {"entries": visited, "bytes": total, "newest": newest, "inodes": inodes}
+
+    def lane_retire_regenerable(self, lane_path, entry, tracked=frozenset()):
+        """True when an ignored path is, or lies inside, something a tool rebuilds.
+        A folder in `tracked` holds committed files, so it is source whatever its
+        name is, and an ignored file beside them (build/local.env) is nobody's cache."""
+        parts = Path(entry).parts
+        if not parts or ".." in parts or entry.startswith("/"):
+            return False
+        for i, name in enumerate(parts):
+            here = lane_path.joinpath(*parts[:i + 1])
+            cargo = here.parent / "Cargo.toml"
+            if ("/".join(parts[:i + 1]) not in tracked
+                    and (name in LANE_RETIRE_CACHE_NAMES
+                         or (name == "target" and cargo.is_file() and not cargo.is_symlink()))):
+                # A plain file with a cache folder's name is not that folder.
+                if not stat.S_ISREG(here.lstat().st_mode):
+                    return True
+        return not entry.endswith("/") and (parts[-1] == ".DS_Store" or parts[-1].endswith(LANE_RETIRE_CACHE_FILES))
+
+    def lane_retire_clean(self, lane_path):
+        """Nothing uncommitted, hidden or precious in the tree.  Returns the
+        committed files a cleaner deleted from LANE_RETIRE_RESTORE_NAMES folders,
+        which is the only difference allowed, and only while nothing else differs."""
+        deleted = []
+        for record in filter(None, self.lane_retire_git(lane_path, "status", "--porcelain", "--no-renames", "-z",
+                                                        "--untracked-files=all", "--ignore-submodules=none").split("\0")):
+            if not record.startswith(" D ") or LANE_RETIRE_RESTORE_NAMES.isdisjoint(Path(record[3:]).parts[:-1]):
+                raise LaneHeld("uncommitted")
+            deleted.append(record[3:])
+        if len(deleted) > LANE_RETIRE_RESTORE_LIMIT:
+            raise LaneHeld("uncommitted")
+        tracked = set()
+        for record in filter(None, self.lane_retire_git(lane_path, "ls-files", "-v", "-s", "-z").split("\0")):
+            folder = os.path.dirname(record.split("\t", 1)[1])
+            while folder and folder not in tracked:
+                tracked.add(folder)
+                folder = os.path.dirname(folder)
+            if record[2:8] == "160000":
+                raise LaneHeld("submodule")
+            if not record.startswith("H "):  # Assume-unchanged or skip-worktree hides edits from status.
+                raise LaneHeld("hidden-index-entry")
+        for entry in filter(None, self.lane_retire_git(lane_path, "ls-files", "--others", "--ignored", "--exclude-standard",
+                                                       "--directory", "-z").split("\0")):
+            if not self.lane_retire_regenerable(lane_path, entry, tracked):
+                raise LaneHeld("ignored-files")
+        return deleted
+
+    def lane_retire_head(self, lane_path):
+        head = self.lane_retire_git(lane_path, "rev-parse", "--verify", "HEAD^{commit}").strip()
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+            raise ValueError("malformed head")
+        return head
+
+    def lane_retire_git_facts(self, lane_path, seconds):
+        """Nothing uncommitted, hidden, half finished, unpushed or unreachable."""
+        if self.lane_idle_floor(lane_path, seconds, idle=seconds) is None:
+            raise LaneHeld("recently-active")
+        deleted = self.lane_retire_clean(lane_path)
+        for direction in ((), ("--push",)):
+            urls = self.lane_retire_git(lane_path, "remote", "get-url", "--all", *direction, "origin",
+                                        codes=(0, 2, 128)).splitlines()
+            if not urls or not all(LANE_RETIRE_GITHUB.fullmatch(url) for url in urls):
+                raise LaneHeld("not-on-github")
+        head = self.lane_retire_head(lane_path)
+        if self.lane_retire_git(lane_path, "rev-list", "--count", head, "--not", "--remotes=origin").strip() != "0":
+            raise LaneHeld("unpushed")
+        kept_by = self.lane_retire_git(lane_path, "for-each-ref", "--count=1", "--format=%(refname)",
+                                       "--contains", head, "refs/heads").strip()
+        if not kept_by.startswith("refs/heads/"):
+            raise LaneHeld("no-local-branch")
+        branch = self.lane_retire_git(lane_path, "symbolic-ref", "-q", "HEAD", codes=(0, 1)).strip()
+        if branch and not branch.startswith("refs/heads/"):
+            raise LaneHeld("no-local-branch")
+        return {"deleted": deleted, "head": head, "branch": branch[len("refs/heads/"):] or None, "kept_by": kept_by[len("refs/heads/"):]}
+
+    def lane_retire_reflog(self, lane_path, worktree):
+        """Removing a worktree deletes its own HEAD log.  A commit left by a
+        reset, amend or detached checkout may be named nowhere else, so every
+        commit the log names must be on a branch, a remote ref or a tag."""
+        fd = os.open(worktree / "logs" / "HEAD", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise LaneHeld("unreadable")
+            raw = handle.read(LANE_RETIRE_REFLOG_BYTES + 1)
+        if not raw:
+            return  # Git expired every entry:  the log names nothing that could be lost.
+        if len(raw) > LANE_RETIRE_REFLOG_BYTES or not raw.endswith(b"\n"):
+            raise LaneHeld("unreadable")
+        named = set()
+        for row in raw[:-1].split(b"\n"):
+            fields = row.split(b" ", 2)
+            if len(fields) != 3 or not all(re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", one) for one in fields[:2]):
+                raise LaneHeld("unreadable")
+            named.update(fields[:2])
+        commits = sorted(one.decode("ascii") for one in named if one.strip(b"0"))
+        if len(commits) > LANE_RETIRE_REFLOG_IDS:
+            raise LaneHeld("reflog-only-work")
+        if commits and self.lane_retire_git(lane_path, "rev-list", "--max-count=1", *commits,
+                                            "--not", "--branches", "--remotes", "--tags").strip():
+            raise LaneHeld("reflog-only-work")
+
+    @contextlib.contextmanager
+    def lane_unknown_holds(self):
+        """Inside this block a fact that cannot be read is a reason to keep the lane."""
+        try:
+            yield
+        except StopWork as exc:
+            if str(exc) in ("subprocess output limit", "subprocess timeout"):
+                raise LaneHeld("unreadable") from exc
+            raise
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise LaneHeld("unreadable") from exc
+
+    def lane_retire_judge(self, lane_path, seconds, processes, references, links):
+        """Every retirement rule, cheapest first.  Raises LaneHeld with the reason
+        the lane stays.  Writes nothing."""
+        with self.lane_unknown_holds():
+            self.lane_retire_tick()
+            worktree = self.lane_retire_quick(lane_path, seconds, processes)
+            if references is None or links is None:
+                raise LaneHeld("references-unknown")
+            selector = f"{lane_path.parent.name}/{lane_path.name}"
+            if selector in links or self.lane_named_in(references, selector):
+                raise LaneHeld("referenced")
+            walk = self.lane_retire_walk(lane_path, seconds)
+            self.lane_retire_process_check(lane_path, worktree, processes, walk["inodes"])
+            facts = self.lane_retire_git_facts(lane_path, seconds)
+            self.lane_retire_reflog(lane_path, worktree)
+            newest = max(walk["newest"], self.lane_head_time(worktree))
+            return {**facts, **walk, "worktree": worktree, "idle_days": int((self.clock() - newest) // 86400)}
+
+    def lane_retire_restore(self, lane_path, selector, facts, identity):
+        """Put back exactly the committed files a cleaner deleted, then look again:
+        Git must now see a clean lane on the same commit, with nobody in it."""
+        with self.lane_unknown_holds():
+            if any(os.path.lexists(lane_path / name) for name in facts["deleted"]):
+                raise LaneHeld("changed")
+        code, _ = self.mutation(
+            ["/usr/bin/git", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+             "-C", str(lane_path), "restore", "--worktree", "--", *facts["deleted"]],
+            "fleet-lane-retire", selector, run_as=identity, timeout=max(20, self.deadline - self.monotonic()),
+            # Git ended by itself and holds no lock:  at worst some committed files are back.
+            settled=lambda code: code > 0 and not os.path.lexists(facts["worktree"] / "index.lock"))
+        if code:
+            raise LaneHeld("unreadable")
+        with self.lane_unknown_holds():
+            if self.lane_retire_clean(lane_path) or self.lane_retire_head(lane_path) != facts["head"]:
+                raise LaneHeld("changed")
+            self.lane_retire_process_check(lane_path, facts["worktree"], self.lane_retire_processes(), facts["inodes"])
+
+    def lane_retire_candidates(self, seconds, until):
+        """Lanes that pass every rule, as (path, stat).  Every lane gets the quick
+        checks;  those left are judged in full in an order that changes each
+        slot, so one not reached in time is not always the same one."""
+        self.lane_retire_sizes, self.lane_retire_entries, self.lane_retire_held = {}, {}, {}
+        self.lane_retire_checked = self.lane_retire_deferred = 0
+        root = self.path(LANE_DEPS_ROOT)
+        if not root.exists() or root.is_symlink() or self.protected(root):
+            return []
+        intended, real = self.intended_device(LANE_DEPS_ROOT), self.device_of(root)
+        if real != intended:
+            self.record_mismatch("fleet-lane-retire", LANE_DEPS_ROOT, intended, real, root)
+        if real is None:
+            return []
+        self.lane_retire_until = until
+        waiting = []
+
+        def hold(reason):
+            if reason == "deferred":
+                self.lane_retire_deferred += 1
+            else:
+                self.lane_retire_checked += 1
+                self.lane_retire_held[reason] = self.lane_retire_held.get(reason, 0) + 1
+
+        try:
+            processes = self.lane_retire_processes()
+        except LaneHeld:
+            processes = None  # Out of time:  every lane below is counted as deferred.
+        for repo in sorted(os.scandir(root), key=lambda e: e.name):
+            if repo.name.startswith((".", "_")) or not repo.is_dir(follow_symlinks=False):
+                continue
+            for lane in sorted(os.scandir(repo.path), key=lambda e: e.name):
+                self.check()
+                try:
+                    # Only linked worktrees (regular .git file), never primary clones.
+                    if (not lane.is_dir(follow_symlinks=False)
+                            or not stat.S_ISREG((Path(lane.path) / ".git").lstat().st_mode)):
+                        continue
+                except OSError:
+                    continue
+                try:
+                    if processes is None:
+                        raise LaneHeld("deferred")
+                    self.lane_retire_tick()
+                    info = lane.stat(follow_symlinks=False)
+                    if info.st_dev != real:
+                        raise LaneHeld("unusual-entry")
+                    self.lane_retire_quick(Path(lane.path), seconds, processes)
+                    waiting.append((f"{repo.name}/{lane.name}", Path(lane.path), info))
+                except LaneHeld as exc:
+                    hold(str(exc))
+                except (OSError, ValueError, RuntimeError):
+                    hold("unreadable")
+        slot = int(self.clock() // LANE_DEPS_SLOT)
+        waiting.sort(key=lambda lane: hashlib.sha256(os.fsencode(f"{slot}/{lane[0]}")).digest())
+        references = links = None
+        try:
+            if waiting:
+                references, links = self.lane_retire_references(), self.lane_retire_links()
+        except LaneHeld:
+            pass  # Out of time:  the first tick of each judgement defers its lane.
+        candidates = []
+        for _selector, path, info in waiting:
+            self.check()
+            try:
+                facts = self.lane_retire_judge(path, seconds, processes, references, links)
+            except LaneHeld as exc:
+                hold(str(exc))
+                continue
+            self.lane_retire_checked += 1
+            candidates.append((str(path), info))
+            self.lane_retire_sizes[str(path)] = facts["bytes"]
+            self.lane_retire_entries[str(path)] = facts["entries"]
+        return candidates
+
+    def remove_lanes(self, candidates, seconds, until, progress=None):
+        """Retire each lane with `git worktree remove`, never forced, after judging
+        it again from fresh facts and writing down how to restore it.  Branches
+        are never touched.  Lanes there is no time to finish wait whole."""
+        removed = 0
+        self.lane_retire_unstarted = self.lane_retire_kept = 0
+        self.lane_retire_until = until
+        for full_path, before in candidates:
+            self.check()
+            lane_path = Path(full_path)
+            selector = f"{lane_path.parent.name}/{lane_path.name}"
+            needed = lambda entries: LANE_RETIRE_RESERVE + entries / LANE_DEPS_TREE_RATE
+            if until - self.monotonic() < needed(self.lane_retire_entries[full_path]):
+                self.lane_retire_unstarted += 1
+                continue
+            try:
+                facts = self.lane_retire_judge(lane_path, seconds, self.lane_retire_processes(),
+                                               self.lane_retire_references(), self.lane_retire_links())
+                after = lane_path.lstat()
+                if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+                    raise LaneHeld("changed")
+                # The judgement took time;  the processes are read once more, last.
+                self.lane_retire_process_check(lane_path, facts["worktree"], self.lane_retire_processes(), facts["inodes"])
+            except (LaneHeld, FileNotFoundError) as exc:
+                if str(exc) == "deferred":
+                    self.lane_retire_unstarted += 1
+                else:
+                    self.lane_retire_kept += 1
+                continue
+            if until - self.monotonic() < needed(facts["entries"]):
+                self.lane_retire_unstarted += 1
+                continue
+            identity = self.lane_git_identity()
+            store = facts["worktree"].parent.parent
+            # No record, no removal:  append_audit raises and nothing is started.
+            self.audit({"event": "lane-retire", "at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                        "path": full_path, "branch": facts["branch"], "kept_by_branch": facts["kept_by"],
+                        "head": facts["head"], "git_common_dir": str(store), "bytes": facts["bytes"],
+                        "idle_days": facts["idle_days"], "restored_files": len(facts["deleted"])})
+            if facts["deleted"]:
+                try:
+                    self.lane_retire_restore(lane_path, selector, facts, identity)
+                except LaneHeld:
+                    self.lane_retire_kept += 1
+                    continue
+                if until - self.monotonic() < needed(facts["entries"]):
+                    self.lane_retire_unstarted += 1
+                    continue
+            code, _ = self.mutation(
+                ["/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", str(store.parent), "worktree", "remove", full_path],
+                "fleet-lane-retire", selector, run_as=identity, timeout=max(20, self.deadline - self.monotonic()),
+                # Git exits 128 when it refuses, before it deletes anything.  Once it
+                # has begun it drops the registration whatever happens, so 128 with
+                # both sides still in place is a lane left whole.
+                settled=lambda code: code == 128 and self.lane_git_binding(lane_path, identity[0]))
+            if code:
+                self.lane_retire_kept += 1
+                continue
+            if os.path.lexists(lane_path) or os.path.lexists(facts["worktree"]):
+                raise ValueError("lane remains after git reported its removal")
+            removed += 1
+            self.credit_removed_bytes(before.st_dev, facts["bytes"])
+            if progress is not None:
+                progress(removed)
+        return removed
+
     @staticmethod
     def timestamp(value):
         if not isinstance(value, str):
@@ -1500,6 +2092,8 @@ class Maintenance:
             if any(value is None for value in values):
                 return None
             return sum(values)
+        if strategy == "fleet-lane-retire":
+            return sum(self.lane_retire_sizes[path] for path, _ in candidates)
         if strategy == "fleet-lane-deps":
             if getattr(self, "lane_deps_truncated", False):
                 return None
@@ -1913,11 +2507,14 @@ class Maintenance:
         finally:
             os.close(fd)
 
-    def mutation(self, argv, strategy, identity):
+    def mutation(self, argv, strategy, identity, *, run_as=None, timeout=20, settled=None):
         """Write durable dispatch intent before a CLI can send daemon-side work.
 
         Parent death, CLI failure and ambiguous completion leave an extra lock
-        file that automatic dead-owner recovery must never remove.
+        file that automatic dead-owner recovery must never remove.  `run_as`
+        drops the command to that owner.  `settled` is for a local command with
+        no daemon behind it:  once that command has ended with an error, a True
+        answer for its exit code proves nothing is half done, and the code is returned.
         """
         self.check()
         if self.owner is None or json.loads((self.lock / "owner.json").read_text()) != self.owner:
@@ -1930,12 +2527,15 @@ class Maintenance:
             os.fsync(stream.fileno())
         self.sync_lock_directory()
         try:
-            code, output = self.runner(argv)
+            if run_as is None:
+                code, output = self.runner(argv)
+            else:
+                code, output = self.runner(argv, identity=run_as, timeout=timeout)
         except StopWork:
             raise
         except Exception as exc:
             raise StopWork("cleanup dispatch completion unconfirmed; operator inspection required") from exc
-        if code or self.uncertain_child:
+        if self.uncertain_child or (code and not (settled is not None and settled(code))):
             raise StopWork("cleanup dispatch completion unconfirmed; operator inspection required")
         # Success is the only automatic evidence that the synchronous daemon
         # request finished; a nonzero/exception/kill keeps the dispatch record.
@@ -2016,7 +2616,7 @@ class Maintenance:
         op.unlink()
         self.lock.rmdir()
 
-    def execute(self, mode="scheduled", strategies=("package-cache", "rotated-logs", "docker-build-cache", "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived", "agent-tmp-dirs", "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps"), confirm=False, dry_run=False, manual=False, lane_scope=None):
+    def execute(self, mode="scheduled", strategies=("package-cache", "rotated-logs", "docker-build-cache", "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived", "agent-tmp-dirs", "fleet-scratch", "fleet-agent-cache", "fleet-lane-retire", "fleet-lane-deps"), confirm=False, dry_run=False, manual=False, lane_scope=None):
         started = self.monotonic()
         before = self.disk()
         result = {"schema_version": VERSION, "tool": "hoghunter-server-maintenance", "mode": mode,
@@ -2071,7 +2671,12 @@ class Maintenance:
             if mode == "scheduled" and lane_rotation is None:
                 lane_partition = divmod(int(self.clock() // 86400), LANE_DEPS_SHARDS)
             result["pressure"] = pressure
-            if not pressure and not manual:
+            if not pressure and not manual and mode == "scheduled" and "fleet-lane-retire" in strategies:
+                # Idle lanes are retired whatever the disks say (HH-286);  every
+                # other strategy keeps its pressure gate.
+                strategies = requested_strategies = ("fleet-lane-retire",)
+                result["reason"] = "measured filesystems healthy; only idle lanes were checked"
+            elif not pressure and not manual:
                 healthy_skip = True
                 result["reason"] = "measured filesystems healthy; no cleanup inventory needed"
                 return result
@@ -2106,6 +2711,20 @@ class Maintenance:
                         candidates = self.dir_trees(strategy)
                     elif strategy == "fleet-scratch":
                         candidates = self.scratch_candidates()
+                    elif strategy == "fleet-lane-retire":
+                        days = self.lane_retire_days()
+                        if days is None:
+                            item.update(status="failed", reason="lane-retire.json is not usable; no lane was judged")
+                            continue
+                        item["min_idle_days"] = days
+                        retire_from = self.monotonic()
+                        retire_until = self.deadline - 5
+                        if len(strategies) > 1:
+                            retire_until = min(retire_until, retire_from + LANE_RETIRE_SHARE)
+                        candidates = self.lane_retire_candidates(
+                            days * 86400, retire_from + (retire_until - retire_from) * (0.5 if mutating else 1.0))
+                        item["lanes"] = {"checked": self.lane_retire_checked, "deferred": self.lane_retire_deferred}
+                        item["held"] = dict(sorted(self.lane_retire_held.items()))
                     elif strategy == "fleet-lane-deps":
                         if lane_scope is not None:
                             item["scope"] = {"kind": "lane", "lane": lane_scope}
@@ -2125,7 +2744,9 @@ class Maintenance:
                         item["lanes"] = {"checked": self.lane_deps_checked, "deferred": self.lane_deps_deferred}
                     else:
                         candidates = self.docker_candidates(strategy)
-                    truncated = (strategy == "fleet-lane-deps" and getattr(self, "lane_deps_truncated", False))
+                    truncated = (strategy == "fleet-lane-deps" and getattr(self, "lane_deps_truncated", False)
+                                 or strategy == "fleet-lane-retire" and self.lane_retire_deferred > 0
+                                 and self.lane_retire_checked == 0)
                     if truncated:
                         # Client result contract requires incomplete rows to be
                         # partial/failed with zero counts and no scan reclaim estimate.
@@ -2152,6 +2773,7 @@ class Maintenance:
                         # tree totals instead (HH-260).
                         tree_sizes = (getattr(self, "dir_tree_sizes", {}) if strategy in DIR_SPECS
                                       else getattr(self, "lane_dep_tree_sizes", {}) if strategy == "fleet-lane-deps"
+                                      else self.lane_retire_sizes if strategy == "fleet-lane-retire"
                                       else {})
                         item["filesystem_devices"] = sorted({int(s.st_dev) for _, s in candidates})
                         per_device = {}
@@ -2167,11 +2789,14 @@ class Maintenance:
                         item["reclaimable_bytes"] = sizes
                     # A lane left for the next run is said out loud:  "nothing eligible"
                     # must never stand in for "not looked at" (HH-295).
-                    waiting = self.lane_deps_deferred if strategy == "fleet-lane-deps" else 0
+                    waiting = (self.lane_deps_deferred if strategy == "fleet-lane-deps"
+                               else self.lane_retire_deferred if strategy == "fleet-lane-retire" else 0)
                     waiting_reason = f"{waiting} lanes were not fully checked and wait for the next run"
                     if not candidates:
                         if waiting:
                             item.update(status="partial", reason=waiting_reason)
+                        elif strategy == "fleet-lane-retire":
+                            item["reason"] = "no lane passed every retirement rule"
                         elif mismatches:
                             item["reason"] = "real filesystem differs from the intended filesystem; no action taken"
                         continue
@@ -2197,6 +2822,12 @@ class Maintenance:
                     elif strategy in DIR_SPECS:
                         item["removed_count"] = self.remove_dir_trees(strategy, candidates,
                             progress=lambda count: item.update(removed_count=count))
+                    elif strategy == "fleet-lane-retire":
+                        item["removed_count"] = self.remove_lanes(candidates, days * 86400, retire_until,
+                            progress=lambda count: item.update(removed_count=count))
+                        waiting += self.lane_retire_unstarted
+                        if waiting:
+                            item.update(status="partial", reason=f"{waiting} lanes wait for the next run")
                     elif strategy == "fleet-lane-deps":
                         self.lane_deps_partial = False
                         item["removed_count"] = self.remove_lane_deps(candidates,
@@ -2231,8 +2862,11 @@ class Maintenance:
                     if strategy == "fleet-lane-deps" and self.lane_deps_kept:
                         item["reason"] += (f"; kept {self.lane_deps_kept} of {len(candidates)} folders that changed "
                                            "or came back into use after the inventory")
+                    if strategy == "fleet-lane-retire" and self.lane_retire_kept:
+                        item["reason"] += f"; kept {self.lane_retire_kept} of {len(candidates)} lanes that failed the last check"
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
-                    touched = strategy == "fleet-lane-deps" and (self.lane_deps_touched or item["removed_count"])
+                    touched = (strategy == "fleet-lane-deps" and (self.lane_deps_touched or item["removed_count"])
+                               or strategy == "fleet-lane-retire" and item["removed_count"])
                     item.update(status="partial" if touched else "failed", reason=type(exc).__name__)
                 finally:
                     # Mismatch evidence recorded before an inventory

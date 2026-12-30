@@ -2538,6 +2538,7 @@ class TestHistoryRetention(unittest.TestCase):
         self.assertEqual(policy["janitor"]["pressure_free_gib"], 80)
         self.assertEqual(policy["janitor"]["crit_free_gib"], 45)
         self.assertEqual(policy["lanes"]["retire_min_days"], 3)
+        self.assertEqual(policy["lanes"]["retire_inactive_days"], 7)
         self.assertEqual(policy["resource_watch"]["clean_cooldown_sec"], 1800)
         self.assertEqual(policy["resource_watch"]["clean_cooldown_crit_sec"], 600)
         self.assertEqual(policy["pm2_logs_cap_mb"], 50)

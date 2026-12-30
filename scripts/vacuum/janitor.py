@@ -1,6 +1,6 @@
-"""Retire merged lanes.
+"""Retire merged lanes, and lanes that have been inactive for retire_inactive_days (HH-286).
 
-Candidates come ONLY from the lane doctor through vacuum.lanes.  The old heuristics (branch-name PR match,
+Candidates come ONLY from the lane doctor's report through vacuum.lanes.  The old heuristics (branch-name PR match,
 git status without --ignored, no unpushed or process check) are gone: a squash-merged branch name can be
 reused, an ignored env file or database is invisible to a plain git status, and a lane someone is standing
 in looked idle.  Removal is `git worktree remove` WITHOUT force; a non-zero exit is logged and the run
@@ -62,6 +62,8 @@ class RetirePlan:
     # The doctor's overall PR lookup status.  Not a gate, but a reader has to
     # be able to see that the report was partial.
     lookup_status: str = ""
+    # Inactive lanes the planning time did not reach; the next run looks again.
+    deferred: int = 0
 
     def as_dict(self) -> dict:
         return {
@@ -71,6 +73,7 @@ class RetirePlan:
             "report_generated_at": self.generated_at,
             "doctor_seconds": round(self.doctor_seconds, 1),
             "lookup_status": self.lookup_status,
+            "deferred": self.deferred,
             "candidates": [c.as_dict() for c in self.choices],
             "refused": list(self.refused),
         }
@@ -115,6 +118,7 @@ def plan_retire_worktrees(
         doctor_seconds=scan.doctor_seconds,
         dry_run=dry_run,
         lookup_status=scan.lookup_status,
+        deferred=scan.deferred,
     )
 
 
@@ -167,15 +171,19 @@ def apply_retire_worktrees(
     if not plan.ok:
         reason = plan.reason or "unknown reason"
         return RetireOutcome(0, 0, f"lane doctor unusable: {reason}; nothing removed", actions)
+    unread = ""
+    if plan.deferred:
+        unread = f"{plan.deferred} inactive lane{'s' if plan.deferred != 1 else ''} not checked for lack of time"
     if not plan.choices:
         note = f"no lanes eligible ({len(plan.refused)} refused)" if plan.refused else "no lanes eligible"
         held = _held_note(plan.refused)
-        return RetireOutcome(0, 0, f"{note}; {held}" if held else note, actions)
+        detail = "; ".join(part for part in (note, unread, held) if part)
+        return RetireOutcome(0, 0, detail, actions, bool(plan.deferred))
 
     ctx = lanes.LaneContext(home, keep_regex(cfg), lanes.lane_settings(cfg, home), runner, clock)
     retired = 0
     freed = 0
-    incomplete = False
+    incomplete = bool(plan.deferred)
     parts: list[str] = []
 
     def record(entry: dict[str, Any]) -> None:
@@ -203,7 +211,10 @@ def apply_retire_worktrees(
             record({"action": "would-retire", **choice.as_dict()})
             parts.append(f"would-retire {choice.path} ({size_text}) via {shlex.join(choice.command)}")
             continue
-        repo_root, why = lanes.recheck_for_removal(choice.path, choice.checkout, ctx)
+        if choice.inactive:
+            repo_root, why = lanes.recheck_for_removal(choice.path, choice.checkout, ctx, inactive=True)
+        else:
+            repo_root, why = lanes.recheck_for_removal(choice.path, choice.checkout, ctx)
         if why:
             record({"action": "skipped", "path": choice.path, "reason": why, "size_bytes": choice.size_bytes})
             parts.append(f"skipped {choice.path}: {why}")
@@ -239,6 +250,7 @@ def apply_retire_worktrees(
                 "path": choice.path,
                 "branch": choice.branch,
                 "head_sha": choice.head_sha,
+                "store": repo_root,
                 "size_bytes": choice.size_bytes,
                 "command": command,
                 "exit": 0,
@@ -246,7 +258,7 @@ def apply_retire_worktrees(
             }
         )
         parts.append(f"retired {choice.path} ({size_text}) via {command}")
-    held = _held_note(plan.refused)
+    held = "; ".join(part for part in (unread, _held_note(plan.refused)) if part)
     detail = _clip(parts, DETAIL_LIMIT - len(held)) if parts else "no worktrees retired"
     return RetireOutcome(retired, freed, f"{detail}; {held}" if held else detail, actions, incomplete)
 

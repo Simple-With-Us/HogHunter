@@ -727,6 +727,12 @@ class TestSettings(unittest.TestCase):
             settings = lanes.lane_settings({"lanes": {"retire_min_days": value}}, Path("/h"), env={})
             self.assertEqual(settings.retire_min_days, expected, value)
 
+    def test_inactive_days_are_bounded_and_default_to_seven(self) -> None:
+        self.assertEqual(lanes.lane_settings({}, Path("/h"), env={}).retire_inactive_days, 7.0)
+        for value, expected in ((1, 1.0), (90, 90.0), (0, 7.0), (91, 7.0), (7.5, 7.0), (True, 7.0), (None, 7.0), ("bad", 7.0)):
+            settings = lanes.lane_settings({"lanes": {"retire_inactive_days": value}}, Path("/h"), env={})
+            self.assertEqual((settings.retire_inactive_days, settings.retire_min_days), (expected, 3.0), value)
+
     def test_retention_env_uses_canonical_ascii_integer_strings_for_both_names(self) -> None:
         keys = (
             "hoghunter.maintain.janitor.retireMinDays",
@@ -3220,6 +3226,349 @@ class TestLaneStepShares(unittest.TestCase):
         self.assertGreater(result.bytes_freed, 0)  # the first lane's bytes, kept
         self.assertFalse(first.exists())
         self.assertTrue(second.exists())
+
+
+class TestInactiveRetirement(unittest.TestCase):
+    """HH-286: a lane with no merged PR retires after retire_inactive_days, and nothing in it can be lost.
+
+    The doctor never lists such a lane in cleaner_candidates, so every report here lists none."""
+
+    def setUp(self) -> None:
+        self.sb = Sandbox(self)
+        self.cfg = self.sb.cfg()
+        self.now = time.time() + 8 * 86400  # the lanes' files were written eight days ago
+        self.lane = self.sb.lane("claude-idle")
+
+    def row(self, lane=None, **over) -> dict:
+        over.setdefault("pr_state", "NONE")
+        over.setdefault("pr_number", None)
+        return self.sb.row(lane or self.lane, **over)
+
+    def doctor(self, rows, **top):
+        return doctor_returning(self.sb.report(rows, now=self.now, candidates=[], **top))
+
+    def plan(self, rows=None, runner=None, **top):
+        return plan_retire_worktrees(self.cfg, self.sb.home, runner or Runner(), clock=lambda: self.now,
+                                     doctor_runner=self.doctor(rows or [self.row()], **top))
+
+    def assert_kept(self, needle: str, plan=None, lane=None) -> None:
+        plan = plan or self.plan()
+        self.assertEqual(plan.choices, [])
+        self.assertIn(needle, refused_reason(plan, lane or self.lane))
+
+    def test_it_retires_and_the_record_can_restore_it(self) -> None:
+        head, branch = self.sb.head(self.lane), self.sb.branch(self.lane)
+        runner = Runner()
+        outcome = retire_worktrees(self.cfg, self.sb.home, runner, clock=lambda: self.now,
+                                   doctor_runner=self.doctor([self.row()]), data_dir=Path(self.cfg["data_dir"]))
+        self.assertEqual(outcome.retired, 1, outcome.detail)
+        self.assertFalse(self.lane.exists())
+        self.assertEqual(runner.removals(), [["git", "-C", str(self.sb.main), "worktree", "remove", str(self.lane)]])
+        entry = json.loads((Path(self.cfg["data_dir"]) / lanes.ACTION_LOG_NAME).read_text(encoding="utf-8"))
+        self.assertEqual((entry["action"], entry["branch"], entry["head_sha"], entry["store"]),
+                         ("retired", branch, head, str(self.sb.main)))
+        self.assertIn("inactive for 7 days or more", entry["reasons"])
+        self.assertIn(f"HEAD kept by refs/remotes/origin/{branch} and refs/heads/{branch}", entry["reasons"])
+        self.sb.git(entry["store"], "worktree", "add", "-q", entry["path"], entry["branch"])
+        self.assertEqual(self.sb.head(self.lane), head)
+
+    def test_the_age_is_the_configured_one_and_a_younger_lane_is_not_a_refusal(self) -> None:
+        for days, idle, age, count in ((7, 7.0, 7.0, 1), (7, 6.9, 30.0, 0), (7, 30.0, 6.9, 0), (7, None, 30.0, 0),
+                                       (20, 19.9, 30.0, 0)):
+            self.cfg["lanes"]["retire_inactive_days"] = days
+            plan = self.plan([self.row(idle_days=idle, lane_age_days=age)])
+            self.assertEqual((len(plan.choices), plan.refused), (count, []), (days, idle, age))
+
+    def test_pr_states(self) -> None:
+        review = {"safety": "NEEDS-REVIEW", "pr_number": 7}
+        for over in (
+            {"pr_state": "N/A", "pr_basis": "default branch"},
+            {"pr_state": "OPEN", "safety_reasons": ["open PR #7"], **review},
+            {"pr_state": "BEYOND-MERGED", "safety_reasons": ["commits beyond merged PR #7 (1 commit)"], **review},
+        ):
+            self.assertEqual(len(self.plan([self.row(**over)]).choices), 1, over)
+        for over, needle in (
+            ({"pr_state": "UNKNOWN"}, "PR state is 'UNKNOWN'"),
+            ({"pr_state": None}, "PR state is None"),
+            ({"pr_state": "N/A", "pr_basis": "not a fleet GitHub repo"}, "no PR lookup was made"),
+            ({"pr_state": "N/A"}, "no PR lookup was made"),
+            ({"pr_state": "OPEN", "safety_reasons": ["open PR #7", "dirty: 1 tracked-modified, 0 untracked"], **review},
+             "dirty"),
+            ({"pr_state": "OPEN", "safety_reasons": [], **review}, "safety is 'NEEDS-REVIEW'"),
+            ({"safety": "NEEDS-REVIEW"}, "safety is 'NEEDS-REVIEW'"),
+            ({"safety": "UNKNOWN", "safety_reasons": ["open PR #7"]}, "safety is 'UNKNOWN'"),
+            ({"head_sha": None}, "head sha"),
+            ({"janitor_keep": True}, "keep marker"),
+            ({"active": True}, "process is using"),
+        ):
+            self.assert_kept(needle, self.plan([self.row(**over)]))
+        self.assert_kept("gh lookup", self.plan(gh_repos={REPO_SLUG: "failed"}))
+        # A merged lane the doctor did not list belongs to the merged path and its own retention.
+        plan = self.plan([self.row(pr_state="MERGED")])
+        self.assertEqual((plan.choices, plan.refused), ([], []))
+
+    def test_a_closed_pr_is_held_for_the_owner(self) -> None:
+        plan = self.plan([self.row(pr_state="CLOSED", pr_number=7)])
+        self.assert_kept("PR #7 was closed without merging; held for the owner to decide", plan)
+        self.assertTrue(plan.refused[0]["held"])
+
+    def test_head_must_be_on_origin_and_on_a_local_branch(self) -> None:
+        branch = self.sb.branch(self.lane)
+        # Another remote holds the commit; origin does not.
+        self.sb.git(self.lane, "update-ref", f"refs/remotes/fork/{branch}", "HEAD")
+        self.sb.git(self.lane, "update-ref", "-d", f"refs/remotes/origin/{branch}")
+        self.assert_kept("HEAD is not reachable from a branch of origin")
+        self.sb.git(self.lane, "update-ref", "-d", f"refs/remotes/fork/{branch}")
+        self.assert_kept("unpushed commits: 1")
+        # Origin holds it, and no local branch does.
+        self.sb.git(self.lane, "update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+        self.sb.git(self.lane, "checkout", "-q", "--detach")
+        self.sb.git(self.sb.main, "branch", "-q", "-D", branch)
+        self.assert_kept("HEAD is not reachable from a local branch", self.plan([self.row(branch=None)]))
+        self.sb.git(self.sb.main, "branch", "-q", "keeper", self.sb.head(self.lane))
+        self.assertEqual(len(self.plan([self.row(branch=None)]).choices), 1)
+
+    def test_an_unreadable_ref_listing_keeps_the_lane(self) -> None:
+        class Broken(Runner):
+            def __call__(self, argv, **kwargs):
+                if "for-each-ref" in argv:
+                    return subprocess.CompletedProcess(argv, 128, "", "fatal")
+                return super().__call__(argv, **kwargs)
+
+        self.assert_kept("for-each-ref: git exited 128", self.plan(runner=Broken()))
+
+    def test_the_live_refusals_still_apply(self) -> None:
+        for name, needle in ((".env", "ignored local state"), ("notes.txt", "untracked files"), (".janitor-keep", "keep marker")):
+            (self.lane / name).write_text("x\n", encoding="utf-8")
+            self.assert_kept(needle)
+            (self.lane / name).unlink()
+        self.assert_kept("working directory", self.plan(runner=Runner(lsof_paths=["/", str(self.lane)])))
+        self.assert_kept("process check failed", self.plan(runner=Runner(lsof_rc=2)))
+        self.assert_kept("treated as busy", self.plan(runner=Runner(pgrep_rc=2)))
+        os.utime(self.lane / "README.md", (self.now - 86400, self.now - 86400))
+        self.assert_kept("files changed within 7 days")
+        os.utime(self.lane / "README.md", (self.now - 8 * 86400,) * 2)
+        self.sb.git(self.lane, "update-index", "--skip-worktree", "README.md")
+        self.assert_kept("index flags")
+        self.sb.git(self.lane, "update-index", "--no-skip-worktree", "README.md")
+        self.sb.git(self.sb.main, "worktree", "lock", str(self.lane))
+        self.assert_kept("locked")
+
+    def test_other_seats_live_work_is_never_retired(self) -> None:
+        for rel in ("Code/App/.muse/worktrees/one", "apps/botfleet-two"):
+            path = self.sb.home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self.sb.git(self.sb.main, "worktree", "add", "-q", "-b", "peer/" + path.name, str(path))
+            self.sb.push(path)
+            self.assert_kept("another seat's live work", self.plan([self.row(path)]), path)
+
+    def test_the_inactive_rules_are_asked_again_at_the_removal(self) -> None:
+        plan = self.plan()
+        self.assertEqual(len(plan.choices), 1)
+        branch = self.sb.branch(self.lane)
+        self.sb.git(self.lane, "update-ref", f"refs/remotes/fork/{branch}", "HEAD")
+        self.sb.git(self.lane, "update-ref", "-d", f"refs/remotes/origin/{branch}")
+        outcome = apply_retire_worktrees(plan, self.cfg, self.sb.home, Runner(), clock=lambda: self.now)
+        self.assertEqual(outcome.retired, 0)
+        self.assertIn("not reachable from a branch of origin", outcome.detail)
+        self.assertTrue(self.lane.exists())
+
+    def test_planning_inactive_lanes_leaves_time_to_retire(self) -> None:
+        """The sweep may not spend the whole step: merged lanes and the inactive ones it reached still go."""
+        merged = self.sb.lane("claude-merged")
+        more = [self.sb.lane(f"claude-idle-{n}") for n in range(5)]
+        rows = [self.sb.row(merged)] + [self.row(lane) for lane in (self.lane, *more)]
+        ticks = [0.0]
+        real = lanes.recheck_for_removal
+
+        def slow(path, co, ctx, notes=None, inactive=False):
+            if notes is not None and inactive:
+                ticks[0] += 60  # each inactive lane's planning takes a minute
+            return real(path, co, ctx, notes, inactive)
+
+        with budget.scope(budget.WorkBudget(390, lambda: ticks[0])), patch("vacuum.lanes.recheck_for_removal", side_effect=slow):
+            outcome = retire_worktrees(
+                self.cfg, self.sb.home, Runner(), clock=lambda: self.now,
+                doctor_runner=doctor_returning(self.sb.report(rows, now=self.now, candidates=[str(merged)])))
+        # Half of 390 s is 195 s: three lanes planned, the fourth cut off, and three never checked.
+        self.assertEqual((outcome.retired, outcome.incomplete), (4, True), outcome.detail)
+        self.assertFalse(merged.exists())
+        self.assertIn("3 inactive lanes not checked for lack of time", outcome.detail)
+        # Too little time to plan and still remove: nothing is started, and the step does not fail.
+        with budget.scope(budget.WorkBudget(140, lambda: ticks[0])):
+            plan = self.plan([self.row(lane) for lane in (self.lane, *more) if lane.exists()])
+        self.assertEqual((plan.ok, plan.choices, plan.deferred), (True, [], 3))
+
+
+class TestXcodeOutput(unittest.TestCase):
+    """HH-286: Xcode build output goes from a lane idle for retire_inactive_days, unsaved edits or not."""
+
+    def setUp(self) -> None:
+        self.sb = Sandbox(self)
+        self.cfg = self.sb.cfg()
+        self.now = time.time() + 8 * 86400
+        self.lane = self.sb.lane("claude-xcode")
+        (self.lane / "README.md").write_text("unsaved edit\n", encoding="utf-8")
+
+    def build(self, rel: str, *extra: str) -> Path:
+        root = self.lane / rel
+        TestDerivedDataContents.put(root, "Build/Intermediates.noindex/a.o", "ModuleCache.noindex/m.pcm", "info.plist", *extra)
+        return root
+
+    def row(self, **over) -> dict:
+        over = {"pr_state": "OPEN", "safety": "NEEDS-REVIEW", "dirty_tracked": 1, **over}
+        return self.sb.row(self.lane, **over)
+
+    def run_step(self, runner=None, dry_run=False, now=None, **over):
+        now = now or self.now
+        engine = VacuumEngine(self.cfg, self.sb.home, runner=runner or Runner(), clock=lambda: now,
+                              doctor_runner=doctor_returning(self.sb.report([self.row(**over)], now=now, candidates=[])))
+        return engine, engine._pressure_apps_deps(dry_run=dry_run)
+
+    def assert_kept(self, root: Path, needle: str, **kwargs) -> None:
+        engine, _ = self.run_step(dry_run=True, **kwargs)
+        reasons = [a["reason"] for a in engine.plan if a["action"] == "refused"]
+        self.assertTrue(any(needle in r for r in reasons), (needle, reasons))
+        self.run_step(**kwargs)
+        self.assertTrue((root / "Build/Intermediates.noindex/a.o").is_file(), needle)
+
+    def test_it_goes_whatever_it_is_called_and_the_edits_stay(self) -> None:
+        roots = [self.build(rel) for rel in (".verification/DerivedData", "ios/.derived-data-mac", ".clutch-verification/iphone", "a/b/c")]
+        deep = self.build("a/b/x/d")
+        (self.lane / "node_modules").mkdir()
+        (self.lane / "node_modules" / "pkg.js").write_text("x\n", encoding="utf-8")
+        (self.lane / ".verification" / "shot.png").write_text("proof\n", encoding="utf-8")
+        _engine, (freed, reason, status) = self.run_step()
+        self.assertEqual(status, StepStatus.RAN, reason)
+        self.assertGreater(freed, 0)
+        self.assertEqual([r for r in roots if r.exists()], [])
+        self.assertTrue(deep.exists(), "four folders down is past the search")
+        self.assertEqual((self.lane / "README.md").read_text(encoding="utf-8"), "unsaved edit\n")
+        self.assertTrue((self.lane / ".verification" / "shot.png").exists())
+        self.assertTrue((self.lane / "node_modules" / "pkg.js").exists(), "node_modules still needs a clean tree")
+        rows = (Path(self.cfg["data_dir"]) / lanes.ACTION_LOG_NAME).read_text(encoding="utf-8").splitlines()
+        self.assertEqual({json.loads(r)["path"] for r in rows}, {str(r) for r in roots})
+
+    def test_a_clean_lane_loses_both_kinds(self) -> None:
+        self.sb.git(self.lane, "checkout", "-q", "README.md")
+        root = self.build("ios/.dd")
+        (self.lane / "node_modules").mkdir()
+        (self.lane / "node_modules" / "pkg.js").write_text("x\n", encoding="utf-8")
+        self.run_step(dirty_tracked=0)
+        self.assertFalse(root.exists())
+        self.assertFalse((self.lane / "node_modules").exists())
+
+    def test_report_facts_keep_it(self) -> None:
+        root = self.build("dd")
+        for over, needle in (
+            # A lane too young for this is judged by the dependency rule alone, which names its own reason.
+            ({"idle_days": 6.9}, "tracked tree is not known clean"),
+            ({"lane_age_days": 6.9}, "tracked tree is not known clean"),
+            ({"locked": True}, "tracked tree is not known clean"),
+            ({"location_class": "MANAGED"}, ""),
+            ({"janitor_keep": True}, "keep marker"),
+            ({"cwd_procs": [1]}, "process is using"),
+            ({"head_sha": SHA_A}, "HEAD moved"),
+        ):
+            if needle:
+                self.assert_kept(root, needle, **over)
+            else:  # a harness worktree is not even listed
+                self.run_step(**over)
+                self.assertTrue(root.exists(), over)
+
+    def test_contents_that_are_not_xcodes_keep_it(self) -> None:
+        for name, needle in (("proof/shot.png", "not Xcode's own output"), ("notes.txt", "not Xcode's own output"),
+                             ("Build/.janitor-keep", "keep marker")):
+            root = self.build("shots", name)
+            self.assert_kept(root, needle)
+            shutil.rmtree(root)
+        root = self.build("spm")
+        nested_clone(root / "SourcePackages" / "checkouts" / "Pkg")
+        self.assert_kept(root, "nested git repository")
+
+    def test_a_folder_that_only_looks_the_part_is_not_a_target(self) -> None:
+        real = self.sb.root / "elsewhere"
+        TestDerivedDataContents.put(real, "ModuleCache.noindex/m.pcm")
+        (self.lane / "linked").symlink_to(real)
+        TestDerivedDataContents.put(self.lane / "DerivedData", "Build/Products/app")
+        (self.lane / "half").mkdir()
+        (self.lane / "half" / "ModuleCache.noindex").symlink_to(real / "ModuleCache.noindex")
+        self.assertEqual(lanes.find_xcode_output(str(self.lane)), [])
+        nested_clone(self.lane / "clone")
+        TestDerivedDataContents.put(self.lane / "clone" / "dd", "ModuleCache.noindex/m.pcm")
+        self.assertEqual(lanes.find_xcode_output(str(self.lane)), [])
+
+    def test_a_tracked_file_inside_keeps_it(self) -> None:
+        root = self.build("dd")
+        self.sb.git(self.lane, "add", "dd/info.plist")
+        self.sb.git(self.lane, "commit", "-q", "-m", "track one")
+        self.assert_kept(root, "git tracks files in it")
+
+    def test_a_keep_marker_above_it_keeps_it(self) -> None:
+        root = self.build(".verification/dd")
+        (self.lane / ".verification" / ".janitor-keep").write_text("", encoding="utf-8")
+        self.assert_kept(root, "keep marker in")
+
+    def test_a_recent_change_inside_or_in_the_source_keeps_it(self) -> None:
+        root = self.build("dd")
+        recent = (self.now - 86400, self.now - 86400)
+        os.utime(root / "Build/Intermediates.noindex/a.o", recent)
+        self.assert_kept(root, "build output changed within 7 days")
+        os.utime(root / "Build/Intermediates.noindex/a.o", (self.now - 8 * 86400,) * 2)
+        os.utime(self.lane / "README.md", recent)
+        self.assert_kept(root, "files changed within 7 days")
+        os.utime(self.lane / "README.md", (self.now - 8 * 86400,) * 2)
+        self.run_step()
+        self.assertFalse(root.exists())
+
+    def test_open_files_and_failed_looks_keep_it(self) -> None:
+        root = self.build("dd")
+
+        class Open(Runner):
+            """The working-directory look answers; the system-wide listing gives what the test says."""
+
+            def __init__(self, rc=0, paths=("/bin/sh",)):
+                super().__init__()
+                self.rc, self.paths = rc, paths
+
+            def __call__(self, argv, **kwargs):
+                if argv == ["lsof", "-F", "pfn"]:
+                    if self.rc is None:
+                        raise subprocess.TimeoutExpired(argv, 1)
+                    return subprocess.CompletedProcess(argv, self.rc, "p1\n" + "".join(f"f3\nn{p}\n" for p in self.paths), "")
+                return super().__call__(argv, **kwargs)
+
+        for runner, needle in (
+            (Open(paths=("/bin/sh", str(root / "info.plist"))), "has a file open in the lane"),
+            (Open(paths=(str(self.lane / "tool"),)), "has a file open in the lane"),
+            (Open(rc=1), "open-file check failed: lsof exited 1"),
+            (Open(rc=None), "open-file check failed"),
+            (Open(paths=()), "open-file check failed: lsof listed no open files"),
+        ):
+            self.assert_kept(root, needle, runner=runner)
+        for runner in (Runner(pgrep_rc=0), Runner(pgrep_rc=2), Runner(lsof_rc=2), Runner(lsof_paths=[str(self.lane)])):
+            self.run_step(runner=runner)
+            self.assertTrue(root.exists())
+        self.run_step(runner=Open(paths=(str(self.lane) + "-other/file",)))
+        self.assertFalse(root.exists())
+
+    def test_a_relative_open_name_is_read_against_its_process_folder(self) -> None:
+        names = lanes._open_names("p1\nfcwd\nn/Top\nf3\nnlanes/x/dd/a.o\nf4\nnlocalhost:80\np2\nf3\nn./b\nf4\nn/abs\n")
+        self.assertEqual(names, ["/top", "/top/lanes/x/dd/a.o", "/top/localhost:80", "/abs"])
+
+    def test_open_file_look_refuses_without_a_usable_lsof_or_path(self) -> None:
+        runner = Runner()
+        with patch.object(lanes.budget, "_stuck_executables", {"lsof"}):
+            self.assertIn("lsof is stuck", lanes._live_open_files(str(self.lane), self.sb.ctx(runner=runner)))
+        self.assertEqual(runner.calls, [])
+        self.assertIn("lsof escapes", lanes._live_open_files(str(self.lane) + "-\u00e9", self.sb.ctx(runner=runner)))
+        self.assertEqual(runner.calls, [])
+
+    def test_another_seats_live_work_keeps_it(self) -> None:
+        path = self.sb.home / "apps" / "botfleet-one"
+        self.sb.git(self.sb.main, "worktree", "add", "-q", "-b", "peer/one", str(path))
+        self.lane = path
+        self.assert_kept(self.build("dd"), "another seat's live work")
 
 
 # --------------------------------------------------------------------------- CLI dry run

@@ -143,6 +143,9 @@ DEFAULT_LANES: dict[str, Any] = {
     # Three days is the floor the owner runs with, and config/robotic-vacuum.json
     # ships the same number; the two must not drift apart.
     "retire_min_days": 3,
+    # A lane with no merged PR retires once it has been idle this long, with nothing uncommitted and every commit
+    # on origin; Xcode build output in a lane idle this long goes too (owner, Dec 29, 2026; HH-286).  1 to 90.
+    "retire_inactive_days": 7,
 }
 
 # Steps that stay off until the owner turns them on (--set-step STEP on).  iOS DeviceSupport is a Mode 3 item in

@@ -26,6 +26,42 @@ sudo -n /usr/local/sbin/hoghunter-maintain scan --manual --strategy fleet-lane-d
 
 The selector accepts two plain names and is unavailable to scheduled runs or other strategies.  Git checks run with the verified checkout owner’s UID, primary group and fleet access after validating both sides of the worktree registration.  Every candidate must be ignored and contain no tracked files, including on recheck.  The parent retains its system-wide open-file and cwd checks.  A Git refusal preserves the tree.  A directory that remains after some files were unlinked is reported as partial.
 
+## Idle Lane Retirement
+
+`fleet-lane-retire` (HH-286, approved by the owner on December 29, 2026) removes a whole linked worktree at `/mnt/fleet-extra/apps/lanes/<Repo>/<name>` once nobody uses it and nothing in it can be lost.  It is the one strategy that a scheduled run performs even when neither disk is under pressure; on a healthy host it is the only one that runs.  Any fact that cannot be read keeps the lane.  The row counts the lanes it kept under `held`, by the reason below, and never names one.
+
+| Rule | `held` reason |
+| --- | --- |
+| Both sides of the worktree registration agree and belong to the lane owner | `invalid-registration` |
+| No `.janitor-keep` on the lane, a parent or anything inside; not locked with `git worktree lock` | `keep-marker`, `locked` |
+| No merge, rebase, cherry-pick, revert or bisect in progress, and no Git lock file | `operation-in-progress` |
+| No refs that exist only in this worktree, no submodule, no repository inside it | `private-refs`, `submodule`, `nested-repository` |
+| `HEAD`, its reflog and every entry in the tree, ignored ones and folders too, are at least seven days old by mtime and ctime | `recently-active` |
+| Every commit named in the worktree's own HEAD log is on a branch, a remote ref or a tag, because removing the worktree deletes that log | `reflog-only-work` |
+| No process has its working directory, an open file, a mapping, a mount or a command-line argument in it | `in-use` |
+| At most 400,000 entries; only files, folders and links on this disk; every folder can be emptied by the owner | `too-large`, `unusual-entry`, `not-removable` |
+| `git status` is empty, untracked files included, except for the deletions described below, and no index entry is assume-unchanged or skip-worktree | `uncommitted`, `hidden-index-entry` |
+| Everything Git ignores is in a folder a tool rebuilds (the lane dependency names, tool caches, Cargo `target`) that holds no committed file, or is `*.pyc`, `*.tsbuildinfo` or `.DS_Store` | `ignored-files` |
+| `origin` fetches from and pushes to github.com, and every commit of `HEAD` is on an `origin` branch as of the last push or fetch | `not-on-github`, `unpushed` |
+| `HEAD` is reachable from a local branch, which is never deleted | `no-local-branch` |
+| No systemd unit, cron file or installed script names it, and no other lane links into it (three levels of each lane, and the packages in each `node_modules` met there) | `referenced`, `references-unknown` |
+
+The GitHub check reads the local remote-tracking refs.  It makes no network call and needs no credential.  A squash-merged lane whose remote branch was deleted and pruned therefore stays, as `unpushed`.
+
+A cleaner once deleted committed files from `build` and `__pycache__` folders in many lanes.  A lane counts as clean when its only changes are unstaged deletions of such files (at most 1,000) and nothing is staged.  Every other rule, the idle age included, is judged before anything is written.  After the audit record, `git restore` puts back exactly those files as the lane's owner, and Git must then report a clean lane on the same commit with no process in it; otherwise the lane stays, with its committed files back.  The audit record's `restored_files` is the number of files to be put back.
+
+Every rule runs in the inventory and again, from fresh facts, right before each removal, with the process list read last.  The removal is `git worktree remove` without `--force`, run as the lane's owner under the dispatch record.  Before it, the audit log gets a `lane-retire` record with the path, branch, head, Git store, bytes and idle days; without that record nothing is removed.  To restore a lane:
+
+```sh
+git --git-dir <git_common_dir> worktree add <path> <branch>
+```
+
+When `branch` is null the lane was on a detached head: use `worktree add --detach <path> <head>`.  If Git refuses with exit code 128 and the registration is still whole, the lane was left untouched and counts as kept.  A restore that ends with an error and leaves no index lock also only keeps the lane.  These are the two exceptions to the rule that only a zero exit clears a dispatch record.  Any other failure keeps the dispatch record and the lock for inspection, as for every mutation.
+
+It uses at most 30 seconds of the work budget while other strategies are selected, half of it for the inventory, and the whole budget when it runs alone.  A removal needs 10 seconds plus one for every 8,000 entries.  Lanes left over are counted in `lanes.deferred` or in the row's reason and make the row `partial`; the order changes in every four-hour slot.
+
+To change the floor, write `{"min_idle_days": N}` (1 to 90) to `/etc/hoghunter/lane-retire.json`.  The file and its folder must be owned by root and not writable by group or others.  A file that is present but not usable turns the strategy off, and its row reports `failed`.
+
 ## Invocation
 
 ```sh
@@ -35,7 +71,7 @@ sudo -n /usr/local/sbin/hoghunter-maintain run --strategy package-cache --confir
 sudo -n /usr/local/sbin/hoghunter-maintain run --strategy package-cache --confirm
 ```
 
-All invocations remain pressure-gated unless scan, plan or run explicitly includes `--manual`.  `run` requires at least one named strategy and confirmation.  Duplicate or unknown strategies fail closed.   `scan`, `plan`, and `--dry-run` never acquire locks, create status files or write audits; their inventory commands are read only.  Docker's own read commands may maintain its internal client metadata.
+All invocations remain pressure-gated unless scan, plan or run explicitly includes `--manual`, except that a scheduled run always performs `fleet-lane-retire`.  `run` requires at least one named strategy and confirmation.  Duplicate or unknown strategies fail closed.   `scan`, `plan`, and `--dry-run` never acquire locks, create status files or write audits; their inventory commands are read only.  Docker's own read commands may maintain its internal client metadata.
 
 | Strategy | Eligibility | Deletion |
 | --- | --- | --- |
@@ -47,6 +83,7 @@ All invocations remain pressure-gated unless scan, plan or run explicitly includ
 | `fleet-scratch` | Single-link regular files untouched for at least three days under `/mnt/fleet-extra/apps/scratch`, `/mnt/fleet-extra/agent-cache/tmp`, and `/mnt/fleet-extra/scratch` (skipping `.git` checkouts/worktree markers, `node_modules`, `bin`/`bin-shim`/`node26bin`, `.janitor-keep`, and archive/backup/db/recovery artifacts such as `.tar.*`, `.tgz`, `.zip`, `.sql`, `.sqlite*`, `.bak`, `*recovery*`, `*backup*`, `*salvage*`); not open | Unlink exact unchanged files through their parent directory descriptor |
 | `fleet-agent-cache` | Single-link regular files untouched for at least seven days under `/mnt/fleet-extra/agent-cache/{cache/uv,cache/pip,cache/node-gyp,cache/ms-playwright,cache/prisma,uv,pip}`, `/home/jay/.cache/{uv,pip}`, and `/root/.cache/{uv,pip}` (per-root 400,000-entry walk budget); not open | Unlink exact unchanged files through their parent directory descriptor |
 | `fleet-lane-deps` | Untracked regenerable dependency/build directories matching `scripts/vacuum/lanes.py` `REGENERABLE_NAMES` less `DerivedData` (`node_modules`, `.next`, `.turbo`, `dist`, `build`, `.gradle`, `Pods`, `__pycache__`, `.venv`, `.pytest_cache` — never removal-only `.mypy_cache`/`.ruff_cache`, with every candidate requiring `git check-ignore`, and Cargo `target` with sibling `Cargo.toml`) inside linked worktrees under `/mnt/fleet-extra/apps/lanes` (depth <= 2 outer dir scan, regular `.git` file, `git ls-files` clean failing closed on probe errors/truncation, whole tree untouched for the age floor above, lane idle for 24 hours, no nested `.git`, no keep marker, not open/cwd; bounded per lane at 1,000,000 entries, and a lane past its bound is deferred) | Unlink entries bottom-up through `O_DIRECTORY \| O_NOFOLLOW` parent fds, largest folder first; credit `removed_count` per removed folder (`st_nlink == 1` regular file bytes only) |
+| `fleet-lane-retire` | Whole linked worktrees idle for seven days that pass every rule in Idle Lane Retirement above; runs on schedule without disk pressure | `git worktree remove` without `--force`, as the lane's owner, after an audit record; branches are never deleted |
 | `stale-tmp` | Single-link regular files directly in `/tmp`; mtime and ctime at least seven days old (chosen default); not open; directories and nested files untouched | Unlink exact unchanged files |
 | `agent-tmp-dirs` | Whole orphaned agent scratch **directories** directly in `/tmp` (HH-260): the directory and every entry inside (bounded walk, 2,000 entries) untouched for at least seven days; name not on the system denylist (`.X11-unix`, `.ICE-unix`, `.font-unix`, `.Test-unix`, `.XIM-unix`, `snap-private-tmp`, and the `systemd-private-` / `snap.` prefixes); no symlink or other non-regular entry inside; nothing inside open and the directory not any process's cwd; no keep marker. **Report-only in every mode** until the owner agrees the directory naming; `AGENT_TMP_DIRS_REPORT_ONLY` in `maintain.py` is that decision. The report counts the trees and their bytes under the filesystem that really holds them (the `/tmp` tmpfs), separately from the root filesystem | Per-tree revalidation at removal time (unchanged stat, fresh bounded walk, nothing open, nothing fresh), then files unlinked through their own parent directory descriptor and directories removed bottom-up; hard-linked files are unlinked but never credited bytes |
 | `apt-crash` | Single-link `*.crash` files in `/var/crash`; mtime and ctime at least seven days old (chosen default); not open | Unlink exact unchanged files |

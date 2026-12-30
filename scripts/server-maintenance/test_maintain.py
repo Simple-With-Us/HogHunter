@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 import signal
@@ -221,7 +222,8 @@ class MaintenanceTests(unittest.TestCase):
     def test_healthy_does_not_inventory_run_or_lock(self):
         self.pressure.update(free_bytes=60 * 1024**3, used_percent=40)
         self.tool.files = lambda _: self.fail("healthy path scanned filesystem")
-        result = self.tool.execute()
+        # Idle lane retirement is the one scheduled exception (HH-286), tested on its own.
+        result = self.tool.execute(strategies=[s for s in m.STRATEGIES if s != "fleet-lane-retire"])
         self.assertEqual(result["status"], "skipped")
         self.assertEqual(list((self.root / "run").iterdir()), [])
         self.assertEqual(self.commands, [])
@@ -1408,6 +1410,496 @@ class MaintenanceTests(unittest.TestCase):
         # ServerMaintenanceControl.swift: an incomplete row may carry no counts.
         self.assertTrue(row["inventory_complete"])
 
+    def retire_git(self, root, *args):
+        return subprocess.run(["/usr/bin/git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                               *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                              env={"HOME": str(self.root), "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}).stdout.strip()
+
+    def retire_fixture(self, slug="done", repo="App"):
+        """A real linked worktree that passes every rule once the clock is 30 days on."""
+        store = self.tool.path(f"/mnt/fleet-extra/Code/{repo}")
+        if not store.exists():
+            store.mkdir(parents=True)
+            self.retire_git(store, "init", "-b", "main")
+            (store / ".gitignore").write_text("node_modules/\n*.pyc\n.env\n*.sqlite\ntarget/\n")
+            (store / "a.txt").write_text("tracked")
+            self.retire_git(store, "add", ".")
+            self.retire_git(store, "commit", "-m", "fixture")
+            self.retire_git(store, "remote", "add", "origin", f"https://github.com/example/{repo}.git")
+        lane = self.tool.path(f"/mnt/fleet-extra/apps/lanes/{repo}/{slug}")
+        lane.parent.mkdir(parents=True, exist_ok=True)
+        self.retire_git(store, "worktree", "add", "-b", f"claude/{slug}", str(lane))
+        (lane / "b.txt").write_text("work")
+        self.retire_git(lane, "add", ".")
+        self.retire_git(lane, "commit", "-m", "work")
+        self.retire_git(store, "update-ref", f"refs/remotes/origin/claude/{slug}", f"refs/heads/claude/{slug}")
+        (lane / "node_modules/x").mkdir(parents=True)
+        (lane / "node_modules/x/i.js").write_bytes(b"12345")
+        (lane / "m.pyc").write_bytes(b"1")
+        (self.root / "proc").mkdir(exist_ok=True)
+        self.tool.runner = lambda argv, **k: (self.commands.append(argv), self.tool.command(
+            argv, identity=(None, None, None), timeout=k.get("timeout", 20)))[1]
+        self.now = time.time() + 30 * 86400
+        return store, lane
+
+    def retire(self, mode="scan", **options):
+        options.setdefault("manual", mode != "scheduled")
+        result = self.tool.execute(mode, ["fleet-lane-retire"], mode == "run", **options)
+        return result, result["strategies"][0]
+
+    def fake_process(self, pid=4242, cmdline=b"node\0", maps=b"", mountinfo=b""):
+        base = self.root / "proc" / str(pid)
+        (base / "fd").mkdir(parents=True, exist_ok=True)
+        (base / "ns").mkdir(exist_ok=True)
+        for name, data in (("cmdline", cmdline), ("maps", maps), ("mountinfo", mountinfo)):
+            (base / name).write_bytes(data)
+        if not (base / "ns/mnt").is_symlink():
+            (base / "ns/mnt").symlink_to("mnt:[1]")
+        return base
+
+    def test_retire_removes_a_finished_lane_keeps_its_branch_and_audits_first(self):
+        store, lane = self.retire_fixture()
+        head = self.retire_git(lane, "rev-parse", "HEAD")
+        records = []
+        def audit(record):
+            records.append(record)
+            if record["event"] == "lane-retire":
+                self.assertTrue(lane.exists(), "the record comes before the removal")
+        self.tool.audit = audit
+        result, row = self.retire("run")
+        self.assertEqual((result["status"], row["status"], row["candidate_count"], row["removed_count"]), ("ran", "ran", 1, 1), row)
+        self.assertFalse(lane.exists())
+        self.assertGreaterEqual(result["removed_file_bytes"], 5)
+        self.assertTrue(result["lock"]["released"])
+        record = next(r for r in records if r["event"] == "lane-retire")
+        self.assertEqual((record["path"], record["branch"], record["head"], record["git_common_dir"], record["idle_days"]),
+                         (str(lane), "claude/done", head, str(store / ".git"), 30))
+        self.assertEqual(self.retire_git(store, "rev-parse", "claude/done"), head)
+        removal = [c for c in self.commands if "remove" in c]
+        self.assertEqual(len(removal), 1)
+        self.assertFalse({"--force", "-f"}.intersection(removal[0]))
+        self.assertFalse(any({"prune", "gc", "branch"}.intersection(c) for c in self.commands))
+        self.assertNotIn(str(lane), json.dumps(result))
+        # The audit record alone is enough to bring it back.
+        self.retire_git(store, "--git-dir", record["git_common_dir"], "worktree", "add", record["path"], record["branch"])
+        self.assertEqual((lane / "b.txt").read_text(), "work")
+
+    def test_retire_reads_only_in_scan_plan_and_dry_run(self):
+        _store, lane = self.retire_fixture()
+        self.tool.audit = lambda _: self.fail("a read-only mode wrote an audit")
+        for mode, dry in (("scan", False), ("plan", False), ("run", True), ("scheduled", True)):
+            result, row = self.retire(mode, dry_run=dry)
+            self.assertEqual((result["status"], row["candidate_count"], row["removed_count"]), ("planned", 1, 0))
+        self.assertGreaterEqual(row["reclaimable_bytes"], 5)
+        self.assertTrue(lane.exists())
+        self.assertFalse(any("remove" in c for c in self.commands))
+        self.assertEqual(list((self.root / "run").iterdir()), [])
+
+    def test_retire_without_an_audit_record_removes_nothing(self):
+        _store, lane = self.retire_fixture()
+        def audit(record):
+            if record["event"] == "lane-retire":
+                raise OSError("disk full")
+        self.tool.audit = audit
+        result, row = self.retire("run")
+        self.assertEqual((result["status"], row["removed_count"]), ("failed", 0))
+        self.assertTrue(lane.exists())
+        self.assertTrue(result["lock"]["released"])
+
+    def test_retire_holds_a_lane_whose_refs_cannot_be_listed(self):
+        _store, lane = self.retire_fixture()
+        walk = os.walk
+        def denied(top, *args, **kwargs):
+            if str(top).endswith("/refs") and kwargs.get("onerror"):
+                kwargs["onerror"](PermissionError(13, "denied", str(top)))
+            return walk(top, *args, **kwargs)
+        with patch.object(m.os, "walk", denied):
+            row = self.retire()[1]
+        self.assertEqual((row["candidate_count"], row["held"]), (0, {"unreadable": 1}))
+        self.assertTrue(lane.exists())
+
+    def test_retire_holds_a_lane_for_each_rule(self):
+        store, lane = self.retire_fixture()
+        admin = store / ".git/worktrees/done"
+        git = self.retire_git
+        write = lambda path, text="x": (path.parent.mkdir(parents=True, exist_ok=True), path.write_text(text))
+        def fresh(path):
+            os.utime(path, (self.now - 6 * 86400,) * 2)
+        def cargo():
+            write(lane / "target/out")
+        def link(top):
+            write(self.tool.path(top) / "keep")
+            (self.tool.path(top) / "dep").symlink_to(lane / "node_modules/x")
+        unlink = lambda top: (self.tool.path(top) / "dep").unlink()
+        process = lambda **k: self.fake_process(**k)
+        no_process = lambda: shutil.rmtree(self.root / "proc/4242")
+        inode = (lane / "node_modules/x/i.js").stat()
+        mapping = "7f-80 r--p 0 %x:%x %d    /elsewhere/i.js\n" % (os.major(inode.st_dev), os.minor(inode.st_dev), inode.st_ino)
+        kept_log = (admin / "logs/HEAD").read_bytes()
+        reset = lambda: git(lane, "reset", "--hard", "refs/remotes/origin/claude/done")
+        # A case that commits also puts the HEAD log back, or the commit it named stays behind.
+        restore = lambda: (reset(), (admin / "logs/HEAD").write_bytes(kept_log))
+        cases = [
+            ("recently-active", lambda: fresh(lane / "node_modules/x/i.js"), lambda: os.utime(lane / "node_modules/x/i.js")),
+            ("recently-active", lambda: fresh(admin / "HEAD"), lambda: os.utime(admin / "HEAD")),
+            ("keep-marker", lambda: write(lane / ".Janitor-Keep"), (lane / ".Janitor-Keep").unlink),
+            ("keep-marker", lambda: write(lane.parent / ".janitor-keep"), (lane.parent / ".janitor-keep").unlink),
+            ("keep-marker", lambda: write(lane / "node_modules/.janitor-keep"), (lane / "node_modules/.janitor-keep").unlink),
+            ("locked", lambda: git(store, "worktree", "lock", str(lane)), lambda: git(store, "worktree", "unlock", str(lane))),
+            ("uncommitted", lambda: write(lane / "new.txt"), (lane / "new.txt").unlink),
+            ("uncommitted", lambda: write(lane / "b.txt", "edited"), restore),
+            ("uncommitted", (lane / "b.txt").unlink, restore),
+            ("hidden-index-entry", lambda: git(lane, "update-index", "--assume-unchanged", "b.txt"),
+             lambda: git(lane, "update-index", "--no-assume-unchanged", "b.txt")),
+            ("hidden-index-entry", lambda: git(lane, "update-index", "--skip-worktree", "b.txt"),
+             lambda: git(lane, "update-index", "--no-skip-worktree", "b.txt")),
+            ("operation-in-progress", lambda: write(admin / "MERGE_HEAD"), (admin / "MERGE_HEAD").unlink),
+            ("operation-in-progress", (admin / "rebase-merge").mkdir, (admin / "rebase-merge").rmdir),
+            ("operation-in-progress", lambda: write(admin / "BISECT_LOG"), (admin / "BISECT_LOG").unlink),
+            ("operation-in-progress", lambda: write(admin / "index.lock"), (admin / "index.lock").unlink),
+            ("private-refs", lambda: write(admin / "refs/worktree/w"), (admin / "refs/worktree/w").unlink),
+            ("nested-repository", lambda: write(lane / "node_modules/x/.git"), (lane / "node_modules/x/.git").unlink),
+            ("submodule", lambda: write(lane / ".gitmodules"), (lane / ".gitmodules").unlink),
+            ("ignored-files", lambda: write(lane / ".env"), (lane / ".env").unlink),
+            ("ignored-files", lambda: write(lane / "data/app.sqlite"),
+             lambda: ((lane / "data/app.sqlite").unlink(), (lane / "data").rmdir())),
+            ("ignored-files", cargo, lambda: ((lane / "target/out").unlink(), (lane / "target").rmdir())),
+            ("ignored-files", lambda: (write(lane / "build/icon.svg"), git(lane, "add", "."), git(lane, "commit", "-m", "icon"),
+                                       git(store, "update-ref", "refs/remotes/origin/more", git(lane, "rev-parse", "HEAD")),
+                                       write(lane / "build/.env")),
+             lambda: ((lane / "build/.env").unlink(), restore())),
+            ("unusual-entry", lambda: os.mkfifo(lane / "node_modules/pipe"), (lane / "node_modules/pipe").unlink),
+            ("not-removable", lambda: (lane / "node_modules/x").chmod(0o555), lambda: (lane / "node_modules/x").chmod(0o755)),
+            ("unpushed", lambda: git(lane, "commit", "--allow-empty", "-m", "local"), restore),
+            ("no-local-branch", lambda: (git(lane, "checkout", "--detach"), git(lane, "commit", "--allow-empty", "-m", "loose"),
+                                         git(store, "update-ref", "refs/remotes/origin/loose", git(lane, "rev-parse", "HEAD"))),
+             lambda: (git(lane, "checkout", "claude/done"), (admin / "logs/HEAD").write_bytes(kept_log))),
+            ("not-on-github", lambda: git(store, "remote", "set-url", "origin", "https://github.com.example.net/a/b"),
+             lambda: git(store, "remote", "set-url", "origin", "git@github.com:a/b.git")),
+            ("not-on-github", lambda: git(store, "remote", "set-url", "--push", "origin", "/srv/mirror.git"),
+             lambda: git(store, "config", "--unset-all", "remote.origin.pushurl")),
+            ("in-use", lambda: process(cmdline=b"node\0/home/jay/apps/lanes/App/done/server.js\0"), no_process),
+            ("in-use", lambda: process(maps=mapping.encode()), no_process),
+            ("in-use", lambda: process(mountinfo=b"1 2 8:1 /apps/lanes/App/done /app rw\n"), no_process),
+            ("referenced", lambda: write(self.root / "etc/systemd/system/x.service", "WorkingDirectory=/home/jay/apps/lanes/App/done\n"),
+             (self.root / "etc/systemd/system/x.service").unlink),
+            ("referenced", lambda: ((self.root / "usr/local/bin").mkdir(parents=True),
+                                    (self.root / "usr/local/bin/tool").symlink_to(lane / "gone.sh")),
+             (self.root / "usr/local/bin/tool").unlink),
+            ("references-unknown", lambda: write(self.root / "etc/cron.d/big", "#" * (m.LANE_RETIRE_REFERENCE_BYTES + 9)),
+             (self.root / "etc/cron.d/big").unlink),
+            ("referenced", lambda: link("/mnt/fleet-extra/apps/lanes/Other/lane/node_modules/@s"),
+             lambda: unlink("/mnt/fleet-extra/apps/lanes/Other/lane/node_modules/@s")),
+            ("invalid-registration", lambda: write(admin / "gitdir", "/elsewhere/.git\n"), lambda: write(admin / "gitdir", f"{lane}/.git\n")),
+            # An amended or reset-away commit that only this worktree's HEAD log still names.
+            ("reflog-only-work", lambda: (git(lane, "commit", "--allow-empty", "-m", "gone"), reset()),
+             lambda: (admin / "logs/HEAD").write_bytes(kept_log)),
+            ("unreadable", lambda: (admin / "logs/HEAD").write_bytes(b"not a log\n"),
+             lambda: (admin / "logs/HEAD").write_bytes(kept_log)),
+        ]
+        kept_log = (admin / "logs/HEAD").read_bytes()
+        self.assertEqual(self.retire()[1]["candidate_count"], 1)
+        (admin / "logs/HEAD").write_bytes(b"")  # Every entry expired:  nothing is named, so nothing holds.
+        self.assertEqual(self.retire()[1]["candidate_count"], 1)
+        (admin / "logs/HEAD").write_bytes(kept_log)
+        for number, (reason, change, undo) in enumerate(cases):
+            with self.subTest(reason=reason, case=number):
+                change()
+                row = self.retire()[1]
+                self.assertEqual((row["candidate_count"], row["held"]), (0, {reason: 1}))
+                undo()
+                self.assertEqual(self.retire()[1]["candidate_count"], 1, "the fixture is whole again")
+        self.tool.process_cwds = {str(lane / "node_modules")}
+        self.assertEqual(self.retire()[1]["held"], {"in-use": 1})
+        self.tool.process_cwds = set()
+        self.tool.active_files = lambda: {(inode.st_dev, inode.st_ino)}
+        self.assertEqual(self.retire()[1]["held"], {"in-use": 1})
+        self.tool.active_files = lambda: set()
+        with patch.object(m, "LANE_RETIRE_WALK_LIMIT", 3):
+            self.assertEqual(self.retire()[1]["held"], {"too-large": 1})
+        with patch.object(m, "LANE_RETIRE_LINK_LIMIT", 1):
+            self.assertEqual(self.retire()[1]["held"], {"references-unknown": 1})
+        real = self.tool.runner
+        for verb in ("status", "ls-files", "rev-list", "for-each-ref", "symbolic-ref"):
+            for answer in ((129, ""), m.StopWork("subprocess output limit")):
+                def broken(argv, **k):
+                    if verb in argv:
+                        if isinstance(answer, Exception):
+                            raise answer
+                        return answer
+                    return real(argv, **k)
+                self.tool.runner = broken
+                row = self.retire()[1]
+                self.assertEqual((row["candidate_count"], sum(row["held"].values())), (0, 1), (verb, answer))
+        self.assertTrue(lane.exists())
+
+    def test_retire_a_neighbours_name_is_not_a_reference(self):
+        self.retire_fixture()
+        self.fake_process(cmdline=b"vim\0/mnt/fleet-extra/apps/lanes/App/done-2/x\0/lanes/MyApp/done\0")
+        self.assertEqual(self.retire()[1]["candidate_count"], 1)
+
+    def test_retire_allows_a_cargo_target_beside_its_manifest(self):
+        _store, lane = self.retire_fixture()
+        (lane / "target").mkdir()
+        self.assertFalse(self.tool.lane_retire_regenerable(lane, "target/"))
+        (lane / "Cargo.toml").write_text("[package]\n")
+        self.assertTrue(self.tool.lane_retire_regenerable(lane, "target/"))
+        (lane / "build").write_text("a file, not the folder")
+        self.assertFalse(self.tool.lane_retire_regenerable(lane, "build"))
+
+    def test_retire_judges_again_right_before_the_removal(self):
+        _store, lane = self.retire_fixture()
+        inventory = self.tool.lane_retire_candidates
+        def edited_after(*args):
+            found = inventory(*args)
+            (lane / "new.txt").write_text("a seat came back")
+            return found
+        self.tool.lane_retire_candidates = edited_after
+        result, row = self.retire("run")
+        self.assertEqual((row["candidate_count"], row["removed_count"], row["status"]), (1, 0, "skipped"))
+        self.assertIn("kept 1 of 1", row["reason"])
+        self.assertTrue((lane / "new.txt").exists())
+        self.assertTrue(result["lock"]["released"])
+
+    def test_retire_reads_the_processes_last(self):
+        _store, lane = self.retire_fixture()
+        facts = self.tool.lane_retire_git_facts
+        calls = []
+        def seat_returns(*args):
+            calls.append(1)
+            found = facts(*args)
+            if len(calls) == 2:
+                self.fake_process(cmdline=str(lane).encode())
+            return found
+        self.tool.lane_retire_git_facts = seat_returns
+        self.assertEqual(self.retire("run")[1]["removed_count"], 0)
+        self.assertTrue(lane.exists())
+
+    def test_retire_git_refusal_leaves_no_lock_but_a_broken_removal_keeps_it(self):
+        _store, lane = self.retire_fixture()
+        real = self.tool.runner
+        for code, released in ((128, True), (1, False), (-9, False)):
+            with self.subTest(code=code):
+                self.tool.runner = lambda argv, **k: (code, "") if "remove" in argv else real(argv, **k)
+                result, row = self.retire("run")
+                self.assertEqual((row["removed_count"], result["lock"]["released"]), (0, released))
+                self.assertEqual((self.tool.lock / "dispatch.json").exists(), not released)
+                self.assertTrue(lane.exists())
+                if not released:
+                    shutil.rmtree(self.tool.lock)
+
+    def test_retire_real_git_refuses_a_file_that_arrives_after_every_check(self):
+        _store, lane = self.retire_fixture()
+        real, codes = self.tool.runner, []
+        def late(argv, **k):
+            if "remove" in argv:
+                (lane / "late.txt").write_text("a seat came back")
+            answer = real(argv, **k)
+            if "remove" in argv:
+                codes.append(answer[0])
+            return answer
+        self.tool.runner = late
+        result, row = self.retire("run")
+        self.assertEqual((codes, row["removed_count"], result["lock"]["released"]), ([128], 0, True))
+        self.assertEqual({p.name for p in lane.iterdir()}, {".git", ".gitignore", "a.txt", "b.txt", "late.txt", "m.pyc", "node_modules"})
+        self.assertFalse(self.tool.lock.exists())
+
+    def test_retire_out_of_its_share_leaves_the_rest_of_the_run_its_turn(self):
+        _store, lane = self.retire_fixture()
+        package = self.cache()
+        for slow in ("lane_retire_processes", "lane_retire_references", "lane_retire_links"):
+            with self.subTest(slow=slow):
+                clock = [0.0]
+                self.tool.monotonic = lambda: clock[0]
+                self.tool.deadline = 90
+                read = getattr(m.Maintenance, slow)
+                def late(tool=self.tool, read=read):
+                    clock[0] += m.LANE_RETIRE_SHARE
+                    tool.lane_retire_tick()
+                    return read(tool)
+                with patch.object(self.tool, slow, late):
+                    result = self.tool.execute("scan", ["fleet-lane-retire", "package-cache"], manual=True)
+                retire, later = result["strategies"]
+                self.assertEqual((retire["status"], retire["candidate_count"], retire["inventory_complete"]), ("partial", 0, False))
+                self.assertEqual((later["status"], later["candidate_count"]), ("planned", 1))
+        self.assertTrue(package.exists() and lane.exists())
+
+    def cleaned_fixture(self):
+        """A lane whose committed build and cache files were deleted by a cleaner."""
+        store, lane = self.retire_fixture()
+        for name in ("build/icon.svg", "build/set/[a].png", "scripts/__pycache__/t.pyc", "src/keep.txt"):
+            (lane / name).parent.mkdir(parents=True, exist_ok=True)
+            (lane / name).write_text(name)
+        self.retire_git(lane, "add", "--force", "build", "scripts", "src")
+        self.retire_git(lane, "commit", "-m", "tracked output")
+        self.retire_git(store, "update-ref", "refs/remotes/origin/claude/done", "refs/heads/claude/done")
+        shutil.rmtree(lane / "build")
+        (lane / "scripts/__pycache__/t.pyc").unlink()
+        return store, lane
+
+    def test_retire_restores_what_a_cleaner_deleted_then_removes_the_lane(self):
+        store, lane = self.cleaned_fixture()
+        hook = store / ".git/hooks/post-checkout"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\ntouch {self.root}/hook-ran\n")
+        hook.chmod(0o755)
+        self.assertEqual(self.retire()[1]["candidate_count"], 1)
+        self.assertFalse((lane / "build").exists(), "a scan restores nothing")
+        records = []
+        def audit(record):
+            records.append(record)
+            if record["event"] == "lane-retire":
+                self.assertFalse((lane / "build").exists(), "the record comes before the restore")
+        self.tool.audit = audit
+        result, row = self.retire("run")
+        self.assertEqual((row["status"], row["removed_count"], result["lock"]["released"]), ("ran", 1, True), row)
+        self.assertFalse(lane.exists())
+        self.assertEqual(next(r for r in records if r["event"] == "lane-retire")["restored_files"], 3)
+        restore = next(c for c in self.commands if "restore" in c)
+        self.assertEqual(set(restore[restore.index("--") + 1:]), {"build/icon.svg", "build/set/[a].png", "scripts/__pycache__/t.pyc"})
+        self.assertFalse((self.root / "hook-ran").exists())
+        self.assertEqual(self.retire_git(store, "show", "claude/done:build/icon.svg"), "build/icon.svg")
+
+    def test_retire_restores_nothing_when_any_other_change_is_present(self):
+        _store, lane = self.cleaned_fixture()
+        git = self.retire_git
+        changes = {
+            "modified": (lambda: (lane / "b.txt").write_text("edited"), lambda: git(lane, "checkout", "b.txt")),
+            "staged": (lambda: ((lane / "b.txt").write_text("edited"), git(lane, "add", "b.txt")),
+                       lambda: git(lane, "checkout", "HEAD", "b.txt")),
+            "staged deletion": (lambda: git(lane, "rm", "--cached", "build/icon.svg"), lambda: git(lane, "reset", "-q", "HEAD", "build/icon.svg")),
+            "untracked": (lambda: (lane / "new.txt").write_text("x"), lambda: (lane / "new.txt").unlink()),
+            "deleted elsewhere": (lambda: (lane / "src/keep.txt").unlink(), lambda: git(lane, "checkout", "src/keep.txt")),
+        }
+        self.tool.audit = lambda record: self.assertNotEqual(record["event"], "lane-retire")
+        for name, (change, undo) in changes.items():
+            with self.subTest(change=name):
+                change()
+                row = self.retire("run")[1]
+                self.assertEqual((row["candidate_count"], row["held"]), (0, {"uncommitted": 1}))
+                undo()
+        self.now = time.time() + 6 * 86400
+        self.assertEqual(self.retire("run")[1]["held"], {"recently-active": 1})
+        self.assertFalse(any("restore" in c or "remove" in c for c in self.commands))
+        self.assertFalse((lane / "build").exists())
+        self.now = time.time() + 30 * 86400
+        with patch.object(m, "LANE_RETIRE_RESTORE_LIMIT", 2):
+            self.assertEqual(self.retire()[1]["held"], {"uncommitted": 1})
+        self.assertEqual(self.retire()[1]["candidate_count"], 1)
+
+    def test_retire_keeps_the_lane_when_something_shows_up_around_the_restore(self):
+        def late_file(lane):
+            (lane / "late.txt").write_text("x")
+        def late_env(lane):
+            (lane / ".env").write_text("x")
+        def seat(lane):
+            self.fake_process(cmdline=str(lane).encode())
+        for arrives in (late_file, late_env, seat):
+            with self.subTest(arrives=arrives.__name__):
+                MaintenanceTests.setUp(self)
+                _store, lane = self.cleaned_fixture()
+                real = self.tool.runner
+                def runner(argv, **k):
+                    answer = real(argv, **k)
+                    if "restore" in argv:
+                        arrives(lane)
+                    return answer
+                self.tool.runner = runner
+                result, row = self.retire("run")
+                self.assertEqual((row["removed_count"], row["status"], result["lock"]["released"]), (0, "skipped", True))
+                self.assertIn("kept 1 of 1", row["reason"])
+                self.assertTrue((lane / "build/icon.svg").exists())
+                self.assertFalse(any("remove" in c for c in self.commands))
+
+    def test_retire_never_restores_over_a_file_that_came_back_and_survives_a_failed_restore(self):
+        _store, lane = self.cleaned_fixture()
+        def audit(record):
+            if record["event"] == "lane-retire":
+                (lane / "build").mkdir()
+                (lane / "build/icon.svg").write_text("new work")
+        self.tool.audit = audit
+        self.assertEqual(self.retire("run")[1]["removed_count"], 0)
+        self.assertEqual((lane / "build/icon.svg").read_text(), "new work")
+        shutil.rmtree(lane / "build")
+        self.tool.audit = lambda _: None
+        real = self.tool.runner
+        for code, released in ((1, True), (-9, False)):
+            self.tool.runner = lambda argv, **k: (code, "") if "restore" in argv else real(argv, **k)
+            result, row = self.retire("run")
+            self.assertEqual((row["removed_count"], result["lock"]["released"]), (0, released))
+        self.assertTrue(lane.exists())
+
+    def test_retire_removal_runs_as_the_owner_with_time_to_finish(self):
+        self.retire_fixture()
+        real, seen = self.tool.runner, []
+        self.tool.runner = lambda argv, **k: (seen.append((argv, k)), real(argv, **k))[1]
+        self.assertEqual(self.retire("run")[1]["removed_count"], 1)
+        self.assertTrue(all(k["identity"] == self.tool.lane_git_identity() for _argv, k in seen))
+        self.assertGreater(next(k["timeout"] for argv, k in seen if "remove" in argv), 20)
+
+    def test_retire_starts_no_removal_without_time_and_defers_lanes_not_reached(self):
+        _store, lane = self.retire_fixture()
+        with patch.object(m, "LANE_RETIRE_RESERVE", 1000):
+            result, row = self.retire("run")
+        self.assertEqual((row["status"], row["removed_count"], row["reason"]), ("partial", 0, "1 lanes wait for the next run"))
+        self.assertTrue(lane.exists())
+        self.retire_git(lane, "commit", "--allow-empty", "-m", "x")
+        self.linked_lane("App", "broken")
+        self.assertEqual(self.tool.lane_retire_candidates(7 * 86400, self.tool.monotonic() - 1), [])
+        self.assertEqual((self.tool.lane_retire_deferred, self.tool.lane_retire_checked), (2, 0))
+
+    def test_retire_order_changes_between_slots(self):
+        for n in range(6):
+            self.retire_fixture(f"lane-{n}")
+        orders, base = set(), self.now
+        for slot in range(5):
+            self.now = base + slot * m.LANE_DEPS_SLOT
+            orders.add(tuple(path for path, _ in self.tool.lane_retire_candidates(7 * 86400, self.tool.monotonic() + 60)))
+        self.assertGreater(len(orders), 1)
+        self.assertEqual({len(order) for order in orders}, {6})
+
+    def test_retire_runs_on_schedule_without_pressure_and_alone(self):
+        self.pressure.update(free_bytes=60 * 1024**3, used_percent=40)
+        _store, lane = self.retire_fixture()
+        self.tool.files = lambda _: self.fail("healthy path ran another strategy")
+        for mode in ("scan", "plan"):
+            self.assertEqual(self.tool.execute(mode)["strategies"], [])
+        result = self.tool.execute()
+        self.assertEqual((result["status"], [s["id"] for s in result["strategies"]]), ("ran", ["fleet-lane-retire"]))
+        self.assertFalse(result["pressure"])
+        self.assertFalse(lane.exists())
+        again = self.tool.execute()
+        self.assertEqual((again["status"], again["reason"]),
+                         ("skipped", "measured filesystems healthy; only idle lanes were checked"))
+
+    def test_retire_floor_comes_from_a_trusted_file_or_turns_off(self):
+        _store, lane = self.retire_fixture()
+        self.now = time.time() + 5 * 86400
+        self.assertEqual(self.retire()[1]["held"], {"recently-active": 1})
+        config = self.root / "etc/hoghunter/lane-retire.json"
+        config.parent.mkdir(parents=True)
+        config.parent.chmod(0o755)
+        def put(text, mode=0o644):
+            config.write_text(text)
+            config.chmod(mode)
+        put('{"min_idle_days": 3}')
+        row = self.retire()[1]
+        self.assertEqual((row["min_idle_days"], row["candidate_count"]), (3, 1))
+        for text, mode in (('{"min_idle_days": 0}', 0o644), ('{"min_idle_days": 91}', 0o644), ('{"min_idle_days": true}', 0o644),
+                           ('{"min_idle_days": 3, "x": 1}', 0o644), ("[]", 0o644), ("", 0o644), ('{"min_idle_days": 3}', 0o666)):
+            with self.subTest(text=text, mode=mode):
+                put(text, mode)
+                result, row = self.retire("run")
+                self.assertEqual((row["status"], row["removed_count"], row["inventory_complete"]), ("failed", 0, False))
+        config.unlink()
+        config.symlink_to(self.root / "elsewhere.json")
+        self.assertIsNone(self.tool.lane_retire_days())
+        config.unlink()
+        put('{"min_idle_days": 3}')
+        config.parent.chmod(0o777)
+        self.assertIsNone(self.tool.lane_retire_days())
+        self.assertTrue(lane.exists())
+
     def test_unknown_legacy_or_live_lock_is_preserved(self):
         self.tool.lock.mkdir()
         self.assertEqual(self.tool.execute()["status"], "partial")
@@ -2009,7 +2501,7 @@ class CallerTests(unittest.TestCase):
         valid = self.response()
         ids = ("package-cache", "rotated-logs", "docker-images", "docker-build-cache",
                "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived",
-               "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps")
+               "fleet-scratch", "fleet-agent-cache", "fleet-lane-retire", "fleet-lane-deps")
         strategies = [dict(id=strategy, status="skipped", candidate_count=0, removed_count=0,
                            attempted_count=0) for strategy in ids]
         parsed = parse_server_maintenance_result(json.dumps(dict(valid, strategies=strategies, candidate_count=0)))
