@@ -71,16 +71,12 @@ WALK_SPECS = {
                             "/mnt/fleet-extra/agent-cache/pnpm",
                             "/mnt/fleet-extra/agent-cache/cache/pnpm"),
                            r"[A-Za-z0-9_.+%~-]+", 7 * 86400, 8),
-    "fleet-agent-cache": (("/mnt/fleet-extra/agent-cache/cache/uv",
-                           "/mnt/fleet-extra/agent-cache/cache/pip",
-                           "/mnt/fleet-extra/agent-cache/cache/node-gyp",
-                           "/mnt/fleet-extra/agent-cache/cache/ms-playwright",
-                           "/mnt/fleet-extra/agent-cache/cache/prisma",
-                           "/mnt/fleet-extra/agent-cache/uv",
+    # pip only (HH-311):  each of its entries stands alone.  Single old files were
+    # deleted out of installed Playwright browsers until the folders held nothing,
+    # and uv, node-gyp and Prisma folders are installs that break the same way.
+    "fleet-agent-cache": (("/mnt/fleet-extra/agent-cache/cache/pip",
                            "/mnt/fleet-extra/agent-cache/pip",
-                           "/home/jay/.cache/uv",
                            "/home/jay/.cache/pip",
-                           "/root/.cache/uv",
                            "/root/.cache/pip"),
                           r"[A-Za-z0-9_.+%~-]+", 7 * 86400, 8),
     "journal-archived": (("/var/log/journal",), r"[A-Za-z0-9@_.-]+\.journal~", 30 * 86400, 2),
@@ -90,6 +86,10 @@ WALK_SPECS = {
 WALK_LIMIT = 400000
 SCRATCH_ROOTS = ("/mnt/fleet-extra/apps/scratch", "/mnt/fleet-extra/agent-cache/tmp", "/mnt/fleet-extra/scratch")
 SCRATCH_AGE = 3 * 86400
+# Agents keep working data in their scratch folders, and an idle file is not a
+# finished one.  The inventory is reported and nothing is removed (HH-311,
+# owner ruling 2026-12-30:  nothing an agent uses goes without asking first).
+SCRATCH_REPORT_ONLY = True
 LANE_DEPS_ROOT = "/mnt/fleet-extra/apps/lanes"
 LANE_DEPS_AGE = 3 * 86400
 # Mirrors scripts/vacuum/lanes.py REGENERABLE_NAMES, less DerivedData:  Linux
@@ -2817,6 +2817,10 @@ class Maintenance:
                         item.update(status="report-only",
                                     reason="agent scratch directory naming not agreed; report-only by owner request")
                         continue
+                    if strategy == "fleet-scratch" and SCRATCH_REPORT_ONLY:
+                        item.update(status="report-only",
+                                    reason="agent files are not removed without their owner's OK")
+                        continue
                     if strategy in FILE_SPECS:
                         item["removed_count"] = self.remove_files(strategy, candidates,
                             progress=lambda count: item.update(removed_count=count))
@@ -2894,7 +2898,7 @@ class Maintenance:
                 result.update(status="planned", reason="eligible maintenance planned; no changes")
             elif "report-only" in statuses:
                 result.update(status="skipped",
-                              reason="agent scratch directories reported; removal awaits the naming agreement")
+                              reason="agent files reported; none are removed without an OK")
         except StopWork as exc:
             result.update(status="cancelled" if self.cancelled else "partial", reason=str(exc))
             for item in result["strategies"]:

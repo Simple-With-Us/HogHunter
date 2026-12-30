@@ -7245,19 +7245,21 @@ def test_tmp_large_trees_respects_the_rule_deadline(hh):
                 mock.patch.object(hh, "rule_out_of_time", return_value=True):
             found = hh.rule_tmp_large_trees()
         assert found == [], "a spent rule deadline reports nothing further"
-def test_dev_caches_includes_puppeteer_and_dot_cache_playwright(hh):
+def test_installed_test_browsers_are_never_offered(hh):
+    """HH-311:  agents run these, so no rule takes them however old they are."""
     with fake_home(hh) as home, gates_open(hh), \
             mock.patch.object(hh, "open_handles", return_value=0):
-        pup = home / ".cache" / "puppeteer"
-        pw = home / ".cache" / "ms-playwright"
-        for d in (pup, pw):
+        browsers = [home / ".cache" / "puppeteer", home / ".cache" / "ms-playwright",
+                    home / "Library" / "Caches" / "ms-playwright", home / "Library" / "Caches" / "puppeteer"]
+        for d in browsers:
             d.mkdir(parents=True)
             f = d / "chromium.bin"
             f.write_bytes(b"x" * (9 * 1024 * 1024))
             settle(f)
             settle(d)
-        paths = {c.path for c in hh.rule_dev_caches()}
-        assert str(pup) in paths and str(pw) in paths, paths
+        rules = (hh.rule_dev_caches, hh.rule_app_staging, hh.rule_app_caches)
+        paths = {c.path for rule in rules for c in rule()}
+        assert not paths & {str(d) for d in browsers}, paths
 
 
 def test_agent_state_prunes_stale_minimax_background_tasks(hh):

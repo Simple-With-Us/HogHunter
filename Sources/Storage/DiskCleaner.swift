@@ -688,8 +688,6 @@ final class DiskCleaner: @unchecked Sendable {
         ("Electron Builder Cache", "Library/Caches/electron-builder", "Electron packaging cache"),
         ("Deno Cache", "Library/Caches/deno", "Deno package and compilation cache"),
         ("Copilot Cache", "Library/Caches/copilot", "Copilot toolchain cache"),
-        ("Playwright Cache", "Library/Caches/ms-playwright", "Playwright browser downloads"),
-        ("Puppeteer Cache", "Library/Caches/puppeteer", "Puppeteer browser downloads"),
     ]
 
     enum ScanDepth: Sendable {
@@ -1479,7 +1477,9 @@ final class DiskCleaner: @unchecked Sendable {
         // Developer package managers that live in Caches are attributed to Developer category instead
         let developerCacheNames = Set([
             "Homebrew", "CocoaPods", "Yarn", "pnpm", "go-build", "pip", "com.apple.dt.Xcode",
-            "dev.kdrag0n.MacVirt", "com.docker.docker"
+            "dev.kdrag0n.MacVirt", "com.docker.docker",
+            // Installed test browsers that agents run.  Never offered anywhere (HH-311).
+            "ms-playwright", "puppeteer"
         ] + Self.codingPlatformCacheTargets.compactMap { target -> String? in
             let components = target.path.split(separator: "/")
             guard components.count == 3, components[0] == "Library", components[1] == "Caches" else { return nil }
