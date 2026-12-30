@@ -23,6 +23,7 @@
     "min_schema": 2,
     "timeout_seconds": 300,
     "retire_min_days": 3,
+    "retire_inactive_days": 7,
     "dependency_min_idle_hours": 24
   },
   "janitor": {

@@ -108,14 +108,14 @@ def parse_server_maintenance_result(text: str) -> dict[str, Any]:
     if obj["status"] == "ran" and (lock["acquired"] is not True or lock.get("released") is not True):
         raise ValueError("unserialized success")
     strategies = obj.get("strategies")
-    if not isinstance(strategies, list) or len(strategies) > 13:
+    if not isinstance(strategies, list) or len(strategies) > 14:
         raise ValueError("invalid strategies")
     seen = set()
     for item in strategies:
         if (not isinstance(item, dict) or item.get("id") not in
                 ("package-cache", "rotated-logs", "docker-images", "docker-build-cache",
                  "git-tmp-pack", "node-package-cache", "stale-tmp", "apt-crash", "journal-archived",
-                 "agent-tmp-dirs", "fleet-scratch", "fleet-agent-cache", "fleet-lane-deps")
+                 "agent-tmp-dirs", "fleet-scratch", "fleet-agent-cache", "fleet-lane-retire", "fleet-lane-deps")
                 or item["id"] in seen or item.get("status") not in ("ran", "skipped", "failed", "partial",
                                                                     "report-only")):
             raise ValueError("invalid strategy result")
@@ -1565,7 +1565,9 @@ class VacuumEngine:
         lane doctor, so nested lanes are visible.  Fleet lanes only (never harness-managed worktrees).  A lane
         need not be merged, but it must be idle for 24 hours, have no process in it, no keep marker, and a clean
         tracked tree.  Only the folders in lanes.REGENERABLE_NAMES are ever deleted, and a folder holding a
-        nested git repository, or a DerivedData folder holding anything Xcode did not make, is kept."""
+        nested git repository, or a DerivedData folder holding anything Xcode did not make, is kept.  A lane idle
+        for retire_inactive_days also loses its Xcode build output, whatever the folder is called and even when
+        the lane has unsaved edits (lanes.deletable_xcode_target, HH-286)."""
         step = "pressure_apps_deps"
         keep_re = keep_regex(self.cfg)
         report = self._lane_report(write=not dry_run)
@@ -1606,7 +1608,10 @@ class VacuumEngine:
                     self._active_record.current_target = os.path.join(path, target["path"])
                     self._checkpoint_dependency(freed, dry_run)
                 # Re-checked right before the delete: still a plain folder in the lane, no nested git repository.
-                full, why = lanes.deletable_target(path, target["path"])
+                if target.get("xcode"):
+                    full, why = lanes.deletable_xcode_target(path, target["path"], ctx)
+                else:
+                    full, why = lanes.deletable_target(path, target["path"])
                 if not full:
                     refused.append({"path": os.path.join(path, target["path"]), "reason": why})
                     continue

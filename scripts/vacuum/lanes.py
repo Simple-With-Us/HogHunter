@@ -11,8 +11,9 @@ Rules this module lives by:
 
 * Never remove on a guess.  A missing, stale, malformed or partial fact means do nothing, and the reason
   string says why so the log can show it.  A walk that cannot read a folder, or hits its cap, refuses.
-* A fresh, clean, 0-ahead lane is NOT safe.  Only merged-PR evidence, from the doctor, makes a lane
-  removable, and the Vacuum then re-checks the live tree itself.
+* A fresh, clean, 0-ahead lane is NOT safe.  Merged-PR evidence, from the doctor, makes a lane removable, and
+  so does retire_inactive_days of inactivity with HEAD held by both origin and a local branch (HH-286).  Either
+  way the Vacuum then re-checks the live tree itself.  A PR closed without merging is always held.
 * What git hides still counts: ignored files other than regenerable build output, index flags that hide
   edits (skip-worktree, assume-unchanged), and nested git repositories inside ignored folders all refuse.
 * Removal is `git worktree remove` WITHOUT force.  remove_argv refuses any argv that carries a force flag.
@@ -76,6 +77,13 @@ NEVER_TOUCH_UNDER_HOME = (
 # head equals HEAD, because GitHub holds the commits.  That says the work can be recovered, not that anyone is
 # done with it, so such a lane is held and reported, never retired (HH-249, decided Dec 2, 2026; HH-298).
 MERGED_EVIDENCE_STATES = frozenset({"MERGED"})
+# The PR states an inactive lane may have (HH-286).  A list of what may pass, so a state that is unknown or new
+# keeps the lane.  MERGED is absent because the merged path and its own retention decide those, CLOSED because
+# it is held.  N/A passes only for a lane on the default branch (pr_basis); its other uses mean nobody looked.
+INACTIVE_PR_STATES = frozenset({"NONE", "N/A", "OPEN", "BEYOND-MERGED"})
+# The doctor calls a lane with either of these NEEDS-REVIEW.  When it is the only reason, everything else about
+# the lane read safe, and commits that are all on origin are not at risk from it.
+INACTIVE_REVIEW_REASONS = ("open PR #", "commits beyond merged PR #")
 # Ends the reason for a lane only the owner can decide about.  removable_lanes marks that refusal `held`, and
 # every run names the marked lanes (janitor._held_note).
 HELD_FOR_OWNER = "held for the owner to decide"
@@ -126,6 +134,11 @@ REMOVAL_ONLY_FILE_GLOBS = ("*.pyc", "*.tsbuildinfo")
 # an untracked dist or build folder could be somebody's hand-made output, so those need git to say ignored.
 UNTRACKED_REGENERABLE_NAMES = frozenset({"node_modules", ".next", ".turbo", "__pycache__", ".pytest_cache"})
 
+# How many folders below a lane an Xcode build folder is looked for (<lane>/a/b/c), and the folders that search
+# does not enter.
+XCODE_SEARCH_DEPTH = 3
+XCODE_SEARCH_SKIP = frozenset({".git", "node_modules", ".venv", "Pods"})
+
 FUTURE_SKEW_SECONDS = 300.0
 # Report and age limits.  Code constants, not knobs: config cannot loosen or tighten them (only the doctor
 # command is configurable).  Changing one is a code change with a test.
@@ -151,6 +164,11 @@ DOCTOR_LAST_RUN_NAME = "doctor-last-run.json"
 # scripts/fleet_lanes/doctor.py FRESH_DAYS, 7), so the configured retention
 # always travels on the command line (HH-268).
 DEFAULT_RETIRE_MIN_DAYS = int(DEFAULT_LANES["retire_min_days"])
+DEFAULT_RETIRE_INACTIVE_DAYS = int(DEFAULT_LANES["retire_inactive_days"])
+# Planning inactive lanes uses at most half of the step's remaining time and always leaves this much: a removal
+# starts only with 120 s left (janitor.REMOVAL_SECONDS), after its own re-check.
+INACTIVE_PLAN_SHARE = 0.5
+INACTIVE_PLAN_RESERVE_SECONDS = 150.0
 DOCTOR_RETIRE_DAYS_FLAG = "--cleaner-retention-days"
 DEPS_MIN_HOURS = 24.0
 LSOF_CACHE_SECONDS = 30.0
@@ -173,6 +191,7 @@ class LaneSettings:
     timeout_seconds: float
     retire_min_days: float
     deps_min_hours: float
+    retire_inactive_days: float = float(DEFAULT_RETIRE_INACTIVE_DAYS)
 
 
 def _expand_arg(arg: str, home: Path) -> str:
@@ -186,7 +205,8 @@ def _expand_arg(arg: str, home: Path) -> str:
 def lane_settings(cfg: Mapping[str, Any], home: Path, env: Optional[Mapping[str, str]] = None) -> LaneSettings:
     """Read the doctor command from the `lanes` block of the Vacuum config (or HOGHUNTER_LANE_DOCTOR_COMMAND).
     Report age, schema, doctor timeout, and dependency idle time are code constants.  The merged-worktree
-    retention is configurable from 1 to 90 whole days, falling back to DEFAULT_RETIRE_MIN_DAYS (3) when invalid."""
+    retention is configurable from 1 to 90 whole days, falling back to DEFAULT_RETIRE_MIN_DAYS (3) when invalid.
+    retire_inactive_days has the same range and falls back to DEFAULT_RETIRE_INACTIVE_DAYS (7)."""
     env = os.environ if env is None else env
     raw: dict = dict(DEFAULT_LANES)
     block = cfg.get("lanes")
@@ -194,6 +214,8 @@ def lane_settings(cfg: Mapping[str, Any], home: Path, env: Optional[Mapping[str,
         raw["doctor_command"] = block["doctor_command"]
     if isinstance(block, dict) and "retire_min_days" in block:
         raw["retire_min_days"] = block["retire_min_days"]
+    if isinstance(block, dict) and "retire_inactive_days" in block:
+        raw["retire_inactive_days"] = block["retire_inactive_days"]
 
     command: Any = raw.get("doctor_command")
     override = env.get(DOCTOR_ENV_VAR)
@@ -213,6 +235,9 @@ def lane_settings(cfg: Mapping[str, Any], home: Path, env: Optional[Mapping[str,
     retire_days = parse_retire_min_days(raw.get("retire_min_days", DEFAULT_RETIRE_MIN_DAYS))
     if retire_days is None:
         retire_days = DEFAULT_RETIRE_MIN_DAYS
+    inactive_days = parse_retire_min_days(raw.get("retire_inactive_days"))
+    if inactive_days is None:
+        inactive_days = DEFAULT_RETIRE_INACTIVE_DAYS
     return LaneSettings(
         command=argv,
         max_report_age_seconds=REPORT_MAX_AGE_SECONDS,
@@ -220,6 +245,7 @@ def lane_settings(cfg: Mapping[str, Any], home: Path, env: Optional[Mapping[str,
         timeout_seconds=DOCTOR_TIMEOUT_SECONDS,
         retire_min_days=float(retire_days),
         deps_min_hours=DEPS_MIN_HOURS,
+        retire_inactive_days=float(inactive_days),
     )
 
 
@@ -619,6 +645,11 @@ class LaneChoice:
     command: list = field(default_factory=list)
     targets: list = field(default_factory=list)
     checkout: dict = field(default_factory=dict, repr=False)
+    # The repository that keeps the branch once the lane is gone: `git -C <store> worktree add <path> <branch>`
+    # (or <head_sha>) brings the lane back.
+    store: str = ""
+    # True when the lane retires for inactivity, so its re-check must also prove origin holds HEAD.
+    inactive: bool = False
 
     def as_dict(self) -> dict:
         out = {
@@ -632,6 +663,8 @@ class LaneChoice:
         }
         if self.command:
             out["command"] = shlex.join(self.command)
+        if self.store:
+            out["store"] = self.store
         if self.targets:
             out["targets"] = [dict(t) for t in self.targets]
         return out
@@ -651,6 +684,8 @@ class LaneScan:
     # It is not a gate (a candidate is judged on its own repository), but a
     # reader has to be able to see that the report was partial.
     lookup_status: str = ""
+    # Inactive lanes not looked at because the time for planning them ran out.
+    deferred: int = 0
 
     def as_dict(self) -> dict:
         return {
@@ -662,6 +697,27 @@ class LaneScan:
             "choices": [c.as_dict() for c in self.choices],
             "refused": list(self.refused),
         }
+
+
+def _open_names(listing: str) -> list:
+    """The absolute paths in an `lsof -F pfn` listing, case-folded.  A relative name is resolved against its
+    process's working directory, as hoghunter-clean does; dropping it would hide an open file."""
+    names: list = []
+    cwd = ""
+    is_cwd = False
+    for line in listing.splitlines():
+        tag, body = line[:1], line[1:]
+        if tag == "p":
+            cwd = ""
+        elif tag == "f":
+            is_cwd = body == "cwd"
+        elif tag == "n" and body:
+            if is_cwd:
+                cwd = body
+            name = body if body.startswith("/") else os.path.normpath(os.path.join(cwd, body)) if cwd else ""
+            if name.startswith("/"):
+                names.append(name.casefold())
+    return names
 
 
 class LaneContext:
@@ -684,6 +740,35 @@ class LaneContext:
         self._cwds: Optional[list] = None
         self._cwds_at = 0.0
         self._cwds_err = ""
+        self._open: Optional[list] = None
+        self._open_at = 0.0
+        self._open_err = ""
+
+    def open_paths(self):
+        """Every path any process has open, its executable and working directory included, refreshed after
+        LSOF_CACHE_SECONDS.  (None, reason) when the listing cannot be trusted.  One system-wide listing, as
+        hoghunter-clean takes: `lsof +D` hangs on big trees.  Any exit but 0 may have printed only a part."""
+        now = self.clock()
+        if (self._open is not None or self._open_err) and now - self._open_at < LSOF_CACHE_SECONDS:
+            return self._open, self._open_err
+        self._open = None
+        self._open_err = ""
+        if budget.stuck("lsof"):
+            self._open_err = "lsof is stuck on a filesystem that is not answering"
+        else:
+            res, err = call(self.runner, ["lsof", "-F", "pfn"], 180.0)
+            if res is None:
+                self._open_err = err
+            elif res.returncode != 0:
+                self._open_err = f"lsof exited {res.returncode}"
+            else:
+                paths = _open_names(res.stdout or "")
+                if paths:
+                    self._open = paths
+                else:
+                    self._open_err = "lsof listed no open files"
+        self._open_at = self.clock()
+        return self._open, self._open_err
 
     def cwd_paths(self):
         """Every process's cwd (lsof), refreshed after LSOF_CACHE_SECONDS.  (None, reason) when lsof is unusable."""
@@ -936,9 +1021,9 @@ def path_process_state(runner: Runner, path: str) -> tuple:
     return process_state(runner, ere_escape(path), "a running process mentions this path")
 
 
-def _walk_dirs(root: str, cap: int, skip_names: frozenset = frozenset()):
+def _walk_dirs(root: str, cap: int, skip_names: frozenset = frozenset(), skip_paths: frozenset = frozenset()):
     """Yield (directory, entries) for every directory under root, root included, without following symlinks
-    and without entering folders named in skip_names.  Raises OSError when a directory cannot be listed and
+    and without entering folders named in skip_names or listed in skip_paths.  Raises OSError when a directory cannot be listed and
     _WalkCap when more than cap entries were seen, so a caller can never mistake an unread subtree for an
     empty one."""
     seen = 0
@@ -956,7 +1041,8 @@ def _walk_dirs(root: str, cap: int, skip_names: frozenset = frozenset()):
                 if seen > cap:
                     raise _WalkCap(cap)
                 entries.append(entry)
-                if entry.name not in skip_names and entry.is_dir(follow_symlinks=False):
+                if (entry.name not in skip_names and entry.path not in skip_paths
+                        and entry.is_dir(follow_symlinks=False)):
                     stack.append(entry.path)
                 if len(entries) == 128:
                     yield current, entries
@@ -1009,6 +1095,11 @@ def derived_data_blocker(folder: str) -> str:
     Build, still goes with the rest, so proof has to be kept outside DerivedData (HH-301)."""
     if os.path.basename(folder) != "DerivedData" or os.path.islink(folder):
         return ""
+    return xcode_contents_blocker(folder)
+
+
+def xcode_contents_blocker(folder: str) -> str:
+    """derived_data_blocker's look at what a build folder holds, whatever the folder is called."""
     try:
         projects = os.scandir(folder)
     except FileNotFoundError:
@@ -1031,19 +1122,59 @@ def derived_data_blocker(folder: str) -> str:
     return ""
 
 
+def is_xcode_output(folder: str) -> bool:
+    """True when the folder holds what only Xcode makes at the top of a DerivedData root.  Links do not count."""
+    for parts in (("ModuleCache.noindex",), ("Build", "Intermediates.noindex")):
+        current = folder
+        for part in parts:
+            current = os.path.join(current, part)
+            if os.path.islink(current) or not os.path.isdir(current):
+                break
+        else:
+            return True
+    return False
+
+
+def find_xcode_output(lane: str) -> list:
+    """Relative paths of the Xcode build folders at most XCODE_SEARCH_DEPTH folders below the lane.  Links, other
+    checkouts inside the lane and folders that cannot be read are not entered, so what they hold is kept."""
+    found = []
+    pending = [("", 0)]
+    while pending:
+        budget.check()
+        rel, depth = pending.pop()
+        try:
+            with os.scandir(os.path.join(lane, rel)) as listing:
+                entries = list(listing)
+            if depth and any(entry.name.casefold() == ".git" for entry in entries):
+                continue
+            children = [entry.name for entry in entries
+                        if entry.name not in XCODE_SEARCH_SKIP and entry.is_dir(follow_symlinks=False)]
+        except OSError:
+            continue
+        for name in children:
+            child = os.path.join(rel, name)
+            if is_xcode_output(os.path.join(lane, child)):
+                found.append(child)
+            elif depth + 1 < XCODE_SEARCH_DEPTH:
+                pending.append((child, depth + 1))
+    return sorted(found)
+
+
 def tree_changed_within(
     path: str,
     within_seconds: float,
     clock: Callable[[], float] = time.time,
     skip_names: frozenset = frozenset(),
     cap: int = WALK_FILE_CAP,
+    skip_paths: frozenset = frozenset(),
 ) -> bool:
     """True when any file under path changed within the window.  Also True when the tree cannot be read fully
     (a folder that cannot be listed, a file that cannot be stat'ed, or more than cap entries): an unread tree
-    cannot be called idle.  Folders named in skip_names are not entered.  Symlinks are not followed."""
+    cannot be called idle.  Folders named in skip_names, or listed in skip_paths, are not entered.  Symlinks are not followed."""
     cutoff = clock() - within_seconds
     try:
-        for _current, entries in _walk_dirs(path, cap, skip_names):
+        for _current, entries in _walk_dirs(path, cap, skip_names, skip_paths):
             for entry in entries:
                 if entry.is_dir(follow_symlinks=False):
                     continue
@@ -1054,10 +1185,12 @@ def tree_changed_within(
     return False
 
 
-def recently_modified(path: str, within_seconds: float, clock: Callable[[], float] = time.time) -> bool:
-    """True when any file outside .git and the regenerable folders changed within the window, or when the tree
-    cannot be read fully."""
-    return tree_changed_within(path, within_seconds, clock, frozenset({".git"}) | REGENERABLE_NAMES)
+def recently_modified(path: str, within_seconds: float, clock: Callable[[], float] = time.time,
+                      skip_paths: frozenset = frozenset()) -> bool:
+    """True when any file outside .git, the regenerable folders and skip_paths changed within the window, or when
+    the tree cannot be read fully."""
+    return tree_changed_within(path, within_seconds, clock, frozenset({".git"}) | REGENERABLE_NAMES,
+                               skip_paths=skip_paths)
 
 
 # --------------------------------------------------------------------------- report-level gates
@@ -1098,10 +1231,22 @@ def report_gate_common(co: dict, ctx: LaneContext) -> str:
     return ""
 
 
-def report_gate_retire(co: dict, report: LaneReport, ctx: LaneContext) -> str:
-    gate = report_gate_common(co, ctx)
-    if gate:
-        return gate
+def _closed_hold(co: dict) -> str:
+    pr = f"PR #{co['pr_number']}" if co.get("pr_number") else "the PR"
+    return f"{pr} was closed without merging; {HELD_FOR_OWNER}"
+
+
+def _age_gate(co: dict, floor_days: float) -> str:
+    for key in ("lane_age_days", "idle_days"):
+        value = _num(co.get(key))
+        if value is None:
+            return f"{key} unknown"
+        if value < floor_days:
+            return f"{key} {value:.1f} is under {floor_days:g} days"
+    return ""
+
+
+def _pr_lookup_gate(co: dict, report: LaneReport) -> str:
     gh_repos = report.data.get("gh_repos")
     repo = co.get("owner_repo")
     if not isinstance(repo, str) or not repo:
@@ -1109,24 +1254,63 @@ def report_gate_retire(co: dict, report: LaneReport, ctx: LaneContext) -> str:
     if not isinstance(gh_repos, dict) or gh_repos.get(repo) != "ok":
         state = gh_repos.get(repo) if isinstance(gh_repos, dict) else None
         return f"gh lookup for {repo} is {state!r}, not 'ok'"
+    return ""
+
+
+def report_gate_retire(co: dict, report: LaneReport, ctx: LaneContext) -> str:
+    gate = report_gate_common(co, ctx) or _pr_lookup_gate(co, report)
+    if gate:
+        return gate
     if co.get("safety") != "SAFE-TO-REMOVE":
         return f"safety is {co.get('safety')!r}"
     if co.get("pr_state") == "CLOSED":
-        pr = f"PR #{co['pr_number']}" if co.get("pr_number") else "the PR"
-        return f"{pr} was closed without merging; {HELD_FOR_OWNER}"
+        return _closed_hold(co)
     if co.get("pr_state") not in MERGED_EVIDENCE_STATES:
         return f"no merged-PR evidence (PR state {co.get('pr_state')!r})"
-    floor = ctx.settings.retire_min_days
-    for key in ("lane_age_days", "idle_days"):
-        value = _num(co.get(key))
-        if value is None:
-            return f"{key} unknown"
-        if value < floor:
-            return f"{key} {value:.1f} is under {floor:g} days"
+    return _age_gate(co, ctx.settings.retire_min_days) or _head_sha_gate(co)
+
+
+def _head_sha_gate(co: dict) -> str:
     head = co.get("head_sha")
     if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40,64}", head):
         return "report has no head sha, so the PR evidence cannot be tied to a commit"
     return ""
+
+
+def report_gate_inactive(co: dict, report: LaneReport, ctx: LaneContext) -> str:
+    """Doctor facts for a lane that retires without a merged PR (HH-286).  The caller has checked the ages."""
+    gate = report_gate_common(co, ctx) or _pr_lookup_gate(co, report)
+    if gate:
+        return gate
+    state = co.get("pr_state")
+    if state == "CLOSED":
+        return _closed_hold(co)
+    if state not in INACTIVE_PR_STATES:
+        return f"PR state is {state!r}, which does not say the lane is finished"
+    if state == "N/A" and co.get("pr_basis") != "default branch":
+        return f"no PR lookup was made ({co.get('pr_basis')!r})"
+    safety = co.get("safety")
+    if safety != "SAFE-TO-REMOVE":
+        reasons = co.get("safety_reasons")
+        if not isinstance(reasons, list) or not reasons:
+            return f"safety is {safety!r}"
+        risks = [str(r) for r in reasons if not str(r).startswith(INACTIVE_REVIEW_REASONS)]
+        if safety != "NEEDS-REVIEW" or risks:
+            return f"safety is {safety!r}: {_sample(risks or [str(r) for r in reasons])}"
+    return _head_sha_gate(co)
+
+
+def report_gate_xcode(co: dict, ctx: LaneContext) -> str:
+    """Doctor facts for clearing Xcode build output (HH-286).  Unsaved source edits do not matter here: the build
+    output is deleted, never the edits."""
+    if co.get("location_class") not in DEPENDENCY_LANE_CLASSES:
+        return f"location class {co.get('location_class')!r} is not a fleet lane; harness worktrees are left to their harness"
+    gate = report_gate_common(co, ctx)
+    if gate:
+        return gate
+    if co.get("locked") is True:
+        return "worktree is locked"
+    return _age_gate(co, ctx.settings.retire_inactive_days)
 
 
 def report_gate_deps(co: dict, ctx: LaneContext) -> str:
@@ -1158,6 +1342,16 @@ def never_touch_reason(path: str, home_real: str) -> str:
         root = os.path.join(home_real, rel).casefold()
         if folded == root or folded.startswith(root + os.sep):
             return f"under ~/{rel}, which no cleanup step ever touches"
+    return ""
+
+
+def peer_work_reason(path: str, home_real: str) -> str:
+    """Non-empty for the trees hoghunter-clean's is_peer_work refuses, which hold other seats' live work.  The
+    steps that act without a merged PR ask this too (HH-286)."""
+    for one in (path, os.path.realpath(path)):
+        parts = [part.casefold() for part in os.path.relpath(one, home_real).split(os.sep)]
+        if ".muse" in parts or (parts[0] == "apps" and len(parts) > 1 and parts[1].startswith("botfleet-")):
+            return "holds another seat's live work, which no cleanup step touches"
     return ""
 
 
@@ -1214,6 +1408,20 @@ def _live_processes(path: str, ctx: LaneContext) -> str:
                 return "a process has it as its working directory"
     busy, reason = path_process_state(ctx.runner, path)
     return reason if busy else ""
+
+
+def _live_open_files(path: str, ctx: LaneContext) -> str:
+    """Is any file in the lane open, or any program running from it?  A look that failed is not an empty room."""
+    forms = {path, os.path.realpath(path)}
+    if not all(one.isascii() and one.isprintable() for one in forms):
+        return "lsof escapes characters in this path, so open files cannot be matched to it"
+    paths, err = ctx.open_paths()
+    if paths is None:
+        return f"open-file check failed: {err}"
+    folded = {one.casefold() for one in forms}
+    if any(name == one or name.startswith(one + os.sep) for name in paths for one in folded):
+        return "a process has a file open in the lane"
+    return ""
 
 
 def _git_lines(ctx: LaneContext, path: str, args: list, what: str):
@@ -1380,6 +1588,23 @@ def _unpushed(path: str, co: dict, ctx: LaneContext, notes: Optional[list]) -> s
     return ""
 
 
+def _held_twice(path: str, ctx: LaneContext, notes: Optional[list]) -> str:
+    """An inactive lane has no merged PR to hold its commits, so HEAD must be reachable from a branch of origin
+    AND from a local branch, both of which outlive the lane.  Another remote's refs prove nothing."""
+    kept = []
+    for prefix, what in (("refs/remotes/origin/", "a branch of origin"), ("refs/heads/", "a local branch")):
+        lines, why = _git_lines(ctx, path, [
+            "for-each-ref", "--count=1", "--contains", "HEAD", "--format=%(refname)", prefix], "for-each-ref")
+        if lines is None:
+            return why
+        if len(lines) != 1 or not lines[0].startswith(prefix):
+            return f"HEAD is not reachable from {what}"
+        kept.append(lines[0])
+    if notes is not None:
+        notes.append("HEAD kept by " + " and ".join(kept))
+    return ""
+
+
 # Limit both the file read and the argument vector for the one reachability query.
 _REFLOG_BYTES = 1024 * 1024
 _REFLOG_IDS = 512
@@ -1451,10 +1676,14 @@ def _head_reflog_blocker(path: str, repo_root: str, co: dict, ctx: LaneContext) 
     return ""
 
 
-def recheck_for_removal(path: str, co: dict, ctx: LaneContext, notes: Optional[list] = None) -> tuple:
+def recheck_for_removal(path: str, co: dict, ctx: LaneContext, notes: Optional[list] = None,
+                        inactive: bool = False) -> tuple:
     """The Vacuum's own look at a lane, run again at removal time.  Returns (repo_root, refusal).  When notes is
-    a list, facts worth logging (the unpushed count) are appended to it."""
+    a list, facts worth logging (the unpushed count) are appended to it.  inactive adds what a lane without a
+    merged PR must also prove: HEAD held by origin and a local branch, and no file changed within the age."""
     why = _live_basics(path, co, ctx)
+    if not why and inactive:
+        why = peer_work_reason(path, ctx.home_real)
     if why:
         return "", why
     repo_root, why = _linked_facts(path, co, ctx)
@@ -1494,6 +1723,13 @@ def recheck_for_removal(path: str, co: dict, ctx: LaneContext, notes: Optional[l
     why = _unpushed(path, co, ctx, notes)
     if why:
         return "", why
+    if inactive:
+        why = _held_twice(path, ctx, notes)
+        if why:
+            return "", why
+        days = ctx.settings.retire_inactive_days
+        if recently_modified(path, days * 86400.0, ctx.clock):
+            return "", f"files changed within {days:g} days"
     why = _other_worktrees(path, ctx)
     if why:
         return "", why
@@ -1555,8 +1791,84 @@ def _nested_checkout(lane: str, report: LaneReport) -> str:
     return ""
 
 
+def _plan_removal(scan: LaneScan, path: str, co: dict, report: LaneReport, ctx: LaneContext, inactive: bool) -> None:
+    """The checks both retirement paths share once the report has let a lane through."""
+    nested = _nested_checkout(path, report)
+    if nested:
+        scan.refused.append({"path": path, "reason": f"another checkout lives inside it: {nested}"})
+        return
+    notes: list = []
+    if inactive:
+        notes.append(f"inactive for {ctx.settings.retire_inactive_days:g} days or more")
+        repo_root, why = recheck_for_removal(path, co, ctx, notes, inactive=True)
+    else:
+        repo_root, why = recheck_for_removal(path, co, ctx, notes)
+    if why:
+        scan.refused.append({"path": path, "reason": why})
+        return
+    scan.choices.append(
+        LaneChoice(
+            path=path,
+            branch=str(co.get("branch") or ""),
+            head_sha=str(co.get("head_sha") or ""),
+            owner_repo=str(co.get("owner_repo") or ""),
+            location_class=str(co.get("location_class") or ""),
+            size_bytes=dir_size_bytes(path, ctx.runner),
+            reasons=_evidence(co, notes, report),
+            command=removal_argv(repo_root, path),
+            checkout=co,
+            store=repo_root,
+            inactive=inactive,
+        )
+    )
+
+
+def _inactive_lanes(scan: LaneScan, report: LaneReport, ctx: LaneContext, listed: set) -> None:
+    """Add the inactive lanes to the scan (HH-286).  The doctor lists only lanes with PR evidence, so these come
+    from its checkouts.  A lane it listed was already judged, and a merged one it did not list is the merged
+    path's to decide.  Lanes too young are ordinary working lanes, not refusals worth a line.
+
+    The live checks take seconds a lane, so they stop at INACTIVE_PLAN_SHARE of the time left and the removals
+    keep the rest.  Each run starts at a different lane, so lanes that are refused every time cannot keep the
+    ones behind them from being reached."""
+    passing: list = []
+    for path in sorted(report.by_real):
+        budget.check()
+        co = report.by_real[path]
+        if (path in listed or co.get("location_class") not in LANE_LIKE_CLASSES
+                or co.get("pr_state") in MERGED_EVIDENCE_STATES or _age_gate(co, ctx.settings.retire_inactive_days)):
+            continue
+        why = report_gate_inactive(co, report, ctx)
+        if why:
+            held = {"held": True} if why.endswith(HELD_FOR_OWNER) else {}
+            scan.refused.append({"path": path, "reason": why, **held})
+        else:
+            passing.append((path, co))
+    if not passing:
+        return
+    start = int(ctx.clock()) % len(passing)
+    passing = passing[start:] + passing[:start]
+    outer = budget.current()
+    if outer is None:
+        for path, co in passing:
+            _plan_removal(scan, path, co, report, ctx, inactive=True)
+        return
+    left = outer.remaining()
+    done = 0
+    try:
+        with budget.scope(budget.WorkBudget(
+                min(left * INACTIVE_PLAN_SHARE, left - INACTIVE_PLAN_RESERVE_SECONDS), outer.monotonic)):
+            for path, co in passing:
+                budget.check()
+                _plan_removal(scan, path, co, report, ctx, inactive=True)
+                done += 1
+    except budget.BudgetExceeded:
+        scan.deferred = len(passing) - done
+    budget.check()  # the step's own time ending still ends the step
+
+
 def removable_lanes(report: LaneReport, ctx: LaneContext) -> LaneScan:
-    """Lanes the doctor lists AND that pass the Vacuum's re-check.  Fails closed with an empty choices list."""
+    """Lanes the doctor lists, then inactive ones (_inactive_lanes), that pass the Vacuum's re-check.  Fails closed with an empty choices list."""
     if not report.ok:
         return LaneScan(False, report.reason, doctor_seconds=report.seconds)
     # lookup_status carries the doctor's raw status token ("ok", "partial",
@@ -1594,28 +1906,8 @@ def removable_lanes(report: LaneReport, ctx: LaneContext) -> LaneScan:
             held = {"held": True} if why.endswith(HELD_FOR_OWNER) else {}
             scan.refused.append({"path": item, "reason": why, **held})
             continue
-        nested = _nested_checkout(item, report)
-        if nested:
-            scan.refused.append({"path": item, "reason": f"another checkout lives inside it: {nested}"})
-            continue
-        notes: list = []
-        repo_root, why = recheck_for_removal(item, co, ctx, notes)
-        if why:
-            scan.refused.append({"path": item, "reason": why})
-            continue
-        scan.choices.append(
-            LaneChoice(
-                path=item,
-                branch=str(co.get("branch") or ""),
-                head_sha=str(co.get("head_sha") or ""),
-                owner_repo=str(co.get("owner_repo") or ""),
-                location_class=str(co.get("location_class") or ""),
-                size_bytes=dir_size_bytes(item, ctx.runner),
-                reasons=_evidence(co, notes, report),
-                command=removal_argv(repo_root, item),
-                checkout=co,
-            )
-        )
+        _plan_removal(scan, item, co, report, ctx, inactive=False)
+    _inactive_lanes(scan, report, ctx, seen)
     return scan
 
 
@@ -1628,7 +1920,7 @@ def dependency_candidates(report: LaneReport, ctx: LaneContext) -> tuple:
         budget.check()
         co = report.by_real[path]
         why = report_gate_deps(co, ctx)
-        if why:
+        if why and report_gate_xcode(co, ctx):
             # Only fleet lane rows are worth a line in the plan; harness worktrees and the rest are noise.
             if co.get("location_class") in DEPENDENCY_LANE_CLASSES:
                 refused.append({"path": path, "reason": why})
@@ -1638,7 +1930,11 @@ def dependency_candidates(report: LaneReport, ctx: LaneContext) -> tuple:
 
 
 def evaluate_dependency_lane(path: str, co: dict, ctx: LaneContext) -> tuple:
-    """Live check for one lane.  Returns (LaneChoice or None, refusal).  A lane need not be merged."""
+    """Live check for one lane.  Returns (LaneChoice or None, refusal).  A lane need not be merged.
+
+    Two kinds of target.  Regenerable folders need a clean tracked tree and DEPS_MIN_HOURS idle.  Xcode build
+    output under any name needs retire_inactive_days idle and no clean tree (HH-286); those targets are marked
+    `xcode`, and deletable_xcode_target checks each one again at the delete."""
     why = _live_basics(path, co, ctx)
     if why:
         return None, why
@@ -1650,22 +1946,40 @@ def evaluate_dependency_lane(path: str, co: dict, ctx: LaneContext) -> tuple:
     why = _repo_matches_report(repo_root, co)
     if why:
         return None, why
+    gate = report_gate_deps(co, ctx)
+    xcode = [] if report_gate_xcode(co, ctx) else find_xcode_output(path)
+    if gate and not xcode:
+        return None, gate  # nothing this lane may lose, so no need for a slow git status
     res, err = _git(ctx.runner, path, ["status", "--porcelain", "-z", "--ignored", "--untracked-files=normal"])
     if res is None:
         return None, f"status: {err}"
     if res.returncode != 0:
         return None, f"status: git exited {res.returncode}"
     scan = parse_status(res.stdout or "")
-    if scan.tracked_dirty:
-        return None, f"tracked changes: {_sample(scan.tracked_dirty)}"
-    targets = sorted(set(scan.regen_ignored) | set(scan.regen_untracked))
-    if not targets:
-        return None, ""  # nothing to clean here; the caller does not list this as a refusal
-    why = _live_processes(path, ctx)
-    if why:
+    why = gate
+    if not why and scan.tracked_dirty:
+        why = f"tracked changes: {_sample(scan.tracked_dirty)}"
+    targets = [] if why else sorted(set(scan.regen_ignored) | set(scan.regen_untracked))
+    if not targets and not xcode:
+        return None, why  # empty when there is nothing to clean; the caller does not list that as a refusal
+    busy = _live_processes(path, ctx)
+    if busy:
+        return None, busy
+    if targets and recently_modified(path, ctx.settings.deps_min_hours * 3600.0, ctx.clock):
+        targets, why = [], f"files changed within {ctx.settings.deps_min_hours:g} hours"
+    # A build folder inside a folder that goes anyway needs no turn of its own.
+    xcode = [rel for rel in xcode if not any(rel == t or rel.startswith(t + "/") for t in targets)]
+    if xcode:
+        days = ctx.settings.retire_inactive_days
+        # Read the edits, not the build output: each build folder's own age is checked at its delete.
+        built = frozenset(os.path.join(path, rel) for rel in xcode)
+        idle = peer_work_reason(path, ctx.home_real) or _head_matches_report(path, co, ctx)
+        if not idle and recently_modified(path, days * 86400.0, ctx.clock, built):
+            idle = f"files changed within {days:g} days"
+        if idle:
+            xcode, why = [], idle
+    if not targets and not xcode:
         return None, why
-    if recently_modified(path, ctx.settings.deps_min_hours * 3600.0, ctx.clock):
-        return None, f"files changed within {ctx.settings.deps_min_hours:g} hours"
     return (
         LaneChoice(
             path=path,
@@ -1677,10 +1991,10 @@ def evaluate_dependency_lane(path: str, co: dict, ctx: LaneContext) -> tuple:
             reasons=[
                 f"idle {co.get('idle_days')}d",
                 f"age {co.get('lane_age_days')}d",
-                "tracked tree clean",
+                "tracked tree has edits, which stay" if scan.tracked_dirty else "tracked tree clean",
                 "no process cwd",
             ],
-            targets=[{"path": t} for t in targets],
+            targets=[{"path": t} for t in targets] + [{"path": t, "xcode": True} for t in xcode],
             checkout=co,
         ),
         "",
@@ -1713,6 +2027,39 @@ def deletable_target(lane: str, rel: str) -> tuple:
     if not full:
         return "", "not a plain folder inside the lane"
     why = nested_repo_blocker(full) or derived_data_blocker(full)
+    if why:
+        return "", why
+    return full, ""
+
+
+def deletable_xcode_target(lane: str, rel: str, ctx: LaneContext) -> tuple:
+    """deletable_target for Xcode build output (HH-286), whatever the folder is called.  Called right before the
+    delete.  Besides those checks the folder must be Xcode's by its contents, git must track nothing in it,
+    nothing in it may have changed within retire_inactive_days, no folder above it in the lane may carry a keep
+    marker, and nothing may be open in the lane or running from it."""
+    full = safe_target_path(lane, rel)
+    if not full:
+        return "", "not a plain folder inside the lane"
+    if not is_xcode_output(full):
+        return "", "not Xcode build output"
+    above = lane
+    for part in ["", *rel.split("/")[:-1]]:
+        above = os.path.join(above, part)
+        if os.path.lexists(os.path.join(above, KEEP_SENTINEL)):
+            return "", f"keep marker in {above}"
+    why = nested_repo_blocker(full) or xcode_contents_blocker(full)
+    if why:
+        return "", why
+    # icase: on a case-insensitive disk the index can spell the folder another way.
+    res, err = _git(ctx.runner, lane, ["ls-files", "-z", "--", f":(top,literal,icase){rel}"])
+    if res is None or res.returncode != 0:
+        return "", f"ls-files: {err or 'git exited ' + str(res.returncode)}"
+    if res.stdout:
+        return "", "git tracks files in it"
+    days = ctx.settings.retire_inactive_days
+    if tree_changed_within(full, days * 86400.0, ctx.clock, cap=NESTED_WALK_CAP):
+        return "", f"build output changed within {days:g} days, or could not be read fully"
+    why = _live_processes(lane, ctx) or _live_open_files(lane, ctx)
     if why:
         return "", why
     return full, ""

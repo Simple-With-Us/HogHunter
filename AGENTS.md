@@ -98,6 +98,8 @@ The iCloud Cleaner, the `scripts/hoghunter-clean` rule gates, the stuck-lsof han
 
 **Maintain's launchd tick (`scripts/maintain.py`).**  The watchdog is armed before the first repository import, and nothing above the arm may import from this repository.  A lane step that has steps after it gets half of the work budget that remains, the lane doctor at most half of its step's, and lane retirement runs before the dependency sweep.  Z Code's per-chat model-io debug logs (`model-io-*.jsonl` under `~/.zcode/cli/rollout` or `cli/debug`) are an `agent-state` delete target once idle a day and not open; only files with that name qualify, and nothing reads them.  The mechanism and the limits are in § Maintain Ticks — Detail of [`docs/agent-notes-detail.md`](docs/agent-notes-detail.md) and in `docs/rollouts/2026-12-16-reclaim-four-drives.md`; read them before moving an import above the arm or changing a step's share.
 
+**Inactive lanes retire on their own (owner, December 29, 2026).**  A lane idle 7 days, with no unsaved work and every commit on an origin branch and a local branch, is retired by `fleet-lane-retire` on the server and by the Vacuum on the Mac; the branch is never deleted.  Any unreadable fact keeps the lane.  Rule, order of rollout and restore steps:  `docs/rollouts/2026-12-29-inactive-lane-retirement.md`; do not widen it without a new owner decision.
+
 Tests: `Tests/HogHunterTests/{HousekeeperLockTests,KeepSentinelTests,CleanRegimenRunnerTests}.swift`, and `TestPartialRunRecord` / `TestTickBudget` in `scripts/test-robotic-vacuum.py`, `TestTickWatchdog` there, and `TestLaneStepShares` in `scripts/test-vacuum-lanes.py`.
 
 ## Copy
