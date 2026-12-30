@@ -1969,8 +1969,12 @@ class Maintenance:
                 if until - self.monotonic() < needed(facts["entries"]):
                     self.lane_retire_unstarted += 1
                     continue
+            # Most integration repositories belong to root, and Git refuses to work
+            # in another user's repository unless this command names it as safe.
+            # Both folders are the ones the lane's own registration points at.
             code, _ = self.mutation(
-                ["/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", str(store.parent), "worktree", "remove", full_path],
+                ["/usr/bin/git", "-c", f"safe.directory={store.parent}", "-c", f"safe.directory={store}",
+                 "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", str(store.parent), "worktree", "remove", full_path],
                 "fleet-lane-retire", selector, run_as=identity, timeout=max(20, self.deadline - self.monotonic()),
                 # Git exits 128 when it refuses, before it deletes anything.  Once it
                 # has begun it drops the registration whatever happens, so 128 with
