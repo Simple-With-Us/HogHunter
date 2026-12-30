@@ -645,17 +645,18 @@ class MaintenanceTests(unittest.TestCase):
     def test_fleet_scratch_and_agent_cache_reclaim_and_attribute_bytes_by_filesystem(self):
         scratch = self.make_file("mnt/fleet-extra/apps/scratch/old.json", b"scratch")
         agent_tmp = self.make_file("mnt/fleet-extra/agent-cache/tmp/junk.log", b"tmp")
-        uv_cache = self.make_file("mnt/fleet-extra/agent-cache/cache/uv/wheel.whl", b"wheeldata")
+        pip_cache = self.make_file("mnt/fleet-extra/agent-cache/cache/pip/wheel.whl", b"wheeldata")
         git_keep = self.make_file("mnt/fleet-extra/apps/scratch/repo/.git/config", b"git")
         wt_marker = self.make_file("mnt/fleet-extra/apps/scratch/worktree/.git", b"gitdir: /somewhere\n")
         wt_file = self.make_file("mnt/fleet-extra/apps/scratch/worktree/notes.txt", b"keepwt")
         kept = self.make_file("mnt/fleet-extra/apps/scratch/protected/file.txt", b"keep")
         (kept.parent / ".janitor-keep").touch()
-        result = self.tool.execute("run", ["fleet-scratch", "fleet-agent-cache"], True)
+        with patch.object(m, "SCRATCH_REPORT_ONLY", False):
+            result = self.tool.execute("run", ["fleet-scratch", "fleet-agent-cache"], True)
         self.assertEqual(result["status"], "ran")
         self.assertFalse(scratch.exists())
         self.assertFalse(agent_tmp.exists())
-        self.assertFalse(uv_cache.exists())
+        self.assertFalse(pip_cache.exists())
         self.assertTrue(git_keep.exists())
         self.assertTrue(wt_marker.exists())
         self.assertTrue(wt_file.exists())
@@ -664,6 +665,21 @@ class MaintenanceTests(unittest.TestCase):
         expected_bytes = len(b"scratch") + len(b"tmp") + len(b"wheeldata")
         self.assertEqual(result["removed_file_bytes"], expected_bytes)
         self.assertEqual(result["removed_file_bytes_by_filesystem"], {dev_key: expected_bytes})
+
+    def test_agent_files_and_installed_tools_are_never_removed(self):
+        """HH-311:  scratch is only reported, and only pip's cache is cleaned."""
+        kept = [self.make_file(f"mnt/fleet-extra/{name}", b"x") for name in (
+            "apps/scratch/claude/work/photo.jpg", "agent-cache/tmp/session/notes.txt", "scratch/input.csv",
+            "agent-cache/cache/ms-playwright/chromium-1259/chrome-linux64/chrome",
+            "agent-cache/cache/uv/archive-v0/pkg/module.py", "agent-cache/cache/prisma/engines/query-engine",
+            "agent-cache/cache/node-gyp/22.0.0/include/node/node.h")]
+        result = self.tool.execute("run", ["fleet-scratch", "fleet-agent-cache"], True)
+        by_id = {row["id"]: row for row in result["strategies"]}
+        self.assertEqual(by_id["fleet-scratch"]["status"], "report-only")
+        self.assertEqual(by_id["fleet-scratch"]["removed_count"], 0)
+        self.assertEqual(by_id["fleet-agent-cache"]["removed_count"], 0)
+        for path in kept:
+            self.assertTrue(path.exists(), f"should keep {path}")
 
     def test_fleet_lane_deps_safety_guards_cargo_symlinks_and_hardlinks(self):
         lane = self.linked_lane("BotFleet", "codex-old-lane")
@@ -955,7 +971,7 @@ class MaintenanceTests(unittest.TestCase):
             self.make_file(f"mnt/fleet-extra/apps/scratch/old-{i}.txt", b"s")
         for i in range(3):
             self.make_file(f"mnt/fleet-extra/agent-cache/tmp/tmp-{i}.log", b"t")
-        with patch.object(m, "WALK_LIMIT", 5):
+        with patch.object(m, "WALK_LIMIT", 5), patch.object(m, "SCRATCH_REPORT_ONLY", False):
             result = self.tool.execute("run", ["fleet-scratch"], True)
         self.assertEqual(result["status"], "ran")
         self.assertEqual(result["strategies"][0]["removed_count"], 6)
@@ -973,7 +989,8 @@ class MaintenanceTests(unittest.TestCase):
         bin_tool = self.make_file("mnt/fleet-extra/apps/scratch/bin/helper", b"bin")
         shim_tool = self.make_file("mnt/fleet-extra/apps/scratch/bin-shim/shim", b"shim")
         junk = self.make_file("mnt/fleet-extra/apps/scratch/temp-output.log", b"junk")
-        result = self.tool.execute("run", ["fleet-scratch"], True)
+        with patch.object(m, "SCRATCH_REPORT_ONLY", False):
+            result = self.tool.execute("run", ["fleet-scratch"], True)
         self.assertEqual(result["status"], "ran")
         self.assertFalse(junk.exists())
         for kept_path in (tar_gz, tar_zst, tar_br, db_file, wal_file, jrn_file, db_wal, recovery_note, bin_tool, shim_tool):
@@ -982,7 +999,7 @@ class MaintenanceTests(unittest.TestCase):
     def test_fleet_agent_cache_isolates_walk_limit_per_root_while_node_cache_stays_aggregate(self):
         # fleet-agent-cache gives each root its own WALK_LIMIT budget, while
         # node-package-cache preserves the single aggregate WALK_LIMIT across roots.
-        uv_files = [self.make_file(f"mnt/fleet-extra/agent-cache/cache/uv/u{i}.whl", b"u") for i in range(4)]
+        uv_files = [self.make_file(f"mnt/fleet-extra/agent-cache/pip/u{i}.whl", b"u") for i in range(4)]
         pip_files = [self.make_file(f"mnt/fleet-extra/agent-cache/cache/pip/p{i}.whl", b"p") for i in range(4)]
         npm_a = [self.make_file(f"root/.npm/_cacache/a{i}.dat", b"a") for i in range(4)]
         npm_b = [self.make_file(f"home/jay/.npm/_cacache/b{i}.dat", b"b") for i in range(4)]

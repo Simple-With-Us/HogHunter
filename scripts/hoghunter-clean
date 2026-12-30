@@ -2018,7 +2018,6 @@ def rule_app_staging() -> list[Candidate]:
         (HOME / "Library/Caches/com.anthropic.claudefordesktop.ShipIt",
          "Claude ShipIt staging"),
         (HOME / "Library/Caches/@mmx-agentelectron-updater", "MMX agent updater staging"),
-        (HOME / "Library/Caches/ms-playwright", "Playwright browser downloads"),
     ]
     for path, label in staging_globs:
         p = Path(path)
@@ -2226,9 +2225,6 @@ def rule_dev_caches() -> list[Candidate]:
         (HOME / "Library/Caches/deno", "Deno downloads"),
         (HOME / "Library/Caches/copilot", "Copilot toolchain"),
         (HOME / "Library/Caches/org.swift.swiftpm", "SwiftPM artifacts"),
-        (HOME / "Library/Caches/ms-playwright", "Playwright browsers"),
-        (HOME / ".cache/ms-playwright", "Playwright browsers"),
-        (HOME / ".cache/puppeteer", "Puppeteer browsers"),
         (HOME / "Library/Caches/@mmx-agentelectron-updater", "MMX updater staging"),
         (HOME / ".npm/_cacache", "npm _cacache"),
         (HOME / ".cache/uv", "uv cache"),
@@ -3000,7 +2996,10 @@ _DEV_CACHE_PATHS = (
     "Library/Caches/deno",
     "Library/Caches/copilot",
     "Library/Caches/org.swift.swiftpm",
+    # Installed test browsers that agents run (HH-311).  No rule takes them;  the
+    # names stay here so the app cache rule leaves them alone too.
     "Library/Caches/ms-playwright",
+    "Library/Caches/puppeteer",
     "Library/Caches/@mmx-agentelectron-updater",
     ".npm/_cacache",
     ".cache/uv",

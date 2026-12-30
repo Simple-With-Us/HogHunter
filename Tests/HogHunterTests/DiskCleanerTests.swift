@@ -677,6 +677,22 @@ final class DiskCleanerTests: XCTestCase {
         }
     }
 
+    /// Agents run these browsers, so the Disk Cleaner offers them nowhere (HH-311).
+    func testInstalledTestBrowsersAreNeverOffered() throws {
+        let caches = tempDirectory.appendingPathComponent("Library/Caches", isDirectory: true)
+        for name in ["ms-playwright", "puppeteer"] {
+            let browser = caches.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: browser, withIntermediateDirectories: true)
+            try Data("installed browser".utf8).write(to: browser.appendingPathComponent("chrome.bin"))
+        }
+
+        let testCleaner = DiskCleaner(homeDirectory: tempDirectory)
+        let offered = (testCleaner.scanUserCaches() + testCleaner.scanDeveloper()).map(\.url.lastPathComponent)
+
+        XCTAssertFalse(offered.contains("ms-playwright"))
+        XCTAssertFalse(offered.contains("puppeteer"))
+    }
+
     func testCodingPlatformCachesScanOnlyAsDeveloperJunk() throws {
         let targets: [(String, String)] = [
             ("Cursor Cache", "com.todesktop.230313mzl4w4u92"),
@@ -693,8 +709,7 @@ final class DiskCleanerTests: XCTestCase {
             ("BotFleet Cache", "app.botfleet.control.macos"),
             ("SwiftPM Cache", "org.swift.swiftpm"),
             ("Deno Cache", "deno"),
-            ("Node Headers Cache", "node-gyp"),
-            ("Puppeteer Cache", "puppeteer")
+            ("Node Headers Cache", "node-gyp")
         ]
         let caches = tempDirectory.appendingPathComponent("Library/Caches", isDirectory: true)
         try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
