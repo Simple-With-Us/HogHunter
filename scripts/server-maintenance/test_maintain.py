@@ -1506,6 +1506,18 @@ class MaintenanceTests(unittest.TestCase):
         self.assertTrue(lane.exists())
         self.assertTrue(result["lock"]["released"])
 
+    def test_retire_holds_a_lane_whose_refs_cannot_be_listed(self):
+        _store, lane = self.retire_fixture()
+        walk = os.walk
+        def denied(top, *args, **kwargs):
+            if str(top).endswith("/refs") and kwargs.get("onerror"):
+                kwargs["onerror"](PermissionError(13, "denied", str(top)))
+            return walk(top, *args, **kwargs)
+        with patch.object(m.os, "walk", denied):
+            row = self.retire()[1]
+        self.assertEqual((row["candidate_count"], row["held"]), (0, {"unreadable": 1}))
+        self.assertTrue(lane.exists())
+
     def test_retire_holds_a_lane_for_each_rule(self):
         store, lane = self.retire_fixture()
         admin = store / ".git/worktrees/done"
@@ -1523,7 +1535,10 @@ class MaintenanceTests(unittest.TestCase):
         no_process = lambda: shutil.rmtree(self.root / "proc/4242")
         inode = (lane / "node_modules/x/i.js").stat()
         mapping = "7f-80 r--p 0 %x:%x %d    /elsewhere/i.js\n" % (os.major(inode.st_dev), os.minor(inode.st_dev), inode.st_ino)
-        restore = lambda: git(lane, "reset", "--hard", "refs/remotes/origin/claude/done")
+        kept_log = (admin / "logs/HEAD").read_bytes()
+        reset = lambda: git(lane, "reset", "--hard", "refs/remotes/origin/claude/done")
+        # A case that commits also puts the HEAD log back, or the commit it named stays behind.
+        restore = lambda: (reset(), (admin / "logs/HEAD").write_bytes(kept_log))
         cases = [
             ("recently-active", lambda: fresh(lane / "node_modules/x/i.js"), lambda: os.utime(lane / "node_modules/x/i.js")),
             ("recently-active", lambda: fresh(admin / "HEAD"), lambda: os.utime(admin / "HEAD")),
@@ -1558,7 +1573,7 @@ class MaintenanceTests(unittest.TestCase):
             ("unpushed", lambda: git(lane, "commit", "--allow-empty", "-m", "local"), restore),
             ("no-local-branch", lambda: (git(lane, "checkout", "--detach"), git(lane, "commit", "--allow-empty", "-m", "loose"),
                                          git(store, "update-ref", "refs/remotes/origin/loose", git(lane, "rev-parse", "HEAD"))),
-             lambda: git(lane, "checkout", "claude/done")),
+             lambda: (git(lane, "checkout", "claude/done"), (admin / "logs/HEAD").write_bytes(kept_log))),
             ("not-on-github", lambda: git(store, "remote", "set-url", "origin", "https://github.com.example.net/a/b"),
              lambda: git(store, "remote", "set-url", "origin", "git@github.com:a/b.git")),
             ("not-on-github", lambda: git(store, "remote", "set-url", "--push", "origin", "/srv/mirror.git"),
@@ -1576,8 +1591,17 @@ class MaintenanceTests(unittest.TestCase):
             ("referenced", lambda: link("/mnt/fleet-extra/apps/lanes/Other/lane/node_modules/@s"),
              lambda: unlink("/mnt/fleet-extra/apps/lanes/Other/lane/node_modules/@s")),
             ("invalid-registration", lambda: write(admin / "gitdir", "/elsewhere/.git\n"), lambda: write(admin / "gitdir", f"{lane}/.git\n")),
+            # An amended or reset-away commit that only this worktree's HEAD log still names.
+            ("reflog-only-work", lambda: (git(lane, "commit", "--allow-empty", "-m", "gone"), reset()),
+             lambda: (admin / "logs/HEAD").write_bytes(kept_log)),
+            ("unreadable", lambda: (admin / "logs/HEAD").write_bytes(b"not a log\n"),
+             lambda: (admin / "logs/HEAD").write_bytes(kept_log)),
         ]
+        kept_log = (admin / "logs/HEAD").read_bytes()
         self.assertEqual(self.retire()[1]["candidate_count"], 1)
+        (admin / "logs/HEAD").write_bytes(b"")  # Every entry expired:  nothing is named, so nothing holds.
+        self.assertEqual(self.retire()[1]["candidate_count"], 1)
+        (admin / "logs/HEAD").write_bytes(kept_log)
         for number, (reason, change, undo) in enumerate(cases):
             with self.subTest(reason=reason, case=number):
                 change()

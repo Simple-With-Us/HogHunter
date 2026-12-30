@@ -37,6 +37,7 @@ The selector accepts two plain names and is unavailable to scheduled runs or oth
 | No merge, rebase, cherry-pick, revert or bisect in progress, and no Git lock file | `operation-in-progress` |
 | No refs that exist only in this worktree, no submodule, no repository inside it | `private-refs`, `submodule`, `nested-repository` |
 | `HEAD`, its reflog and every entry in the tree, ignored ones and folders too, are at least seven days old by mtime and ctime | `recently-active` |
+| Every commit named in the worktree's own HEAD log is on a branch, a remote ref or a tag, because removing the worktree deletes that log | `reflog-only-work` |
 | No process has its working directory, an open file, a mapping, a mount or a command-line argument in it | `in-use` |
 | At most 400,000 entries; only files, folders and links on this disk; every folder can be emptied by the owner | `too-large`, `unusual-entry`, `not-removable` |
 | `git status` is empty, untracked files included, except for the deletions described below, and no index entry is assume-unchanged or skip-worktree | `uncommitted`, `hidden-index-entry` |

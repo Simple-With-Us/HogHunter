@@ -4,13 +4,13 @@
 
 Asked "retire server lanes on their own once they've been idle 7 days, have no uncommitted changes and have every commit on GitHub?", Jay answered on December 29, 2026:  "yes it should retire lanes that are no longer active on its own", with "aggressively clean disk space on server and mac both".
 
-This is newer than the December 2 decision recorded on HH-249, which held and escalated a lane whose pull request was closed unmerged.  On the server, which reads no pull request state, such a lane now retires like any other once it meets the rule.  On the Mac, where the lane doctor reports the state, a closed-unmerged lane is still held (HH-298).
+This is newer than the December 2 decision recorded on HH-249, which held and escalated a lane whose pull request was closed unmerged.  On the server, which reads no pull request state, such a lane now retires like any other once it meets the rule.  On the Mac, where the lane doctor reports the state, a lane whose HEAD is the head of a closed-unmerged pull request is still held (HH-298).  One with later commits pushed reads as having no pull request and can retire.
 
 ## Server:  `fleet-lane-retire`
 
 A strategy in `scripts/server-maintenance/maintain.py`, run by the existing four-hourly `hoghunter-maintain` schedule whether or not a disk is under pressure.  The full rule is in `scripts/server-maintenance/README.md`.  It departs from HH-249, which named the `hh-agent` companion as executor:  the maintenance tool already had the lane registration checks, idle checks, lock and audit.
 
-"On GitHub" is judged from local git facts, with no network call and no credential, because the job belongs to no seat:  every commit is on a `refs/remotes/origin/*` ref (it was pushed, as of the last push or fetch) and on a local branch.  The branch is never deleted, so retiring a lane loses no commit.  A squash-merged lane whose remote branch was pruned reads as unpushed and stays.
+"On GitHub" is judged from local git facts, with no network call and no credential, because the job belongs to no seat:  every commit is on a `refs/remotes/origin/*` ref (it was pushed, as of the last push or fetch) and on a local branch.  The branch is never deleted, and a lane whose own HEAD log names a commit that no branch, remote ref or tag holds is kept, so retiring a lane loses no commit.  A squash-merged lane whose remote branch was pruned reads as unpushed and stays.
 
 A lane whose only changes are unstaged deletions of tracked files under `build/` or `__pycache__/` (left by an earlier cleaner) has those files restored just before removal.
 
@@ -22,7 +22,7 @@ The retention default is 7 days.  A root-owned `/etc/hoghunter/lane-retire.json
 
 The Vacuum gains two things (`scripts/vacuum/lanes.py`):
 
-- A lane idle for `retire_inactive_days` (default 7) with no merged pull request can retire, after every existing live refusal.  A closed-unmerged or unknown pull request state keeps it.
+- A lane idle for `retire_inactive_days` (default 7) with no merged pull request can retire, after every existing live refusal.  A lane the doctor reports as closed-unmerged or unknown is kept.
 - In a lane idle that long, Xcode DerivedData is removed whatever its folder is called, even when the lane has unsaved source edits (owner:  idle Xcode build output a week old or more).  This runs in the disk-pressure dependency step only.
 
 ## Rollout Order

@@ -147,6 +147,9 @@ LANE_RETIRE_CACHE_FILES = (".pyc", ".tsbuildinfo")
 # deletions there, and nothing else, are put back before the lane is removed.
 LANE_RETIRE_RESTORE_NAMES = frozenset(("build", "__pycache__"))
 LANE_RETIRE_RESTORE_LIMIT = 1000
+# The most of a lane's own HEAD log that is read, and the most commits it may name.
+LANE_RETIRE_REFLOG_BYTES = 1024**2
+LANE_RETIRE_REFLOG_IDS = 512
 LANE_RETIRE_GITHUB = re.compile(r"(?:https://(?:[^/@\s]+@)?github\.com/|ssh://git@github\.com(?::22)?/|git@github\.com:)\S+")
 LANE_RETIRE_OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "BISECT_START",
                           "rebase-merge", "rebase-apply", "sequencer")
@@ -1631,7 +1634,11 @@ class Maintenance:
         if admin.intersection(LANE_RETIRE_OPERATIONS) or any(name.endswith(".lock") for name in admin):
             raise LaneHeld("operation-in-progress")
         # Refs kept only for this worktree are deleted with it.
-        if any(files for _path, _dirs, files in os.walk(worktree / "refs")):
+        def unreadable(error):
+            if not isinstance(error, FileNotFoundError):  # No refs folder is the normal case.
+                raise LaneHeld("unreadable")
+
+        if any(files for _path, _dirs, files in os.walk(worktree / "refs", onerror=unreadable)):
             raise LaneHeld("private-refs")
         if "modules" in admin or os.path.lexists(lane_path / ".gitmodules"):
             raise LaneHeld("submodule")
@@ -1764,6 +1771,32 @@ class Maintenance:
             raise LaneHeld("no-local-branch")
         return {"deleted": deleted, "head": head, "branch": branch[len("refs/heads/"):] or None, "kept_by": kept_by[len("refs/heads/"):]}
 
+    def lane_retire_reflog(self, lane_path, worktree):
+        """Removing a worktree deletes its own HEAD log.  A commit left by a
+        reset, amend or detached checkout may be named nowhere else, so every
+        commit the log names must be on a branch, a remote ref or a tag."""
+        fd = os.open(worktree / "logs" / "HEAD", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise LaneHeld("unreadable")
+            raw = handle.read(LANE_RETIRE_REFLOG_BYTES + 1)
+        if not raw:
+            return  # Git expired every entry:  the log names nothing that could be lost.
+        if len(raw) > LANE_RETIRE_REFLOG_BYTES or not raw.endswith(b"\n"):
+            raise LaneHeld("unreadable")
+        named = set()
+        for row in raw[:-1].split(b"\n"):
+            fields = row.split(b" ", 2)
+            if len(fields) != 3 or not all(re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", one) for one in fields[:2]):
+                raise LaneHeld("unreadable")
+            named.update(fields[:2])
+        commits = sorted(one.decode("ascii") for one in named if one.strip(b"0"))
+        if len(commits) > LANE_RETIRE_REFLOG_IDS:
+            raise LaneHeld("reflog-only-work")
+        if commits and self.lane_retire_git(lane_path, "rev-list", "--max-count=1", *commits,
+                                            "--not", "--branches", "--remotes", "--tags").strip():
+            raise LaneHeld("reflog-only-work")
+
     @contextlib.contextmanager
     def lane_unknown_holds(self):
         """Inside this block a fact that cannot be read is a reason to keep the lane."""
@@ -1790,6 +1823,7 @@ class Maintenance:
             walk = self.lane_retire_walk(lane_path, seconds)
             self.lane_retire_process_check(lane_path, worktree, processes, walk["inodes"])
             facts = self.lane_retire_git_facts(lane_path, seconds)
+            self.lane_retire_reflog(lane_path, worktree)
             newest = max(walk["newest"], self.lane_head_time(worktree))
             return {**facts, **walk, "worktree": worktree, "idle_days": int((self.clock() - newest) // 86400)}
 
