@@ -18,6 +18,13 @@ final class CloudWidgetTests: XCTestCase {
             let groups = try XCTUnwrap(plist["com.apple.security.application-groups"] as? [String])
             XCTAssertTrue(groups.contains(CloudWidgetCache.suite), path)
         }
+        // The test bundle is macOS only, so pin the iOS branch from source.
+        let source = try String(contentsOf: root.appendingPathComponent("Sources/Companion/CloudWidgetCache.swift"), encoding: .utf8)
+        XCTAssertTrue(source.contains("""
+            #else
+                static let suite = "group.com.simplewithus.hoghunter"
+                #endif
+            """))
     }
 
     func testWidgetCacheOnlyContainsDisplayFields() throws {
