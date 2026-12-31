@@ -12,6 +12,8 @@ final class CloudWidgetTests: XCTestCase {
         XCTAssertTrue(CloudWidgetCache.suite.hasPrefix("CC8UTF7ATG."))
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        try XCTSkipIf(root.resolvingSymlinksInPath().path.hasPrefix("/Volumes/"),
+                      "reading the repository from a removable volume can raise a permission prompt")
         for path in ["HogHunter.entitlements", "macos/Widgets/CloudWidgets.entitlements"] {
             let data = try Data(contentsOf: root.appendingPathComponent(path))
             let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
