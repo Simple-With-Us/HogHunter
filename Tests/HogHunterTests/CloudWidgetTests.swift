@@ -6,6 +6,29 @@ import XCTest
 
 @MainActor
 final class CloudWidgetTests: XCTestCase {
+    // HH-294: without a provisioning profile the sandboxed Mac widget can only
+    // open a group named for the signing team, and the app must claim the same one.
+    func testMacWidgetGroupIsTeamPrefixedAndClaimedByAppAndWidget() throws {
+        XCTAssertTrue(CloudWidgetCache.suite.hasPrefix("CC8UTF7ATG."))
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        try XCTSkipIf(root.resolvingSymlinksInPath().path.hasPrefix("/Volumes/"),
+                      "reading the repository from a removable volume can raise a permission prompt")
+        for path in ["HogHunter.entitlements", "macos/Widgets/CloudWidgets.entitlements"] {
+            let data = try Data(contentsOf: root.appendingPathComponent(path))
+            let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+            let groups = try XCTUnwrap(plist["com.apple.security.application-groups"] as? [String])
+            XCTAssertTrue(groups.contains(CloudWidgetCache.suite), path)
+        }
+        // The test bundle is macOS only, so pin the iOS branch from source.
+        let source = try String(contentsOf: root.appendingPathComponent("Sources/Companion/CloudWidgetCache.swift"), encoding: .utf8)
+        XCTAssertTrue(source.contains("""
+            #else
+                static let suite = "group.com.simplewithus.hoghunter"
+                #endif
+            """))
+    }
+
     func testWidgetCacheOnlyContainsDisplayFields() throws {
         let entry = CloudWidgetEntry.preview(.now, single: false)
         let data = try JSONEncoder().encode(entry.hosts)
