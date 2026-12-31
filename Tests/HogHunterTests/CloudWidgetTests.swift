@@ -6,6 +6,20 @@ import XCTest
 
 @MainActor
 final class CloudWidgetTests: XCTestCase {
+    // HH-294: without a provisioning profile the sandboxed Mac widget can only
+    // open a group named for the signing team, and the app must claim the same one.
+    func testMacWidgetGroupIsTeamPrefixedAndClaimedByAppAndWidget() throws {
+        XCTAssertTrue(CloudWidgetCache.suite.hasPrefix("CC8UTF7ATG."))
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        for path in ["HogHunter.entitlements", "macos/Widgets/CloudWidgets.entitlements"] {
+            let data = try Data(contentsOf: root.appendingPathComponent(path))
+            let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+            let groups = try XCTUnwrap(plist["com.apple.security.application-groups"] as? [String])
+            XCTAssertTrue(groups.contains(CloudWidgetCache.suite), path)
+        }
+    }
+
     func testWidgetCacheOnlyContainsDisplayFields() throws {
         let entry = CloudWidgetEntry.preview(.now, single: false)
         let data = try JSONEncoder().encode(entry.hosts)

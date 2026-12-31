@@ -52,7 +52,15 @@ struct CloudWidgetHost: Codable, Equatable, Identifiable {
 enum CloudWidgetCache {
     static let singleKind = "CloudResourceSingleWidget"
     static let groupKind = "CloudResourceGroupWidget"
+    // macOS grants a sandboxed extension its group container without asking only
+    // when the ID starts with the signing team ID, or a provisioning profile
+    // authorises it. The Developer ID build embeds no profile (HH-160), so the
+    // Mac widgets use the team-prefixed group. iOS keeps the registered group.
+    #if os(macOS)
+    static let suite = "CC8UTF7ATG.com.simplewithus.hoghunter"
+    #else
     static let suite = "group.com.simplewithus.hoghunter"
+    #endif
     static let key = "cloudResourceSummaries.v1"
     static let link = URL(string: "hoghunter://open/cloud-resources")!
 

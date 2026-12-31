@@ -55,3 +55,11 @@ times, and status. The existing iPhone Mac/Server widget is unchanged.
 The existing paired-Mac Server tab remains in place for the existing Linux
 server. This first direct client does not introduce a general relay or deploy a
 new route; those decisions await authorized endpoint qualification.
+
+## Mac widget App Group (2026-12-31)
+
+The Mac app and its widgets share the cache through
+`CC8UTF7ATG.com.simplewithus.hoghunter`. The `group.` identifier needs a
+provisioning profile for a sandboxed extension to open it without a prompt, and
+the Developer ID build embeds none. iOS still uses
+`group.com.simplewithus.hoghunter`. The other Mac preferences stay where they are.
